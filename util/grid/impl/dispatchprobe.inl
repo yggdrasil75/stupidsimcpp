@@ -1,5 +1,4 @@
 #pragma once
-#ifdef VULKAN_SUPPORT
 
 static constexpr int TILE_QUANTUM = 64;
 static constexpr int TILE_MIN = 128;
@@ -169,4 +168,3 @@ static inline std::vector<Eigen::Matrix<int, 4, 1>> buildTiles(int width, int he
     return tiles;
 }
 
-#endif

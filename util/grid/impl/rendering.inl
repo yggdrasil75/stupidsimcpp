@@ -1,9 +1,7 @@
 #pragma once
-#ifdef VULKAN_SUPPORT
 #include <vulkan/vulkan.h>
 #include <cstdlib>
 #include <chrono>
-#endif
 
 namespace Grid {
 
@@ -191,7 +189,6 @@ inline std::vector<uint32_t> brickFlattenDirty(BrickWorld& world, BrickGPUData& 
     return touched;
 }
 
-#ifdef VULKAN_SUPPORT
 static PFN_vkGetAccelerationStructureBuildSizesKHR pfn_vkGetAccelerationStructureBuildSizesKHR = nullptr;
 static PFN_vkCreateAccelerationStructureKHR pfn_vkCreateAccelerationStructureKHR = nullptr;
 static PFN_vkCmdBuildAccelerationStructuresKHR pfn_vkCmdBuildAccelerationStructuresKHR = nullptr;
@@ -2654,5 +2651,4 @@ struct GpuFleet {
     bool tileProbed = false;
 };
 inline GpuFleet gpuFleet;
-#endif
 }
