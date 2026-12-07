@@ -513,23 +513,6 @@ int main() {
     Eigen::Vector3f target(0.0f, 0.0f, 0.5f);
     Grid::FrameWriter writer(2, 8);
 
-
-    // for (const auto& view : views) {
-    //     ScopedFunctionTimer meh("CPU fast section");
-    //     std::cout << "\nRendering view from " << view.name << " direction (CPU Fast Pass)..." << std::endl;
-    
-    //     Camera cam;
-    //     cam.origin = view.origin;
-    //     cam.direction = (target - view.origin).normalized();
-    //     cam.up = view.up;
-    
-    //     frame cpuout = octree.fastRenderFrame(cam, height, width, frame::colormap::RGB);
-    //     writer.enqueue(std::move(cpuout), "output/fast_cpurender_" + view.name + ".bmp");
-    // }
-    // writer.drain();
-    // FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);
-
-
     {
         ScopedFunctionTimer meh("Fast section");
         Grid::InFlightFrame inflight;

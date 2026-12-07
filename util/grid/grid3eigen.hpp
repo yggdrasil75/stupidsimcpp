@@ -3537,7 +3537,6 @@ public:
     ///@param radius World-space radius around the hit point to affect.
     bool flattenSurface(const Camera& cam, int px, int py, int width, int height, float radius);
 
-    frame fastRenderFrame(const Camera& cam, int height, int width, frame::colormap colorformat = frame::colormap::RGB);
     ///@brief Quality render: path traced at ptScale resolution, then denoised and upsampled against a fast guide frame
     ///@param cam Camera to render from
     ///@param height Output height in pixels

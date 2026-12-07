@@ -24,7 +24,7 @@ using Grid::VoxelMat;
 
 static const int ANCHOR_OBJ = 1000000;
 
-enum class RenderMode { FAST_CPU, FAST_VK, SUPERBLENDED_VK };
+enum class RenderMode { FAST_VK, SUPERBLENDED_VK };
 enum class PrimType { CUBE, SPHERE, PYRAMID, CYLINDER };
 
 struct RenderSettings {
@@ -388,16 +388,21 @@ private:
     void drawRenderTab() {
         ImGui::Text("Render Mode");
         int m = (int)rs.mode;
-        ImGui::RadioButton("Fast (CPU)", &m, (int)RenderMode::FAST_CPU);
         ImGui::RadioButton("Fast (Vulkan)", &m, (int)RenderMode::FAST_VK);
         ImGui::RadioButton("Super Blended (Vulkan)", &m, (int)RenderMode::SUPERBLENDED_VK);
         rs.mode = (RenderMode)m;
+
+        bool multi = Grid::gpuFleet.multiEnabled;
+        if (ImGui::Checkbox("Multi-GPU (saved, applies next launch)", &multi)) {
+            Grid::gpuFleet.multiEnabled = multi;   // only mirrors the checkbox; the fleet is already set up
+            grid.setMultiGpu(multi, true);
+        }
+        ImGui::TextDisabled("GPUs in use: %zu", grid.activeGpuCount());
 
         ImGui::Separator();
         numI("Width", &rs.width, 8);
         numI("Height", &rs.height, 8);
         switch (rs.mode) {
-            case RenderMode::FAST_CPU:
             case RenderMode::FAST_VK:
                 ImGui::TextDisabled("No extra settings.");
                 break;
@@ -465,16 +470,10 @@ private:
     }
 
     frame renderCurrent() {
-        switch (rs.mode) {
-            case RenderMode::FAST_VK:
-                return grid.fastRenderFrameVulkan(cam, rs.height, rs.width);
-            case RenderMode::SUPERBLENDED_VK:
-                return grid.superBlendedRenderFrameVulkan(cam, rs.height, rs.width, rs.ptScale,
-                    frame::colormap::RGB, rs.samplesPerPixel, rs.maxBounces, rs.globalIllumination, rs.useLod, rs.minSamplesPerPixel);
-            case RenderMode::FAST_CPU:
-            default:
-                return grid.fastRenderFrame(cam, rs.height, rs.width);
-        }
+        if (rs.mode == RenderMode::SUPERBLENDED_VK)
+            return grid.superBlendedRenderFrameVulkan(cam, rs.height, rs.width, rs.ptScale,
+                frame::colormap::RGB, rs.samplesPerPixel, rs.maxBounces, rs.globalIllumination, rs.useLod, rs.minSamplesPerPixel);
+        return grid.fastRenderFrameVulkan(cam, rs.height, rs.width);
     }
 
     void drawViewport(GLFWwindow* window) {
