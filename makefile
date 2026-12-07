@@ -92,8 +92,19 @@ $(OBJ_DIR)/%.o: $(STB_DIR)/%.cpp
 $(OBJ_DIR)/%.o: $(GRID_DIR)/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-all: $(EXE) $(EDITOR_EXE) $(CHARACTER_EXE) $(SHADER_SPVS)
+PRIMARY_TESTS := materialtestv2 physicsroom naturetest
+PRIMARY_EXES := $(addprefix $(BIN_DIR)/,$(PRIMARY_TESTS))
+
+all: $(EXE) $(PRIMARY_EXES) $(EDITOR_EXE) $(CHARACTER_EXE) $(SHADER_SPVS)
 	@echo "Build complete for $(UNAME_S)"
+
+$(PRIMARY_EXES): $(BIN_DIR)/%: $(OBJ_DIR)/%.o $(SUPPORT_OBJS)
+	$(CXX) -o $@ $^ $(CXXFLAGS) $(LIBS)
+
+tests: $(EXE) $(PRIMARY_EXES) $(SHADER_SPVS)
+	@echo "Primary tests built: materialtest ($(EXE)) $(PRIMARY_TESTS)"
+
+.PHONY: all tests editor charactertest clean
 
 $(BIN_DIR)/wf_init.spv $(BIN_DIR)/wf_args.spv $(BIN_DIR)/wf_extend.spv $(BIN_DIR)/wf_shade.spv $(BIN_DIR)/wf_shadow.spv $(BIN_DIR)/wf_finalize.spv $(BIN_DIR)/ddgi_update.spv: $(SHADER_DIR)/wf_common.glsl $(SHADER_DIR)/vct_cone.glsl
 
@@ -123,4 +134,4 @@ charactertest: $(CHARACTER_EXE)
 	@echo "Character generator build complete for $(UNAME_S)"
 
 clean:
-	rm -f $(EXE) $(EDITOR_EXE) $(CHARACTER_EXE) $(OBJS) $(EDITOR_OBJS) $(CHARACTER_OBJS) $(SHADER_SPVS)
+	rm -f $(EXE) $(PRIMARY_EXES) $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(PRIMARY_TESTS))) $(EDITOR_EXE) $(CHARACTER_EXE) $(OBJS) $(EDITOR_OBJS) $(CHARACTER_OBJS) $(SHADER_SPVS)

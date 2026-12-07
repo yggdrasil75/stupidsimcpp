@@ -562,63 +562,31 @@ int main() {
     FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);
 
     {
-        ScopedFunctionTimer meh("Gamestyle section");
+        ScopedFunctionTimer meh("Reference Section");
         Grid::InFlightFrame inflight;
         std::string pendingName;
         bool havePending = false;
 
         for (const auto& view : views) {
-            // std::cout << "\nRendering view from " << view.name << " direction (Gamestyle Pass)..." << std::endl;
 
             Camera cam;
             cam.origin = view.origin;
             cam.direction = (target - view.origin).normalized();
             cam.up = view.up;
 
-            Grid::InFlightFrame next = octree.beginGameStyleRenderFrame(cam, height, width, frame::colormap::RGB);
+            Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(cam, height, width, 1.0f, frame::colormap::RGB,
+                                                                                 samples, bounces, false, true, samples);
             if (havePending) {
-                frame prev = octree.endGameStyleRenderFrame(inflight);
-                writer.enqueue(std::move(prev), "output/gameready_vulkanrender_" + pendingName + ".bmp");
+                frame prev = octree.endSuperBlendedRenderFrameVulkan(inflight);
+                writer.enqueue(std::move(prev), "output/reference_vulkanrender_" + pendingName + ".bmp");
             }
             inflight = next;
             pendingName = view.name;
             havePending = true;
         }
         if (havePending) {
-            frame prev = octree.endGameStyleRenderFrame(inflight);
-            writer.enqueue(std::move(prev), "output/gameready_vulkanrender_" + pendingName + ".bmp");
-        }
-    }
-    writer.drain();
-    FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);
-
-    {
-        ScopedFunctionTimer meh("Slow Section");
-        Grid::InFlightFrame inflight;
-        std::string pendingName;
-        bool havePending = false;
-
-        for (const auto& view : views) {
-            // std::cout << "\nRendering view from " << view.name << " direction (Slow " << samples << " Samples Pass)..." << std::endl;
-
-            Camera cam;
-            cam.origin = view.origin;
-            cam.direction = (target - view.origin).normalized();
-            cam.up = view.up;
-
-            Grid::InFlightFrame next = octree.beginRenderFrameVulkan(cam, height, width, frame::colormap::RGB, samples, bounces, false, true);
-            if (havePending) {
-                frame prev = octree.endRenderFrameVulkan(inflight);
-                writer.enqueue(std::move(prev), "output/slow_vulkanrender_" + pendingName + ".bmp");
-            }
-            inflight = next;
-            pendingName = view.name;
-            havePending = true;
-            // std::cout << "slow submitted" << std::endl;
-        }
-        if (havePending) {
-            frame prev = octree.endRenderFrameVulkan(inflight);
-            writer.enqueue(std::move(prev), "output/slow_vulkanrender_" + pendingName + ".bmp");
+            frame prev = octree.endSuperBlendedRenderFrameVulkan(inflight);
+            writer.enqueue(std::move(prev), "output/reference_vulkanrender_" + pendingName + ".bmp");
         }
     }
     writer.drain();
@@ -651,38 +619,6 @@ int main() {
         if (havePending) {
             frame prev = octree.endSuperBlendedRenderFrameVulkan(inflight);
             writer.enqueue(std::move(prev), "output/slow_superblendrender_" + pendingName + ".bmp");
-        }
-    }
-    writer.drain();
-    FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);
-
-    {
-        ScopedFunctionTimer meh("Blend Section");
-        Grid::InFlightFrame inflight;
-        std::string pendingName;
-        bool havePending = false;
-
-        for (const auto& view : views) {
-            // std::cout << "\nRendering view from " << view.name << " direction (Blend Pass)..." << std::endl;
-
-            Camera cam;
-            cam.origin = view.origin;
-            cam.direction = (target - view.origin).normalized();
-            cam.up = view.up;
-
-            Grid::InFlightFrame next = octree.beginBlendedRenderFrameVulkan(cam, height, width, blendedfactor, frame::colormap::RGB, blendedsamples, bounces, false, true);
-            if (havePending) {
-                frame prev = octree.endBlendedRenderFrameVulkan(inflight);
-                writer.enqueue(std::move(prev), "output/slow_blendrender_" + pendingName + ".bmp");
-            }
-            inflight = next;
-            pendingName = view.name;
-            havePending = true;
-            // std::cout << "blended submitted" << std::endl;
-        }
-        if (havePending) {
-            frame prev = octree.endBlendedRenderFrameVulkan(inflight);
-            writer.enqueue(std::move(prev), "output/slow_blendrender_" + pendingName + ".bmp");
         }
     }
     writer.drain();
@@ -735,7 +671,6 @@ int main() {
             havePending = true;
 
             // frame out = octree.superBlendedRenderFrameVulkan(cam, height * 2, width * 2, blendedfactor, frame::colormap::RGB, videosamples, bounces, false);
-            // frame out = octree.renderFrameVulkan(cam, height, width, frame::colormap::RGB, videosamples, bounces, false, true);
             // videoFrames.push_back(std::move(out));
             // writer.enqueue(std::move(out), "output/materialframes/debug_material_" + std::to_string(frameCounter) + ".bmp");
         }

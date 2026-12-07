@@ -724,7 +724,8 @@ public:
         
         if (slowRender) {
             #ifdef VULKAN_SUPPORT
-            currentPreviewFrame = sim.grid.renderFrameVulkan(cam, outHeight, outWidth, frame::colormap::RGB, 3, reflectCount, useLod);
+            currentPreviewFrame = sim.grid.superBlendedRenderFrameVulkan(cam, outHeight, outWidth, 0.5f, frame::colormap::RGB,
+                                                                         8, reflectCount, globalIllumination, useLod);
             #else
             currentPreviewFrame = sim.grid.renderFrame(cam, outHeight, outWidth, frame::colormap::RGB, 3, reflectCount, globalIllumination, useLod);
             #endif

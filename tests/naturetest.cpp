@@ -472,9 +472,10 @@ int main() {
             cam.fov = v.fov;
             std::cout << "Rendering " << pass.name << " / " << v.name
                       << " (" << cfg::samples << " spp)..." << std::endl;
-            frame out = octree.renderFrameVulkan(cam, cfg::height, cfg::width,
-                                                 frame::colormap::RGB,
-                                                 cfg::samples, cfg::bounces, false, true);
+            frame out = octree.superBlendedRenderFrameVulkan(cam, cfg::height, cfg::width, 1.0f,
+                                                             frame::colormap::RGB,
+                                                             cfg::samples, cfg::bounces, false, true,
+                                                             cfg::samples);
             BMPWriter::saveBMP("output/nature/" + pass.name + "_" + v.name + ".bmp", out);
         }
         FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);

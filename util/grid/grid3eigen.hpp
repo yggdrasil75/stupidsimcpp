@@ -379,14 +379,6 @@ private:
     ///@brief Incremental counter for keeping track of rendering frames
     std::atomic<uint32_t> frameCounter_{0};
 
-    ProgressiveAccum progAccum_;
-
-    ///@brief Bumped whenever geometry/materials change so accumulation resets.
-    std::atomic<uint64_t> sceneEpoch_{0};
-
-    ///@brief Master switch for cross-frame accumulation (single-GPU path only).
-    bool progressiveAccumEnabled_ = true;
-
     ///@brief Minimum volume threshold for generating LOD blocks
     float minLodVolume_ = 0.0f;
     
@@ -3546,22 +3538,22 @@ public:
     bool flattenSurface(const Camera& cam, int px, int py, int width, int height, float radius);
 
     frame fastRenderFrame(const Camera& cam, int height, int width, frame::colormap colorformat = frame::colormap::RGB);
-    frame blendedRenderFrameVulkan(const Camera& cam, int height, int width, float pbrScale = 0.5f,
-                frame::colormap colorformat = frame::colormap::RGB, int samplesPerPixel = 1,
-                int maxBounces = 4, bool globalIllumination = false, bool useLod = true);
+    ///@brief Quality render: path traced at ptScale resolution, then denoised and upsampled against a fast guide frame
+    ///@param cam Camera to render from
+    ///@param height Output height in pixels
+    ///@param width Output width in pixels
+    ///@param ptScale Path tracing resolution as a fraction of the output (1.0 = full resolution)
+    ///@param colorformat Pixel format of the returned frame
+    ///@param samplesPerPixel Maximum samples per path traced pixel
+    ///@param maxBounces Maximum bounces per path
+    ///@param globalIllumination Enables the world-space caches (world cache, DDGI)
+    ///@param useLod Allows level-of-detail lookups
+    ///@param minSamplesPerPixel Minimum samples per pixel; equal to samplesPerPixel gives uniform sampling
+    ///@return The finished frame
     frame superBlendedRenderFrameVulkan(const Camera& cam, int height, int width, float ptScale = 0.25f,
                 frame::colormap colorformat = frame::colormap::RGB, int samplesPerPixel = 100,
                 int maxBounces = 4, bool globalIllumination = true, bool useLod = false,
                 int minSamplesPerPixel = 4);
-    frame GameStyleRenderFrame(const Camera& cam, int height, int width,
-                frame::colormap colorformat = frame::colormap::RGB);
-
-    ///@brief Records and submits a blended frame, returning without waiting
-    InFlightFrame beginBlendedRenderFrameVulkan(const Camera& cam, int height, int width, float pbrScale = 0.5f,
-                frame::colormap colorformat = frame::colormap::RGB, int samplesPerPixel = 1,
-                int maxBounces = 4, bool globalIllumination = false, bool useLod = true);
-    ///@brief Waits on a submitted blended frame and reads its pixels back
-    frame endBlendedRenderFrameVulkan(InFlightFrame& pending);
 
     ///@brief Records and submits a superblended frame, returning without waiting
     InFlightFrame beginSuperBlendedRenderFrameVulkan(const Camera& cam, int height, int width, float ptScale = 0.25f,
@@ -3571,12 +3563,12 @@ public:
     ///@brief Waits on a submitted superblended frame and reads its pixels back
     frame endSuperBlendedRenderFrameVulkan(InFlightFrame& pending);
 
-    ///@brief Records and submits a gamestyle frame, returning without waiting
-    InFlightFrame beginGameStyleRenderFrame(const Camera& cam, int height, int width,
-                frame::colormap colorformat = frame::colormap::RGB);
-    ///@brief Waits on a submitted gamestyle frame and reads its pixels back
-    frame endGameStyleRenderFrame(InFlightFrame& pending);
-
+    ///@brief Preview render: one primary ray per pixel with headlight shading, for checking what is in the scene
+    ///@param cam Camera to render from
+    ///@param height Output height in pixels
+    ///@param width Output width in pixels
+    ///@param colorformat Pixel format of the returned frame
+    ///@return The finished frame
     frame fastRenderFrameVulkan(const Camera& cam, int height, int width, frame::colormap colorformat = frame::colormap::RGB);
 
     ///@brief Rebuild the brick world from the octree and upload it in full. Runs
@@ -3657,15 +3649,6 @@ public:
                 frame::colormap colorformat = frame::colormap::RGB);
     ///@brief Waits on a submitted fast frame and reads its pixels back
     frame endFastRenderFrameVulkan(InFlightFrame& pending);
-    frame renderFrameVulkan(const Camera& cam, int height, int width, frame::colormap colorformat = frame::colormap::RGB,
-        int samplesPerPixel = 2, int maxBounces = 4, bool globalIllumination = false, bool useLod = true);
-
-    ///@brief Records and submits an offline frame, returning without waiting
-    InFlightFrame beginRenderFrameVulkan(const Camera& cam, int height, int width,
-        frame::colormap colorformat = frame::colormap::RGB,
-        int samplesPerPixel = 2, int maxBounces = 4, bool globalIllumination = false, bool useLod = true);
-    ///@brief Waits on a submitted offline frame and reads its pixels back
-    frame endRenderFrameVulkan(InFlightFrame& pending);
 
     void stepPhysics(float dt);
 

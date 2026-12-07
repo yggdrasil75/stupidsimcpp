@@ -24,14 +24,13 @@ using Grid::VoxelMat;
 
 static const int ANCHOR_OBJ = 1000000;
 
-enum class RenderMode { FAST_CPU, GAMESTYLE, FAST_VK, BLENDED_VK, SUPERBLENDED_VK, OFFLINE_VK };
+enum class RenderMode { FAST_CPU, FAST_VK, SUPERBLENDED_VK };
 enum class PrimType { CUBE, SPHERE, PYRAMID, CYLINDER };
 
 struct RenderSettings {
     RenderMode mode = RenderMode::FAST_VK;
     int width = 640;
     int height = 640;
-    float pbrScale = 0.5f;
     float ptScale = 0.25f;
     int samplesPerPixel = 2;
     int minSamplesPerPixel = 4;
@@ -390,11 +389,8 @@ private:
         ImGui::Text("Render Mode");
         int m = (int)rs.mode;
         ImGui::RadioButton("Fast (CPU)", &m, (int)RenderMode::FAST_CPU);
-        ImGui::RadioButton("Game Style", &m, (int)RenderMode::GAMESTYLE);
         ImGui::RadioButton("Fast (Vulkan)", &m, (int)RenderMode::FAST_VK);
-        ImGui::RadioButton("Blended (Vulkan)", &m, (int)RenderMode::BLENDED_VK);
         ImGui::RadioButton("Super Blended (Vulkan)", &m, (int)RenderMode::SUPERBLENDED_VK);
-        ImGui::RadioButton("Offline PT (Vulkan)", &m, (int)RenderMode::OFFLINE_VK);
         rs.mode = (RenderMode)m;
 
         ImGui::Separator();
@@ -402,27 +398,13 @@ private:
         numI("Height", &rs.height, 8);
         switch (rs.mode) {
             case RenderMode::FAST_CPU:
-            case RenderMode::GAMESTYLE:
             case RenderMode::FAST_VK:
                 ImGui::TextDisabled("No extra settings.");
-                break;
-            case RenderMode::BLENDED_VK:
-                numF("PBR scale", &rs.pbrScale);
-                numI("Samples/pixel", &rs.samplesPerPixel);
-                numI("Max bounces", &rs.maxBounces);
-                ImGui::Checkbox("Global illumination", &rs.globalIllumination);
-                ImGui::Checkbox("Use LOD", &rs.useLod);
                 break;
             case RenderMode::SUPERBLENDED_VK:
                 numF("PT scale", &rs.ptScale);
                 numI("Samples/pixel", &rs.samplesPerPixel);
                 numI("Min samples/pixel", &rs.minSamplesPerPixel);
-                numI("Max bounces", &rs.maxBounces);
-                ImGui::Checkbox("Global illumination", &rs.globalIllumination);
-                ImGui::Checkbox("Use LOD", &rs.useLod);
-                break;
-            case RenderMode::OFFLINE_VK:
-                numI("Samples/pixel", &rs.samplesPerPixel);
                 numI("Max bounces", &rs.maxBounces);
                 ImGui::Checkbox("Global illumination", &rs.globalIllumination);
                 ImGui::Checkbox("Use LOD", &rs.useLod);
@@ -484,19 +466,11 @@ private:
 
     frame renderCurrent() {
         switch (rs.mode) {
-            case RenderMode::GAMESTYLE:
-                return grid.GameStyleRenderFrame(cam, rs.height, rs.width);
             case RenderMode::FAST_VK:
                 return grid.fastRenderFrameVulkan(cam, rs.height, rs.width);
-            case RenderMode::BLENDED_VK:
-                return grid.blendedRenderFrameVulkan(cam, rs.height, rs.width, rs.pbrScale,
-                    frame::colormap::RGB, rs.samplesPerPixel, rs.maxBounces, rs.globalIllumination, rs.useLod);
             case RenderMode::SUPERBLENDED_VK:
                 return grid.superBlendedRenderFrameVulkan(cam, rs.height, rs.width, rs.ptScale,
                     frame::colormap::RGB, rs.samplesPerPixel, rs.maxBounces, rs.globalIllumination, rs.useLod, rs.minSamplesPerPixel);
-            case RenderMode::OFFLINE_VK:
-                return grid.renderFrameVulkan(cam, rs.height, rs.width, frame::colormap::RGB,
-                    rs.samplesPerPixel, rs.maxBounces, rs.globalIllumination, rs.useLod);
             case RenderMode::FAST_CPU:
             default:
                 return grid.fastRenderFrame(cam, rs.height, rs.width);

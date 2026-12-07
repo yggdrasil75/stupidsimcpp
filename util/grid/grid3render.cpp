@@ -849,119 +849,6 @@ static void runWavefrontTilesMultiGPU(int width, int height, const GPUCameraData
 }
 
 template<typename T>
-InFlightFrame Octree<T>::beginRenderFrameVulkan(const Camera& cam, int height, int width, frame::colormap colorformat, int samplesPerPixel,
-                int maxBounces, bool globalIllumination, bool useLod) {
-    TIME_FUNCTION;
-    vkCtx.awaitPostPass();
-    vkCtx.awaitAllFastFrames();
-    updateStreaming(cam);
-    // optimize();
-    gpuFleet.init();
-    Vec3 brickMin, brickMax;
-    int emissiveCount = 0;
-    const bool sceneChanged = prepareWavefrontScene(brickMin, brickMax, emissiveCount);
-
-    float aspect = static_cast<float>(width) / height;
-    float fovRad = cam.fovRad();
-    float tanHalfFov = tan(fovRad * 0.5f);
-    float invFogRange = 1.0f / std::max(0.001f, maxDistance_ - lodMinDistance_);
-
-    size_t skyW, skyH;
-    const std::vector<Eigen::Vector4f>& skyData = getCachedSkyData(skyW, skyH);
-
-    Vec3 camBasisRight_, camBasisUp_, camBasisFwd_;
-    cam.orthonormalBasis(camBasisRight_, camBasisUp_, camBasisFwd_);
-    GPUCameraData camData = {
-        cam.origin, lodMinDistance_, camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, maxDistance_,
-        skylight_, tanHalfFov * aspect, backgroundColor_, tanHalfFov,
-        width, height, maxBounces, useLod ? 1 : 0, invFogRange, frameCounter_,
-        (int)skyW, (int)skyH, 0, 0, globalIllumination ? 1 : 0, 
-        0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, samplesPerPixel
-    };
-    camData.sellWidth = SELL_LUT_WAVELENGTHS;
-    camData.sellSecondary = SELL_LUT_SECONDARY;
-
-    const Vec3 curOrigin = cam.origin;
-    const Vec3 curDir = cam.direction.normalized();
-    const Vec3 curUp = cam.up.normalized();
-    const uint64_t curEpoch = sceneEpoch_.load(std::memory_order_relaxed);
-    const bool singleGPU = gpuFleet.count() <= 1;
-
-    auto sameVec = [](const Vec3& a, const Vec3& b) {
-        return (a - b).squaredNorm() <= 1e-16f;
-    };
-    bool canAccumulate =
-        progressiveAccumEnabled_ && singleGPU && !sceneChanged &&
-        progAccum_.valid &&
-        progAccum_.width == width && progAccum_.height == height &&
-        progAccum_.sceneEpoch == curEpoch &&
-        sameVec(progAccum_.camOrigin, curOrigin) &&
-        sameVec(progAccum_.camDir, curDir) &&
-        sameVec(progAccum_.camUp, curUp) &&
-        progAccum_.tanfovx == camData.tanfovx &&
-        progAccum_.tanfovy == camData.tanfovy;
-
-    const int sampleOffset = canAccumulate ? progAccum_.samples : 0;
-    const int accumulatedSamples = (progressiveAccumEnabled_ && singleGPU) ? 
-                    sampleOffset + samplesPerPixel : samplesPerPixel;
-
-    if (progressiveAccumEnabled_ && singleGPU) {
-        camData.currentSampleOffset = sampleOffset;
-        camData.targetSamples = accumulatedSamples + 1;
-    }
-
-    size_t pixFloats = width * height * 5;
-    size_t outSize = pixFloats * sizeof(float);
-    for (size_t g = 0; g < gpuFleet.count(); ++g) {
-        auto& ctx = gpuFleet.ctx(g);
-        uploadFogVolumes(ctx, camData, fogVolumes_);
-        ctx.updateCommonBuffers(outSize, camData);
-        ctx.updateSkyboxBuffer(skyData);
-    }
-
-    if (canAccumulate) {
-        vkCtx.restoreAccum(outSize);
-    }
-
-    runWavefrontTilesMultiGPU(width, height, camData, samplesPerPixel, maxBounces,
-                              sampleOffset, pixFloats, outSize);
-
-    if (progressiveAccumEnabled_ && singleGPU) {
-        vkCtx.saveAccum(outSize);
-    }
-
-    frameCounter_++;
-
-    if (progressiveAccumEnabled_ && singleGPU) {
-        progAccum_.valid = true;
-        progAccum_.samples = accumulatedSamples;
-        progAccum_.width = width;
-        progAccum_.height = height;
-        progAccum_.camOrigin = curOrigin;
-        progAccum_.camDir = curDir;
-        progAccum_.camUp = curUp;
-        progAccum_.tanfovx = camData.tanfovx;
-        progAccum_.tanfovy = camData.tanfovy;
-        progAccum_.sceneEpoch = curEpoch;
-    } else {
-        progAccum_.valid = false;
-    }
-
-    if (!vkCtx.svgfEnabled || !vkCtx.submitSVGF(width, height, accumulatedSamples, camData)) {
-        vkCtx.submitSmooth(width, height, accumulatedSamples);
-    }
-
-    InFlightFrame pending;
-    pending.width = width;
-    pending.height = height;
-    pending.outSize = outSize;
-    pending.colorformat = colorformat;
-    pending.pending = true;
-    pending.postSlot = vkCtx.lastPostSlot;
-    return pending;
-}
-
-template<typename T>
 static frame collectFinalOut(InFlightFrame& pending) {
     if (!pending.pending) return frame();
     vkCtx.awaitPostSlot(pending.postSlot);
@@ -978,20 +865,6 @@ static frame collectFinalOut(InFlightFrame& pending) {
     return outFrame;
 }
 
-
-template<typename T>
-frame Octree<T>::endRenderFrameVulkan(InFlightFrame& pending) {
-    TIME_FUNCTION;
-    return collectFinalOut<T>(pending);
-}
-
-template<typename T>
-frame Octree<T>::renderFrameVulkan(const Camera& cam, int height, int width, frame::colormap colorformat, int samplesPerPixel,
-                int maxBounces, bool globalIllumination, bool useLod) {
-    InFlightFrame pending = beginRenderFrameVulkan(cam, height, width, colorformat, samplesPerPixel,
-                                                   maxBounces, globalIllumination, useLod);
-    return endRenderFrameVulkan(pending);
-}
 
 template<typename T>
 InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& cam, int height, int width, frame::colormap colorformat) {
@@ -1063,99 +936,6 @@ frame Octree<T>::fastRenderFrameVulkan(const Camera& cam, int height, int width,
     return endFastRenderFrameVulkan(pending);
 }
 
-template<typename T>
-InFlightFrame Octree<T>::beginBlendedRenderFrameVulkan(const Camera& cam, int height, int width, float pbrScale,
-                frame::colormap colorformat, int samplesPerPixel, int maxBounces, bool globalIllumination, bool useLod) {
-    TIME_FUNCTION;
-    vkCtx.awaitPostPass();
-    vkCtx.awaitAllFastFrames();
-    updateStreaming(cam);
-    // optimize();
-    gpuFleet.init();
-    Vec3 globalMin, globalMax;
-    int emissiveCount = 0;
-    prepareWavefrontScene(globalMin, globalMax, emissiveCount);
-
-    float aspect = static_cast<float>(width) / height;
-    float fovRad = cam.fovRad();
-    float tanHalfFov = tan(fovRad * 0.5f);
-    float invFogRange = 1.0f / std::max(0.001f, maxDistance_ - lodMinDistance_);
-
-    size_t skyW, skyH;
-    const std::vector<Eigen::Vector4f>& skyData = getCachedSkyData(skyW, skyH);
-    vkCtx.updateSkyboxBuffer(skyData);
-
-    int lowW = std::max(1, static_cast<int>(width * pbrScale));
-    int lowH = std::max(1, static_cast<int>(height * pbrScale));
-
-    Vec3 camBasisRight_, camBasisUp_, camBasisFwd_;
-    cam.orthonormalBasis(camBasisRight_, camBasisUp_, camBasisFwd_);
-    GPUCameraData pbrCamData = {
-        cam.origin, lodMinDistance_, camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, maxDistance_,
-        skylight_, tanHalfFov * aspect, backgroundColor_, tanHalfFov,
-        lowW, lowH, maxBounces, useLod ? 1 : 0, invFogRange, frameCounter_,
-        (int)skyW, (int)skyH, 0, 0, globalIllumination ? 1 : 0, 
-        0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, samplesPerPixel,
-        SELL_LUT_WAVELENGTHS, SELL_LUT_SECONDARY
-    };
-
-    size_t pixFloats = lowW * lowH * 5;
-    size_t pbrOutSize = pixFloats * sizeof(float);
-    for (size_t g = 0; g < gpuFleet.count(); ++g) {
-        auto& ctx = gpuFleet.ctx(g);
-        uploadFogVolumes(ctx, pbrCamData, fogVolumes_);
-        ctx.updateCommonBuffers(pbrOutSize, pbrCamData);
-        ctx.updateSkyboxBuffer(skyData);
-    }
-
-    runWavefrontTilesMultiGPU(lowW, lowH, pbrCamData, samplesPerPixel, maxBounces, 0, pixFloats, pbrOutSize);
-
-    vkCtx.dispatchSmoothPasses(lowW, lowH, samplesPerPixel, 2, false);
-    vkCtx.ensureLowResBuffer(pbrOutSize);
-    vkCtx.copyBuffer(vkCtx.device, vkCtx.outBuffer, vkCtx.lowResOutBuffer, pbrOutSize);
-
-    GPUCameraData fastCamData = {
-        cam.origin, lodMinDistance_, camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, maxDistance_,
-        skylight_, tanHalfFov * aspect, backgroundColor_, tanHalfFov,
-        width, height, 1, useLod ? 1 : 0, invFogRange, frameCounter_++, (int)skyW, (int)skyH, 0, 1, 0, 
-        0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, 1
-    };
-
-    size_t fastOutSize = width * height * 5 * sizeof(float);
-    vkCtx.updateCommonBuffers(fastOutSize, fastCamData);
-
-    updateBrickRadianceVolume(cam, globalMin, globalMax);
-
-    fastCamData.tileOffsetX = 0;
-    fastCamData.tileOffsetY = 0;
-    vkCtx.updateCameraData(fastCamData);
-    vkCtx.dispatchFastFullFrame(width, height, fastOutSize);
-    vkCtx.dispatchBlend(width, height, lowW, lowH, pbrScale, 1, true);
-
-    InFlightFrame pending;
-    pending.width = width;
-    pending.height = height;
-    pending.outSize = size_t(width) * size_t(height) * 5 * sizeof(float);
-    pending.colorformat = colorformat;
-    pending.pending = true;
-    pending.postSlot = vkCtx.lastPostSlot;
-    return pending;
-}
-
-template<typename T>
-frame Octree<T>::endBlendedRenderFrameVulkan(InFlightFrame& pending) {
-    TIME_FUNCTION;
-    return collectFinalOut<T>(pending);
-}
-
-template<typename T>
-frame Octree<T>::blendedRenderFrameVulkan(const Camera& cam, int height, int width, float pbrScale,
-                frame::colormap colorformat, int samplesPerPixel, int maxBounces, bool globalIllumination, bool useLod) {
-    InFlightFrame pending = beginBlendedRenderFrameVulkan(cam, height, width, pbrScale, colorformat,
-                                                          samplesPerPixel, maxBounces, globalIllumination, useLod);
-    return endBlendedRenderFrameVulkan(pending);
-}
-
 ///@brief Order emissive proxy indices by radiant power so pickLight's best-first scan works
 static void sortLightsByPower(const std::vector<GPURenderData>& points,
                               const std::vector<RenderMaterial>& materials,
@@ -1179,78 +959,6 @@ static void sortLightsByPower(const std::vector<GPURenderData>& points,
     std::sort(lightRefs.begin(), lightRefs.end(),
               [](const LightRef& a, const LightRef& b) { return a.power > b.power; });
     for (size_t k = 0; k < lightRefs.size(); ++k) lights[k] = lightRefs[k].idx;
-}
-
-template<typename T>
-InFlightFrame Octree<T>::beginGameStyleRenderFrame(const Camera& cam, int height, int width, frame::colormap colorformat) {
-    TIME_FUNCTION;
-    updateStreaming(cam);
-    gpuFleet.init();
-    int emissiveCount = 0;
-    prepareBrickFrame(cam, emissiveCount);
-
-    float aspect = static_cast<float>(width) / height;
-    float tanHalfFov = tan(cam.fovRad() * 0.5f);
-    float invFogRange = 1.0f / std::max(0.001f, maxDistance_ - lodMinDistance_);
-    size_t skyW, skyH;
-    const std::vector<Eigen::Vector4f>& skyData = getCachedSkyData(skyW, skyH);
-    vkCtx.awaitAllFastFrames();
-    vkCtx.updateSkyboxBuffer(skyData);
-    Vec3 camBasisRight_, camBasisUp_, camBasisFwd_;
-    cam.orthonormalBasis(camBasisRight_, camBasisUp_, camBasisFwd_);
-    GPUCameraData fastCamData = {
-        cam.origin, lodMinDistance_, camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, maxDistance_,
-        skylight_, tanHalfFov * aspect, backgroundColor_, tanHalfFov,
-        width, height, 1, 1, invFogRange, frameCounter_++, (int)skyW, (int)skyH, 0, 1, 2,
-        0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, 1
-    };
-    size_t fastOutSize = size_t(width) * size_t(height) * 5 * sizeof(float);
-    vkCtx.updateCommonBuffers(fastOutSize, fastCamData);
-    vkCtx.updateCameraData(fastCamData);
-
-    InFlightFrame pending;
-    pending.width = width;
-    pending.height = height;
-    pending.outSize = fastOutSize;
-    pending.colorformat = colorformat;
-    pending.pending = true;
-    pending.slot = vkCtx.submitFastFullFrame(width, height, fastOutSize);
-    return pending;
-}
-
-template<typename T>
-frame Octree<T>::endGameStyleRenderFrame(InFlightFrame& pending) {
-    TIME_FUNCTION;
-    if (!pending.pending) return frame();
-
-    vkCtx.awaitFastFullFrame(pending.slot);
-    vkCtx.recordFastGpuTime(pending.slot);
-    pending.pending = false;
-
-    const int width = pending.width;
-    const int height = pending.height;
-    frame outFrame(width, height, pending.colorformat);
-    std::vector<float> guide(size_t(width) * size_t(height) * 5);
-    {
-        const float* raw = vkCtx.readbackSlot(pending.slot);
-        if (raw) memcpy(guide.data(), raw, pending.outSize);
-    }
-
-    std::vector<float> colorBuffer(size_t(width) * size_t(height) * 3);
-    for (size_t px = 0; px < size_t(width) * size_t(height); ++px) {
-        colorBuffer[px * 3 + 0] = guide[px * 5 + 0];
-        colorBuffer[px * 3 + 1] = guide[px * 5 + 1];
-        colorBuffer[px * 3 + 2] = guide[px * 5 + 2];
-    }
-
-    outFrame.setData(colorBuffer, frame::colormap::RGB);
-    return outFrame;
-}
-
-template<typename T>
-frame Octree<T>::GameStyleRenderFrame(const Camera& cam, int height, int width, frame::colormap colorformat) {
-    InFlightFrame pending = beginGameStyleRenderFrame(cam, height, width, colorformat);
-    return endGameStyleRenderFrame(pending);
 }
 
 template<typename T>
@@ -1418,7 +1126,7 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
 
     runWavefrontTilesMultiGPU(lowW, lowH, pbrCamData, samplesPerPixel, maxBounces, 1, pixFloats, pbrOutSize, true);
 
-    if (!vkCtx.submitSVGF(lowW, lowH, samplesPerPixel, pbrCamData, false)) {
+    if (!vkCtx.svgfEnabled || !vkCtx.submitSVGF(lowW, lowH, samplesPerPixel, pbrCamData, false)) {
         vkCtx.dispatchSmoothPasses(lowW, lowH, samplesPerPixel, 2, false);
     }
     vkCtx.ensureLowResBuffer(pbrOutSize);
@@ -1580,7 +1288,6 @@ bool Octree<T>::prepareWavefrontScene(Vec3& boundsMin, Vec3& boundsMax, int& emi
     TIME_FUNCTION;
     ensureBricksUploaded(boundsMin, boundsMax);
     const bool sceneChanged = brickUploadWasFull_ || !brickUploadTouched_.empty();
-    if (sceneChanged) sceneEpoch_.fetch_add(1, std::memory_order_relaxed);
 
     const std::vector<GPUMaterial>* gpuMaterials = nullptr;
     const std::vector<float>* sellLUT = nullptr;
