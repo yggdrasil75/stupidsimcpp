@@ -115,6 +115,7 @@ void main() {
 
     ivec3 cmin = ivec3(floor((bmin - vp.volMin) * vp.invVoxelSize));
     ivec3 cmax = ivec3(floor((bmax - vp.volMin) * vp.invVoxelSize));
+    if (any(lessThan(cmax, ivec3(0))) || any(greaterThanEqual(cmin, vp.gridRes))) return;
     cmin = clamp(cmin, ivec3(0), vp.gridRes - 1);
     cmax = clamp(cmax, ivec3(0), vp.gridRes - 1);
 

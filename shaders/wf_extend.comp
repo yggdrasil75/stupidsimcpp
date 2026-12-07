@@ -197,7 +197,7 @@ void main() {
         return;
     }
 
-    if (hitIndex < 0 || uint(hitIndex) >= bp.brickCount * uint(BRICK_VOXELS)) {
+    if (hitIndex < 0 || uint(hitIndex) >= bp.brickCount * uint(BRICK_ID_STRIDE)) {
         p.i1.w &= ~FLAG_ALIVE;
         pathsHot[slot] = p;
         return;

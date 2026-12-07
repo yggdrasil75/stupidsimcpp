@@ -1,441 +1,6 @@
 #include "grid3eigen.hpp"
 namespace Grid {
 
-template<typename T>
-void Octree<T>::buildRender(RenderBuffer_<T>& buffer) {
-    // TIME_FUNCTION;
-    buffer.clear();
-    if (root_ == INVALID_IDX) return;
-    buffer.nodes.emplace_back();
-    buffer.points.reserve(size);
-
-    std::unordered_map<int, std::shared_ptr<GridObject_<T>>> localObjects;
-    {
-        s_lock lock(objectsMutex_);
-        localObjects = objects_;
-    }
-
-    {
-        s_lock matLock(renderMaterials_.mutex);
-        buffer.materials = renderMaterials_.materials;
-    }
-    buffer.defaultMatIdx = buffer.materials.size();
-    buffer.materials.push_back(RenderMaterial());
-
-    buildRenderNodeAt(root_, buffer, 0, localObjects);
-}
-
-static inline bool reuseEligible(const RenderMaterial& mat, float alpha) {
-    if ((1.0f - alpha) > REUSE_MAX_TRANSMISSION) return false;
-    if (mat.roughness < REUSE_MIN_ROUGHNESS) return false;
-    if (mat.metallic > 0.5f && mat.roughness < 0.5f) return false;
-    return true;
-}
-
-template<typename T>
-void Octree<T>::buildRenderNodeAt(uint32_t nodeIndex, RenderBuffer_<T>& buffer, uint32_t nodeIdx, const std::unordered_map<int, std::shared_ptr<GridObject>>& localObjects) {
-    const OctreeNode_<T>* node = nodeAt(nodeIndex);
-    if (!node) return;
-    bool isLoaded = node->isLoaded();
-    
-    RenderNode_<T> rnode;
-    rnode.center = node->center;
-    rnode.nodeSize = node->nodeSize;
-    rnode.isLeaf = node->isLeaf();
-    rnode.isLoaded = isLoaded;
-    rnode.originalNode = nodeIndex;
-    
-    rnode.firstPoint = static_cast<uint32_t>(buffer.points.size());
-    if (isLoaded) {
-        const auto pts = pointsView(nodeIndex);
-        for (const auto& pt : pts) {
-            if (!pt || !pt->isActive() || !pt->isVisible()) continue; 
-            RenderData rd;
-            rd.position = pt->position;
-            rd.size = pt->size;
-            rd.color = pt->color;
-            
-            rd.materialIdx = (pt->renderMatIdx < buffer.defaultMatIdx) ? pt->renderMatIdx : buffer.defaultMatIdx;
-            
-            rd.objectId = pt->objectId;
-            rd.extent = EXTENT_UNIT;
-
-            const bool settled = pt->isSettled();
-            rd.extent = extentSetStatic(rd.extent, settled);
-            rd.extent = extentSetReusable(rd.extent,
-                            settled && reuseEligible(buffer.materials[rd.materialIdx], rd.color.w()));
-            buffer.points.push_back(rd);
-        }
-    }
-
-    const uint32_t rawCount = static_cast<uint32_t>(buffer.points.size()) - rnode.firstPoint;
-    uint32_t reuseSig = 0;
-    for (uint32_t i = 0; i < rawCount; ++i) {
-        const uint32_t bits = buffer.points[rnode.firstPoint + i].extent
-                                & (EXTENT_STATIC_BIT | EXTENT_REUSE_BIT);
-        reuseSig ^= (bits >> 30) + 0x9e3779b9u + (reuseSig << 6) + (reuseSig >> 2);
-    }
-
-    auto cacheIt = buffer.mergeCache.find(nodeIndex);
-    const bool cacheUsable = !node->isDirty() && cacheIt != buffer.mergeCache.end()
-                             && cacheIt->second.sourceCount == rawCount;
-    if (cacheUsable) {
-        buffer.points.resize(rnode.firstPoint);
-        for (const RenderData& b : cacheIt->second.boxes) buffer.points.push_back(b);
-        rnode.pointCount = static_cast<uint32_t>(cacheIt->second.boxes.size());
-    } else {
-        rnode.pointCount = mergeLeafPoints(buffer, rnode.firstPoint);
-        MergeCacheEntry entry;
-        entry.sourceCount = rawCount;
-        entry.reuseSignature = reuseSig;
-        entry.boxes.assign(buffer.points.begin() + rnode.firstPoint, buffer.points.end());
-        buffer.mergeCache[nodeIndex] = std::move(entry);
-        if (isLoaded) const_cast<OctreeNode_<T>*>(node)->setDirty(false);
-    }
-    
-    rnode.lodPoint = -1;
-    auto lodData = lodOf(nodeIndex);
-    if (lodData) {
-        RenderData ld;
-        ld.position = lodData->position;
-        ld.size = lodData->size;
-        ld.color = lodData->color;
-
-        ld.materialIdx = (lodData->renderMatIdx < buffer.defaultMatIdx)
-                             ? lodData->renderMatIdx : buffer.defaultMatIdx;
-
-        ld.objectId = lodData->objectId;
-        ld.extent = EXTENT_UNIT;
-        rnode.lodPoint = static_cast<int32_t>(buffer.points.size());
-        buffer.points.push_back(ld);
-    }
-    
-    rnode.childMask = 0;
-    rnode.firstChild = 0;
-    
-    if (!node->isLeaf() && isLoaded) {
-        const uint32_t srcFirstChild = node->firstChild;
-        const uint8_t mask = node->childMask;
-        node = nullptr;
-        int childCount = 0;
-        for (int i = 0; i < 8; ++i) {
-            if (mask & (1 << i)) childCount++;
-        }
-        rnode.childMask = mask;
-        if (childCount > 0) {
-            rnode.firstChild = static_cast<uint32_t>(buffer.nodes.size());
-            buffer.nodes.resize(buffer.nodes.size() + childCount);
-            int cidx = 0;
-            for (int i = 0; i < 8; ++i) {
-                if (mask & (1 << i)) {
-                    buildRenderNodeAt(srcFirstChild + i, buffer, rnode.firstChild + cidx, localObjects);
-                    cidx++;
-                }
-            }
-        }
-    }
-    
-    buffer.nodes[nodeIdx] = rnode;
-}
-
-struct MergeCell {
-    uint32_t src;
-    uint32_t claimedBy;
-};
-
-using MergeLattice = std::unordered_map<std::array<int64_t, 3>, MergeCell, Vec3i64Hash>;
-
-///@brief Tests whether a spanX-by-spanY slab at base is free and matches the seed
-static bool slabMatches(const MergeLattice& lattice, const std::vector<RenderData>& pts, uint32_t first,
-                        const RenderData& seed, const std::array<int64_t, 3>& base,
-                        int64_t spanX, int64_t spanY) {
-    for (int64_t dy = 0; dy < spanY; ++dy) {
-        for (int64_t dx = 0; dx < spanX; ++dx) {
-            auto it = lattice.find({base[0] + dx, base[1] + dy, base[2]});
-            if (it == lattice.end() || it->second.claimedBy != INVALID_IDX) return false;
-            const RenderData& p = pts[first + it->second.src];
-            if (p.materialIdx != seed.materialIdx || p.objectId != seed.objectId
-                || !p.color.isApprox(seed.color)) return false;
-            if (extentIsStatic(p.extent) != extentIsStatic(seed.extent)
-                    || extentIsReusable(p.extent) != extentIsReusable(seed.extent)) return false;
-        }
-    }
-    return true;
-}
-
-///@brief Marks a spanX-by-spanY slab at base as owned, after slabMatches approved it
-static void claimSlab(MergeLattice& lattice, const std::array<int64_t, 3>& base,
-                      int64_t spanX, int64_t spanY, uint32_t owner) {
-    for (int64_t dy = 0; dy < spanY; ++dy) {
-        for (int64_t dx = 0; dx < spanX; ++dx) {
-            lattice[{base[0] + dx, base[1] + dy, base[2]}].claimedBy = owner;
-        }
-    }
-}
-
-template<typename T>
-uint32_t Octree<T>::mergeLeafPoints(RenderBuffer_<T>& buffer, uint32_t first) {
-    const uint32_t count = static_cast<uint32_t>(buffer.points.size()) - first;
-    if (count < 2) return count;
-
-    const float cell = buffer.points[first].size;
-    if (cell <= 0.0f) return count;
-    Vec3 lo = buffer.points[first].position;
-    for (uint32_t i = 1; i < count; ++i) {
-        const RenderData& p = buffer.points[first + i];
-        if (p.size != cell) return count;
-        lo = lo.cwiseMin(p.position);
-    }
-
-    const float invCell = 1.0f / cell;
-    std::unordered_map<std::array<int64_t, 3>, MergeCell, Vec3i64Hash> lattice;
-    lattice.reserve(count * 2);
-    std::vector<std::array<int64_t, 3>> coords(count);
-
-    std::vector<uint32_t> passthrough;
-    for (uint32_t i = 0; i < count; ++i) {
-        const Vec3 rel = (buffer.points[first + i].position - lo) * invCell;
-        coords[i] = {static_cast<int64_t>(std::llround(rel.x())),
-                     static_cast<int64_t>(std::llround(rel.y())),
-                     static_cast<int64_t>(std::llround(rel.z()))};
-        const Vec3 snapped(static_cast<float>(coords[i][0]), static_cast<float>(coords[i][1]),
-                           static_cast<float>(coords[i][2]));
-        if ((rel - snapped).cwiseAbs().maxCoeff() > LATTICE_EPS) {
-            passthrough.push_back(i);
-            continue;
-        }
-        if (!lattice.emplace(coords[i], MergeCell{i, INVALID_IDX}).second) {
-            passthrough.push_back(i);
-        }
-    }
-
-    std::vector<RenderData> merged;
-    merged.reserve(count);
-
-    for (uint32_t i = 0; i < count; ++i) {
-        auto seedIt = lattice.find(coords[i]);
-        if (seedIt == lattice.end() || seedIt->second.src != i) continue;
-        MergeCell& self = seedIt->second;
-        if (self.claimedBy != INVALID_IDX) continue;
-
-        const RenderData& seed = buffer.points[first + i];
-        const std::array<int64_t, 3> c = coords[i];
-        const uint32_t owner = static_cast<uint32_t>(merged.size());
-        self.claimedBy = owner;
-
-        const int64_t lim = static_cast<int64_t>(EXTENT_MAX);
-        int64_t ex = 1, ey = 1, ez = 1;
-
-        while (ex < lim && slabMatches(lattice, buffer.points, first, seed,
-                                       {c[0] + ex, c[1], c[2]}, 1, 1)) {
-            claimSlab(lattice, {c[0] + ex, c[1], c[2]}, 1, 1, owner);
-            ex++;
-        }
-        while (ey < lim && slabMatches(lattice, buffer.points, first, seed,
-                                       {c[0], c[1] + ey, c[2]}, ex, 1)) {
-            claimSlab(lattice, {c[0], c[1] + ey, c[2]}, ex, 1, owner);
-            ey++;
-        }
-        while (ez < lim && slabMatches(lattice, buffer.points, first, seed,
-                                       {c[0], c[1], c[2] + ez}, ex, ey)) {
-            claimSlab(lattice, {c[0], c[1], c[2] + ez}, ex, ey, owner);
-            ez++;
-        }
-
-        RenderData box = seed;
-        box.extent = packExtent(static_cast<uint32_t>(ex), static_cast<uint32_t>(ey),
-                                static_cast<uint32_t>(ez));
-        box.extent = extentSetStatic(box.extent, extentIsStatic(seed.extent));
-        box.extent = extentSetReusable(box.extent, extentIsReusable(seed.extent));
-        merged.push_back(box);
-    }
-
-    for (uint32_t i : passthrough) merged.push_back(buffer.points[first + i]);
-
-    buffer.points.resize(first);
-    for (const RenderData& b : merged) buffer.points.push_back(b);
-    return static_cast<uint32_t>(merged.size());
-}
-
-template<typename T>
-std::vector<RenderData*> Octree<T>::fastVoxelTraverse(const RenderBuffer_<T>& buffer, const Ray& ray, float maxDist) {
-    std::vector<RenderData*> hits;
-    if (buffer.nodes.empty()) return hits;
-    std::vector<float> tv;
-    float tMin, tMax;
-    BoundingBox rootBounds(buffer.nodes[0].boundsMin(), buffer.nodes[0].boundsMax());
-    if (rayBoxIntersect(ray, rootBounds, tMin, tMax)) {
-        tMax = std::min(tMax, maxDist);
-        float currentMaxDist = maxDist;
-        
-        struct StackItem {
-            uint32_t nodeIdx;
-            float tMin;
-            float tMax;
-        };
-        
-        StackItem stack[256];
-        int stackPtr = 0;
-        stack[stackPtr++] = {0, std::max(0.0f, tMin), tMax};
-
-        while(stackPtr > 0) {
-            StackItem current = stack[--stackPtr];
-            if (current.tMin > currentMaxDist) continue;
-            
-            const RenderNode_<T>& node = buffer.nodes[current.nodeIdx];
-
-            if (!node.isLoaded && node.originalNode != INVALID_IDX) {
-                ensureLoaded(node.originalNode, true);
-            }
-
-            if (node.isLoaded && node.pointCount == 0 && node.lodPoint == -1
-                && (node.isLeaf || node.childMask == 0)) continue;
-
-            if (!node.isLeaf && node.lodPoint != -1) {
-                float dist = (node.center - ray.origin).norm();
-                if (dist > lodMinDistance_ && (dist / node.nodeSize) > invLodf) {
-                    float t;
-                    Vec3 n, h;
-                    if (rayCubeIntersect(ray, &buffer.points[node.lodPoint], t, n, h)) {
-                        if (t >= 0 && t <= currentMaxDist) {
-                            hits.emplace_back(const_cast<RenderData*>(&buffer.points[node.lodPoint]));
-                            tv.emplace_back(t);
-                            if (buffer.points[node.lodPoint].color.w() >= 0.9f) {
-                                currentMaxDist = std::min(currentMaxDist, t);
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            for (uint32_t i = 0; i < node.pointCount; ++i) {
-                const RenderData& pt = buffer.points[node.firstPoint + i];
-                float t;
-                Vec3 n, h;
-                if (rayCubeIntersect(ray, &pt, t, n, h)) {
-                    if (t >= 0 && t <= currentMaxDist) {
-                        hits.emplace_back(const_cast<RenderData*>(&pt));
-                        tv.emplace_back(t);
-                        if (pt.color.w() >= 0.9f) {
-                            currentMaxDist = std::min(currentMaxDist, t);
-                        }
-                    }
-                }
-            }
-
-            if (node.isLeaf || !node.isLoaded) continue;
-
-            float t0 = current.tMin;
-            float t1 = current.tMax;
-
-            Vec3 ttt = (node.center - ray.origin).cwiseProduct(ray.invDir);
-            int currIdx = ((t0 >= ttt.x()) ? 1 : 0) | ((t0 >= ttt.y()) ? 2 : 0) | ((t0 >= ttt.z()) ? 4 : 0);
-            
-            struct ChildInterval {
-                uint32_t nodeIdx;
-                float tMin;
-                float tMax;
-            };
-            ChildInterval children[4];
-            int childCount = 0;
-
-            while(t0 < t1 && t0 <= currentMaxDist) {
-                Vec3 next_t;
-                next_t[0] = (currIdx & 1) ? t1 : ttt[0];
-                next_t[1] = (currIdx & 2) ? t1 : ttt[1];
-                next_t[2] = (currIdx & 4) ? t1 : ttt[2];
-
-                float tNext = next_t.minCoeff();
-                
-                int physIdx = currIdx ^ ray.signMask;
-                if (node.childMask & (1 << physIdx)) {
-                    int childOffset = countBits(node.childMask & ((1 << physIdx) - 1));
-                    children[childCount++] = {node.firstChild + childOffset, t0, tNext};
-                }
-                
-                t0 = tNext;
-                currIdx |= ((next_t[0] <= tNext) ? 1 : 0) | ((next_t[1] <= tNext) ? 2 : 0) | ((next_t[2] <= tNext) ? 4 : 0);
-            }
-
-            if (stackPtr + childCount > 256) continue;
-
-            for (int i = childCount - 1; i >= 0; --i) {
-                stack[stackPtr++] = {children[i].nodeIdx, children[i].tMin, children[i].tMax};
-            }
-        }
-    }
-    std::vector<std::pair<RenderData*, float>> zipped;
-    zipped.reserve(hits.size());
-    for (std::size_t i = 0; i < hits.size(); ++i)
-        zipped.emplace_back(hits[i], tv[i]);
-    std::sort(zipped.begin(), zipped.end(), [](const auto& a, const auto& b) {return a.second < b.second;});
-    for (std::size_t i = 0; i < zipped.size(); ++i) {
-        hits[i] = zipped[i].first;
-        tv[i] = zipped[i].second;
-    }
-    return hits;
-}
-
-struct PointSort {
-    uint64_t morton;
-    size_t idx;
-    bool operator<(const PointSort& o) const { return morton < o.morton; }
-};
-
-static inline uint64_t mortonSplit3(uint64_t v) {
-    v &= 0x1fffffULL;
-    v = (v | v << 32) & 0x1f00000000ffffULL;
-    v = (v | v << 16) & 0x1f0000ff0000ffULL;
-    v = (v | v << 8)  & 0x100f00f00f00f00fULL;
-    v = (v | v << 4)  & 0x10c30c30c30c30c3ULL;
-    v = (v | v << 2)  & 0x1249249249249249ULL;
-    return v;
-}
-
-static inline uint64_t mortonEncode21(uint32_t x, uint32_t y, uint32_t z) {
-    return mortonSplit3(x) | (mortonSplit3(y) << 1) | (mortonSplit3(z) << 2);
-}
-
-static void mortonRadixSort(std::vector<PointSort>& v, std::vector<PointSort>& scratch) {
-    const size_t n = v.size();
-    if (n < 2) return;
-    scratch.resize(n);
-    for (int shift = 0; shift < 64; shift += 8) {
-        size_t count[257] = {0};
-        for (size_t i = 0; i < n; ++i) ++count[((v[i].morton >> shift) & 0xFF) + 1];
-        if (count[((v[0].morton >> shift) & 0xFF) + 1] == n) continue;
-        for (int k = 0; k < 256; ++k) count[k + 1] += count[k];
-        for (size_t i = 0; i < n; ++i) scratch[count[(v[i].morton >> shift) & 0xFF]++] = v[i];
-        v.swap(scratch);
-    }
-}
-template<typename GetPos>
-static void mortonSortIndices(const std::vector<size_t>& indices, const Vec3& boundsMin, const Vec3& boundsMax,
-                              GetPos&& getPos, std::vector<PointSort>& out) {
-    Vec3 extent = boundsMax - boundsMin;
-    if (extent.x() <= 0.0f) extent.x() = 1.0f;
-    if (extent.y() <= 0.0f) extent.y() = 1.0f;
-    if (extent.z() <= 0.0f) extent.z() = 1.0f;
-    Vec3 invExtent = extent.cwiseInverse();
-
-    out.clear();
-    out.resize(indices.size());
-    for (size_t k = 0; k < indices.size(); ++k) {
-        const size_t idx = indices[k];
-        Vec3 normPos = (getPos(idx) - boundsMin).cwiseProduct(invExtent);
-        uint32_t x = static_cast<uint32_t>(std::min(std::max(normPos.x() * 2097151.0f, 0.0f), 2097151.0f));
-        uint32_t y = static_cast<uint32_t>(std::min(std::max(normPos.y() * 2097151.0f, 0.0f), 2097151.0f));
-        uint32_t z = static_cast<uint32_t>(std::min(std::max(normPos.z() * 2097151.0f, 0.0f), 2097151.0f));
-        out[k] = {mortonEncode21(x, y, z), idx};
-    }
-
-    static thread_local std::vector<PointSort> scratch;
-    mortonRadixSort(out, scratch);
-}
-
-///@brief Fingerprint of a built point set, used to decide if the cache is stale
-
 struct EmissiveCell {
     uint32_t src;
     uint32_t claimedBy;
@@ -762,6 +327,8 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& cam, int heigh
     vkCtx.init();
     int emissiveCount = 0;
     prepareBrickFrame(cam, emissiveCount);
+    // distant bricks trace at coarser levels once a pixel covers two or more voxels
+    vkCtx.setBrickLod(2.0f * std::tan(cam.fovRad() * 0.5f) / float(height), BRICK_LOD_LEVELS);
 
     size_t skyW, skyH;
     const std::vector<Eigen::Vector4f>& skyData = getCachedSkyData(skyW, skyH);
@@ -850,6 +417,68 @@ static void sortLightsByPower(const std::vector<GPURenderData>& points,
     for (size_t k = 0; k < lightRefs.size(); ++k) lights[k] = lightRefs[k].idx;
 }
 
+///@brief CPU version of sample_plan.comp, used when path tracing is split across GPUs
+///@param guide Guide frame, width * height * 5 floats (rgb, depth, object id)
+///@param width Guide width in pixels
+///@param height Guide height in pixels
+///@param lowW Path tracing width in pixels
+///@param lowH Path tracing height in pixels
+///@param samplesPerPixel Maximum samples per path traced pixel
+///@param minS Minimum samples per path traced pixel
+///@param adaptiveSeed Output adaptive buffer contents, lowW * lowH * 5 floats
+///@param pixelSeed Output path-trace seed contents, lowW * lowH * 5 floats
+static void planSamplesOnCpu(const std::vector<float>& guide, int width, int height, int lowW, int lowH,
+                             int samplesPerPixel, int minS,
+                             std::vector<float>& adaptiveSeed, std::vector<float>& pixelSeed) {
+    adaptiveSeed.assign(size_t(lowW) * size_t(lowH) * 5, 0.0f);
+    pixelSeed.assign(size_t(lowW) * size_t(lowH) * 5, 0.0f);
+    const float invScaleX = float(width)  / float(lowW);
+    const float invScaleY = float(height) / float(lowH);
+
+    #pragma omp parallel for schedule(static)
+    for (int ly = 0; ly < lowH; ++ly) {
+        int y0 = (int)(ly * invScaleY);
+        int y1 = std::min(height, std::max(y0 + 1, (int)((ly + 1) * invScaleY)));
+        for (int lx = 0; lx < lowW; ++lx) {
+            int x0 = (int)(lx * invScaleX);
+            int x1 = std::min(width, std::max(x0 + 1, (int)((lx + 1) * invScaleX)));
+
+            float lumMin = 1e30f, lumMax = -1e30f;
+            float depthMin = 1e30f, depthMax = -1e30f;
+            float firstObj = guide[(size_t(y0) * width + x0) * 5 + 4];
+            bool objEdge = false;
+            for (int y = y0; y < y1; ++y) {
+                for (int x = x0; x < x1; ++x) {
+                    size_t gi = (size_t(y) * width + x) * 5;
+                    float lum = 0.2126f * guide[gi] + 0.7152f * guide[gi + 1] + 0.0722f * guide[gi + 2];
+                    lumMin = std::min(lumMin, lum);
+                    lumMax = std::max(lumMax, lum);
+                    float d = guide[gi + 3];
+                    if (d < 1e29f) {
+                        depthMin = std::min(depthMin, d);
+                        depthMax = std::max(depthMax, d);
+                    }
+                    if (guide[gi + 4] != firstObj) objEdge = true;
+                }
+            }
+
+            float contrast = std::max(0.0f, lumMax - lumMin);
+            float depthEdge = 0.0f;
+            if (depthMax > depthMin && depthMin < 1e29f)
+                depthEdge = std::min(1.0f, (depthMax - depthMin) / std::max(depthMin, 0.1f));
+            float importance = std::clamp(0.15f + 1.5f * contrast + 0.4f * (objEdge ? 1.0f : 0.0f) + 0.4f * depthEdge,
+                                          0.0f, 1.0f);
+            int req = std::clamp((int)std::floor(samplesPerPixel * importance + 0.5f), minS, samplesPerPixel);
+
+            size_t ai = (size_t(ly) * lowW + lx) * 5;
+            adaptiveSeed[ai + 2] = (float)req;
+            int cx = std::min(width - 1,  (int)((lx + 0.5f) * invScaleX));
+            int cy = std::min(height - 1, (int)((ly + 0.5f) * invScaleY));
+            pixelSeed[ai + 4] = guide[(size_t(cy) * width + cx) * 5 + 4];
+        }
+    }
+}
+
 template<typename T>
 InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, int height, int width, float ptScale,
                 frame::colormap colorformat, int samplesPerPixel, int maxBounces, bool globalIllumination,
@@ -893,71 +522,21 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
     fastCamData.tileOffsetX = 0;
     fastCamData.tileOffsetY = 0;
     vkCtx.updateCameraData(fastCamData);
+    for (size_t g = 0; g < gpuFleet.count(); ++g)
+        gpuFleet.ctx(g).setBrickLod(2.0f * tanHalfFov / float(height), useLod ? BRICK_LOD_LEVELS : 0u);
     const uint32_t guideSlot = vkCtx.submitFastFullFrame(width, height, fastOutSize);
-    vkCtx.awaitFastFullFrame(guideSlot);
+    const int minS = std::clamp(minSamplesPerPixel, 1, samplesPerPixel);
 
-    std::vector<float> guide(size_t(width) * size_t(height) * 5);
-    {
+    // Single GPU: the guide stays on the GPU and the sample plan is computed there.
+    // Several GPUs: the others need the plan too, so it is built on the CPU and uploaded.
+    const bool planOnGpu = gpuFleet.count() <= 1 && vkCtx.keepGuideOnGpu(fastOutSize);
+    std::vector<float> guide, adaptiveSeed, pixelSeed;
+    if (!planOnGpu) {
+        vkCtx.awaitFastFullFrame(guideSlot);
+        guide.resize(size_t(width) * size_t(height) * 5);
         const float* raw = vkCtx.readbackSlot(guideSlot);
         if (raw) memcpy(guide.data(), raw, fastOutSize);
-    }
-
-    int minS = std::clamp(minSamplesPerPixel, 1, samplesPerPixel);
-    std::vector<float> adaptiveSeed(size_t(lowW) * size_t(lowH) * 5, 0.0f);
-    std::vector<float> pixelSeed(size_t(lowW) * size_t(lowH) * 5, 0.0f);
-
-    float invScaleX = float(width)  / float(lowW);
-    float invScaleY = float(height) / float(lowH);
-
-    for (int ly = 0; ly < lowH; ++ly) {
-        int y0 = (int)(ly * invScaleY);
-        int y1 = std::min(height, std::max(y0 + 1, (int)((ly + 1) * invScaleY)));
-        for (int lx = 0; lx < lowW; ++lx) {
-            int x0 = (int)(lx * invScaleX);
-            int x1 = std::min(width, std::max(x0 + 1, (int)((lx + 1) * invScaleX)));
-
-            float lumMin = 1e30f, lumMax = -1e30f;
-            float depthMin = 1e30f, depthMax = -1e30f;
-            float firstObj = guide[(size_t(y0) * width + x0) * 5 + 4];
-            bool objEdge = false;
-
-            for (int y = y0; y < y1; ++y) {
-                for (int x = x0; x < x1; ++x) {
-                    size_t gi = (size_t(y) * width + x) * 5;
-                    float lum = 0.2126f * guide[gi] + 0.7152f * guide[gi + 1] + 0.0722f * guide[gi + 2];
-                    lumMin = std::min(lumMin, lum);
-                    lumMax = std::max(lumMax, lum);
-                    float d = guide[gi + 3];
-                    if (d < 1e29f) {
-                        depthMin = std::min(depthMin, d);
-                        depthMax = std::max(depthMax, d);
-                    }
-                    if (guide[gi + 4] != firstObj) objEdge = true;
-                }
-            }
-
-            float contrast = std::max(0.0f, lumMax - lumMin);
-            float depthEdge = 0.0f;
-            if (depthMax > depthMin && depthMin < 1e29f) {
-                depthEdge = std::min(1.0f, (depthMax - depthMin) / std::max(depthMin, 0.1f));
-            }
-            float importance = 0.15f + 1.5f * contrast
-                             + 0.4f * (objEdge ? 1.0f : 0.0f)
-                             + 0.4f * depthEdge;
-            importance = std::clamp(importance, 0.0f, 1.0f);
-            int req = std::clamp((int)std::lround(samplesPerPixel * importance), minS, samplesPerPixel);
-
-            size_t ai = (size_t(ly) * lowW + lx) * 5;
-            adaptiveSeed[ai]     = 0.0f;
-            adaptiveSeed[ai + 1] = 0.0f;
-            adaptiveSeed[ai + 2] = (float)req;
-            adaptiveSeed[ai + 3] = 0.0f;
-            adaptiveSeed[ai + 4] = 0.0f;
-
-            int cx = std::min(width - 1,  (int)((lx + 0.5f) * invScaleX));
-            int cy = std::min(height - 1, (int)((ly + 0.5f) * invScaleY));
-            pixelSeed[ai + 4] = guide[(size_t(cy) * width + cx) * 5 + 4];
-        }
+        planSamplesOnCpu(guide, width, height, lowW, lowH, samplesPerPixel, minS, adaptiveSeed, pixelSeed);
     }
 
     GPUCameraData pbrCamData = {
@@ -974,20 +553,21 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
 
     float wcCell = brickWorld_.voxelSize > 0.0f ? brickWorld_.voxelSize : 1.0f;
     pbrCamData.wcEnabled = globalIllumination ? 1 : 0;
-    pbrCamData.wcOrigin = globalMin;
+    pbrCamData.wcOrigin = nodeAt(root_)->bounds().first;
     pbrCamData.wcInvCellSize = 1.0f / wcCell;
     pbrCamData.wcCapacity = WC_CAPACITY;
     pbrCamData.wcFrame = frameCounter_;
     pbrCamData.wcMaxAge = WC_MAX_AGE;
 
-    Vec3 ddgiExt = globalMax - globalMin;
-    for (int i = 0; i < 3; ++i) if (ddgiExt[i] <= 1e-6f) ddgiExt[i] = 1.0f;
-    Vec3 ddgiSpacing(ddgiExt.x() / float(DDGI_PROBES_X - 1),
-                     ddgiExt.y() / float(DDGI_PROBES_Y - 1),
-                     ddgiExt.z() / float(DDGI_PROBES_Z - 1));
+    Vec3 ddgiOrigin, ddgiSpacing;
+    Eigen::Vector3i ddgiScroll;
+    placeProbeGrid(cam, globalMin, globalMax, ddgiOrigin, ddgiSpacing, ddgiScroll);
     pbrCamData.ddgiEnabled = (globalIllumination) ? 1.0f : 0.0f;
-    pbrCamData.ddgiOrigin = globalMin;
+    pbrCamData.ddgiOrigin = ddgiOrigin;
     pbrCamData.ddgiSpacing = ddgiSpacing;
+    pbrCamData.ddgiScrollX = ddgiScroll.x();
+    pbrCamData.ddgiScrollY = ddgiScroll.y();
+    pbrCamData.ddgiScrollZ = ddgiScroll.z();
     pbrCamData.ddgiNormalBias = DDGI_NORMAL_BIAS * ddgiSpacing.minCoeff();
     pbrCamData.ddgiProbesX = DDGI_PROBES_X;
     pbrCamData.ddgiProbesY = DDGI_PROBES_Y;
@@ -1001,9 +581,12 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
         uploadFogVolumes(ctx, pbrCamData, fogVolumes_);
         ctx.updateCommonBuffers(pbrOutSize, pbrCamData);
         if (g > 0) ctx.updateSkyboxBuffer(skyData);
-        ctx.uploadToBuffer(ctx.adaptiveBuffer, adaptiveSeed.data(), adaptiveSeed.size() * sizeof(float));
-        ctx.uploadToBuffer(ctx.outBuffer, pixelSeed.data(), pixelSeed.size() * sizeof(float));
+        if (!planOnGpu) {
+            ctx.uploadToBuffer(ctx.adaptiveBuffer, adaptiveSeed.data(), adaptiveSeed.size() * sizeof(float));
+            ctx.uploadToBuffer(ctx.outBuffer, pixelSeed.data(), pixelSeed.size() * sizeof(float));
+        }
     }
+    if (planOnGpu) vkCtx.planSamplesOnGpu(width, height, lowW, lowH, samplesPerPixel, minS);
 
     if (globalIllumination) {
         vkCtx.ensureWorldCache(WC_CAPACITY);
@@ -1022,7 +605,8 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
     vkCtx.copyBuffer(vkCtx.device, vkCtx.outBuffer, vkCtx.lowResOutBuffer, pbrOutSize);
 
     vkCtx.updateCommonBuffers(fastOutSize, fastCamData);
-    vkCtx.uploadToBuffer(vkCtx.outBuffer, guide.data(), fastOutSize);
+    if (planOnGpu) vkCtx.restoreGuideFromGpu(fastOutSize);
+    else vkCtx.uploadToBuffer(vkCtx.outBuffer, guide.data(), fastOutSize);
 
     vkCtx.dispatchBlend(width, height, lowW, lowH, ptScale, 1, true);
 
@@ -1056,10 +640,25 @@ frame Octree<T>::superBlendedRenderFrameVulkan(const Camera& cam, int height, in
 // Brick geometry source
 // =====================================================================================
 template<typename T>
+void Octree<T>::markReusablePalette(BrickGPUData& g) const {
+    for (GPUPaletteEntry& p : g.palette) {
+        p.flags &= ~uint32_t(PALETTE_FLAG_REUSE);
+        if (!(p.flags & PALETTE_FLAG_STATIC)) continue;
+        const float alpha = float(p.colorRGBA8 >> 24) / 255.0f;
+        const RenderMaterial m = renderMaterials_.get(p.renderMatIdx);
+        if (1.0f - alpha > 0.05f) continue;                      // transmissive
+        if (m.roughness < 0.25f) continue;                       // glossy
+        if (m.metallic > 0.5f && m.roughness < 0.5f) continue;   // shiny metal
+        p.flags |= PALETTE_FLAG_REUSE;
+    }
+}
+
+template<typename T>
 void Octree<T>::rebuildBricks(float voxelSize) {
     TIME_FUNCTION;
     brickWorld_ = buildBrickWorld(voxelSize, &brickStats_);
     brickGpu_ = brickFlatten(brickWorld_);
+    markReusablePalette(brickGpu_);
     vkCtx.init();
     if (gpuFleet.count() > 0) {
         for (size_t g = 0; g < gpuFleet.count(); ++g) gpuFleet.ctx(g).uploadBricksFull(brickGpu_);
@@ -1205,9 +804,44 @@ bool Octree<T>::prepareWavefrontScene(Vec3& boundsMin, Vec3& boundsMax, int& emi
 
 template<typename T>
 void Octree<T>::updateBrickRadianceVolume(const Camera& cam, const Vec3& boundsMin, const Vec3& boundsMax) {
-    Vec3 keyLight = (-cam.direction.normalized());
-    vkCtx.vctBuildVolumeBricks(boundsMin, boundsMax, keyLight, true, brickGpu_,
-                               brickUploadWasFull_, brickUploadTouched_);
+    const float sceneSide = std::max((boundsMax - boundsMin).maxCoeff() * 1.04f, 1e-3f);
+    Vec3 volMin;
+    float side;
+    if (sceneSide <= giVolumeSize_) {
+        // the whole scene fits: a cube around it, fixed while the scene does not change
+        side = sceneSide;
+        volMin = 0.5f * (boundsMin + boundsMax) - Vec3::Constant(0.5f * side);
+    } else {
+        // follow the camera in quarter-volume steps, so it revoxelizes only now and then
+        side = giVolumeSize_;
+        const float step = 0.25f * side;
+        const Vec3 centre = (cam.origin / step).array().round().matrix() * step;
+        volMin = centre - Vec3::Constant(0.5f * side);
+    }
+    vkCtx.vctBuildVolumeBricks(volMin, side, true, brickGpu_, brickUploadWasFull_, brickUploadTouched_);
+}
+
+template<typename T>
+void Octree<T>::placeProbeGrid(const Camera& cam, const Vec3& sceneMin, const Vec3& sceneMax,
+                               Vec3& origin, Vec3& spacing, Eigen::Vector3i& scroll) const {
+    const int counts[3] = {DDGI_PROBES_X, DDGI_PROBES_Y, DDGI_PROBES_Z};
+    for (int a = 0; a < 3; ++a) {
+        const int n = counts[a];
+        const float ext = std::max(sceneMax[a] - sceneMin[a], 1e-3f);
+        if (ext <= float(n - 1) * giProbeSpacing_) {
+            spacing[a] = ext / float(n - 1);
+            origin[a] = sceneMin[a];
+            scroll[a] = 0;
+        } else {
+            const float sp = giProbeSpacing_;
+            const int lo = int(std::floor(sceneMin[a] / sp));
+            const int hi = int(std::ceil(sceneMax[a] / sp)) - (n - 1);
+            const int cell = std::clamp(int(std::floor(cam.origin[a] / sp)) - (n - 1) / 2, lo, std::max(lo, hi));
+            spacing[a] = sp;
+            origin[a] = float(cell) * sp;
+            scroll[a] = cell;
+        }
+    }
 }
 
 }

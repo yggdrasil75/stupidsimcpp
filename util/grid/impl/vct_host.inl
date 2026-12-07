@@ -332,33 +332,32 @@ void vctUploadBrickList(uint32_t slot, const std::vector<uint32_t>& list) {
     vkUnmapMemory(device, vctBrickListMem[slot]);
 }
 
-///@brief Queue a radiance volume update from the brick buffers.
-///       Full build when the bounds changed or the volume has no contents yet; otherwise only
-///       the region covered by `dirtyBricks` is cleared and re-voxelized (with every brick
-///       that touches that region, since a volume cell can hold contributions from several
-///       bricks) and only that region's mip chain is rebuilt. Nothing is queued when
-///       nothing changed. The work is recorded by vctRecordPending inside the next fast frame.
-void vctBuildVolumeBricks(const Vec3& aabbMin, const Vec3& aabbMax, const Vec3& lightDir, bool enabled,
+///@brief Queues a radiance volume update for a cubic region of the world
+///@param volMin Minimum corner of the volume
+///@param side Edge length of the volume; cells are side / VCT_RES on every axis
+///@param enabled False to leave the volume empty (cone tracing then adds nothing)
+///@param bricks The uploaded brick world
+///@param bricksRebuilt True when the brick list was rebuilt, forcing a full revoxelization
+///@param dirtyBricks Bricks changed since the last update, when not rebuilt
+void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
                           const BrickGPUData& bricks, bool bricksRebuilt, const std::vector<uint32_t>& dirtyBricks) {
     if (!vctReady) return;
     if (!vctBrickVoxPipe || !vctBrickVoxSet || !vctClearPipe || brickCount == 0) enabled = false;
 
-    Vec3 ext = aabbMax - aabbMin;
-    for (int i = 0; i < 3; ++i) if (ext[i] <= 1e-6f) ext[i] = 1.0f;
-    Vec3 pad = ext * 0.02f;
-    Vec3 vmin = aabbMin - pad;
-    Vec3 vext = ext + pad * 2.0f;
+    side = std::max(side, 1e-3f);
+    const Vec3 vmin = volMin;
+    const Vec3 vext = Vec3::Constant(side);
 
     const bool boundsChanged = !vctHasContents || (vmin - vctBuiltMin).cwiseAbs().maxCoeff() > 1e-5f
                             || (vext - vctBuiltExtent).cwiseAbs().maxCoeff() > 1e-5f;
 
     vctParams.volMin = vmin;
     vctParams.volExtent = vext;
-    vctParams.voxelSize = vext.x() / float(VCT_RES);
+    vctParams.voxelSize = side / float(VCT_RES);
     vctParams.invVoxelSize = 1.0f / vctParams.voxelSize;
     vctParams.gridRes = Eigen::Vector3i(VCT_RES, VCT_RES, VCT_RES);
     vctParams.maxMip = int(vctMipLevels) - 1;
-    vctParams.lightDir = lightDir.normalized();
+    vctParams.lightDir = Vec3(0.0f, 0.0f, 1.0f);
     vctParams.enabled = enabled ? 1.0f : 0.0f;
 
     void* pdata;
@@ -369,8 +368,14 @@ void vctBuildVolumeBricks(const Vec3& aabbMin, const Vec3& aabbMax, const Vec3& 
     if (!enabled) return;
 
     if (boundsChanged || bricksRebuilt) {
-        vctPending.list.resize(brickCount);
-        for (uint32_t i = 0; i < brickCount; ++i) vctPending.list[i] = i;
+        vctPending.list.clear();
+        const Vec3 vmax = vmin + vext;
+        for (uint32_t i = 0; i < brickCount; ++i) {
+            const GPUAabb& a = bricks.aabbs[i];
+            if (a.maxX < vmin.x() || a.maxY < vmin.y() || a.maxZ < vmin.z() ||
+                a.minX > vmax.x() || a.minY > vmax.y() || a.minZ > vmax.z()) continue;
+            vctPending.list.push_back(i);
+        }
         vctPending.active = true;
         vctPending.full = true;
         vctBuiltMin = vmin;
@@ -383,13 +388,17 @@ void vctBuildVolumeBricks(const Vec3& aabbMin, const Vec3& aabbMax, const Vec3& 
     // the boundary is re-evaluated on both sides
     Eigen::Vector3i rmin = Eigen::Vector3i::Constant(int(VCT_RES));
     Eigen::Vector3i rmax = Eigen::Vector3i::Constant(-1);
+    const Vec3 vmax = vmin + vext;
     for (uint32_t i : dirtyBricks) {
         const GPUAabb& a = bricks.aabbs[i];
+        if (a.maxX < vmin.x() || a.maxY < vmin.y() || a.maxZ < vmin.z() ||
+            a.minX > vmax.x() || a.minY > vmax.y() || a.minZ > vmax.z()) continue;
         Eigen::Vector3i cmin, cmax;
         vctCellRange(Vec3(a.minX, a.minY, a.minZ), Vec3(a.maxX, a.maxY, a.maxZ), cmin, cmax);
         rmin = rmin.cwiseMin(cmin);
         rmax = rmax.cwiseMax(cmax);
     }
+    if ((rmax.array() < 0).any()) return;
     rmin = (rmin - Eigen::Vector3i::Ones()).cwiseMax(Eigen::Vector3i::Zero());
     rmax = (rmax + Eigen::Vector3i::Ones()).cwiseMin(Eigen::Vector3i::Constant(int(VCT_RES) - 1));
 

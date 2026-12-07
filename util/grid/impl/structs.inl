@@ -31,8 +31,6 @@ static constexpr uint8_t KEEPLOADED_BIT = 1 << 5;
 static constexpr uint8_t OBJ_ALLOW_PARTIAL_UNLOAD_BIT = 1 << 0;
 
 static constexpr uint8_t REUSE_SETTLE_FRAMES = 3;
-static constexpr float REUSE_MAX_TRANSMISSION = 0.05f;
-static constexpr float REUSE_MIN_ROUGHNESS = 0.25f;
 
 static constexpr uint32_t WC_INVALID_KEY = 0u;
 static constexpr int WC_MAX_AGE = 32;
@@ -42,7 +40,7 @@ static constexpr int DDGI_IRR_RES = 8;
 static constexpr int DDGI_DEPTH_RES = 16;
 static constexpr int DDGI_RAYS_PER_PROBE = 1024;
 static constexpr int DDGI_PROBES_X = 16;
-static constexpr int DDGI_PROBES_Y = 8;
+static constexpr int DDGI_PROBES_Y = 16;
 static constexpr int DDGI_PROBES_Z = 16;
 ///@brief Probes refreshed per frame, round-robin over the grid (2048 probes -> full pass in 8 frames)
 static constexpr int DDGI_PROBES_PER_FRAME = 256;
@@ -1657,6 +1655,16 @@ constexpr uint32_t BRICK_MAT_WORDS = BRICK_VOXELS / 4;
 constexpr uint8_t BRICK_EMPTY = 0;
 constexpr uint32_t BRICK_PALETTE_MAX = 255;
 
+// Coarser levels of a brick for distant geometry: level 1 is 4^3 cells of 2^3 voxels,
+// level 2 is 2^3 cells of 4^3 voxels, level 3 is the whole brick. A coarse cell is occupied
+// when any voxel under it is, and shows the palette entry most of them use.
+constexpr uint32_t BRICK_LOD_LEVELS = 3;
+///@brief GPU occupancy words per brick: 16 for the voxels, 2 for level 1, 1 for levels 2 and 3
+constexpr uint32_t BRICK_OCC_STRIDE = BRICK_OCC_WORDS * 2 + 3;
+///@brief Palette bytes per brick: 512 voxels, then 64 + 8 + 1 coarse cells (585, padded to words)
+constexpr uint32_t BRICK_LOD_BYTE_BASE[BRICK_LOD_LEVELS + 1] = {0, 512, 576, 584};
+constexpr uint32_t BRICK_MAT_STRIDE = (585 + 3) / 4;
+
 struct BrickKey {
     int32_t x = 0;
     int32_t y = 0;
@@ -1677,14 +1685,18 @@ struct BrickKeyHash {
 };
 
 ///@brief One entry of an object's material palette. Voxels store a uint8 index into this.
+constexpr uint16_t PALETTE_FLAG_STATIC = 1u << 0;
+constexpr uint16_t PALETTE_FLAG_REUSE = 1u << 1;
+
 struct PaletteEntry {
     uint32_t colorRGBA8 = 0;
     uint32_t renderMatIdx = 0;
     uint16_t physMatIdx = 0;
-    uint16_t pad = 0;
+    uint16_t flags = 0;
 
     bool operator==(const PaletteEntry& o) const {
-        return colorRGBA8 == o.colorRGBA8 && renderMatIdx == o.renderMatIdx && physMatIdx == o.physMatIdx;
+        return colorRGBA8 == o.colorRGBA8 && renderMatIdx == o.renderMatIdx && physMatIdx == o.physMatIdx
+            && flags == o.flags;
     }
 };
 
@@ -1693,6 +1705,7 @@ struct PaletteEntryHash {
         uint64_t h = p.colorRGBA8;
         h = h * 0x9E3779B97F4A7C15ull ^ p.renderMatIdx;
         h = h * 0x9E3779B97F4A7C15ull ^ p.physMatIdx;
+        h = h * 0x9E3779B97F4A7C15ull ^ p.flags;
         return static_cast<size_t>(h ^ (h >> 31));
     }
 };
@@ -1928,7 +1941,7 @@ struct BrickWorld {
     }
 };
 
-///@brief Minimal description of one source voxel. Filled from NodeData / RenderData.
+///@brief Minimal description of one source voxel. Filled from NodeData.
 struct VoxelSource {
     Vec3 position;
     float size;
@@ -1936,6 +1949,7 @@ struct VoxelSource {
     uint32_t renderMatIdx;
     uint16_t physMatIdx;
     int objectId;
+    uint16_t flags = 0;
 };
 
 struct BrickConvertStats {
@@ -1961,21 +1975,18 @@ inline void brickRasterizeVoxel(BrickWorld& world, BrickObject& obj, const Voxel
     }
 
     if (stats) ++stats->oversized;
-    const float eps = pitch * 1e-3f;
-    Vec3 half = Vec3::Constant(0.5f * v.size - eps);
-    Eigen::Vector3i lo = obj.toLattice(v.position - half);
-    Eigen::Vector3i hi = obj.toLattice(v.position + half);
-    const long halfUnits = std::lround(v.size / pitch);
+    const float h = 0.5f * v.size;
+    const float eps = pitch * 1e-4f;
+    Eigen::Vector3i lo = obj.toLattice(v.position - Vec3::Constant(h)) - Eigen::Vector3i::Ones();
+    Eigen::Vector3i hi = obj.toLattice(v.position + Vec3::Constant(h)) + Eigen::Vector3i::Ones();
 
     for (int z = lo.z(); z <= hi.z(); ++z) {
         for (int y = lo.y(); y <= hi.y(); ++y) {
             for (int x = lo.x(); x <= hi.x(); ++x) {
-                Vec3 d = (obj.latticeCenter(Eigen::Vector3i(x, y, z)) - v.position) * (2.0f / pitch);
+                const Vec3 d = obj.latticeCenter(Eigen::Vector3i(x, y, z)) - v.position;
                 bool inside = true;
-                for (int a = 0; a < 3 && inside; ++a) {
-                    long q = std::lround(d[a]);
-                    if (q < -halfUnits || q >= halfUnits) inside = false;
-                }
+                for (int a = 0; a < 3 && inside; ++a)
+                    inside = d[a] >= -h - eps && d[a] < h - eps;
                 if (!inside) continue;
                 if (stats && obj.getVoxel(x, y, z)) ++stats->collisions;
                 obj.setVoxel(x, y, z, pal);
@@ -1986,7 +1997,7 @@ inline void brickRasterizeVoxel(BrickWorld& world, BrickObject& obj, const Voxel
 
 inline void brickInsertVoxel(BrickWorld& world, const VoxelSource& v, BrickConvertStats* stats = nullptr) {
     BrickObject& obj = world.object(v.objectId);
-    uint8_t pal = obj.paletteIndex(PaletteEntry{v.colorRGBA8, v.renderMatIdx, v.physMatIdx, 0});
+    uint8_t pal = obj.paletteIndex(PaletteEntry{v.colorRGBA8, v.renderMatIdx, v.physMatIdx, v.flags});
     brickRasterizeVoxel(world, obj, v, pal, stats);
 }
 
@@ -2042,7 +2053,7 @@ void brickExpand(const BrickWorld& world, Sink&& sink) {
                                           b.key.y * BRICK_DIM + ly,
                                           b.key.z * BRICK_DIM + lz);
                         sink(VoxelSource{obj.latticeCenter(v), world.voxelSize, p.colorRGBA8,
-                                         p.renderMatIdx, p.physMatIdx, obj.objectId});
+                                         p.renderMatIdx, p.physMatIdx, obj.objectId, p.flags});
                     }
                 }
             }

@@ -1,0 +1,75 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push {
+    int width;
+    int height;
+    int lowW;
+    int lowH;
+    int samplesPerPixel;
+    int minSamples;
+} pc;
+
+layout(std430, binding = 0) readonly buffer GuideBuf { float guide[]; };       // width*height*5
+layout(std430, binding = 1) writeonly buffer AdaptiveBuf { float adaptive[]; }; // lowW*lowH*5
+layout(std430, binding = 2) writeonly buffer SeedBuf { float seed[]; };         // lowW*lowH*5
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.lowW || ly >= pc.lowH) return;
+
+    float invScaleX = float(pc.width)  / float(pc.lowW);
+    float invScaleY = float(pc.height) / float(pc.lowH);
+    int x0 = int(float(lx) * invScaleX);
+    int x1 = min(pc.width,  max(x0 + 1, int(float(lx + 1) * invScaleX)));
+    int y0 = int(float(ly) * invScaleY);
+    int y1 = min(pc.height, max(y0 + 1, int(float(ly + 1) * invScaleY)));
+
+    float lumMin = 1e30;
+    float lumMax = -1e30;
+    float depthMin = 1e30;
+    float depthMax = -1e30;
+    float firstObj = guide[(y0 * pc.width + x0) * 5 + 4];
+    bool objEdge = false;
+
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            int gi = (y * pc.width + x) * 5;
+            float lum = 0.2126 * guide[gi] + 0.7152 * guide[gi + 1] + 0.0722 * guide[gi + 2];
+            lumMin = min(lumMin, lum);
+            lumMax = max(lumMax, lum);
+            float d = guide[gi + 3];
+            if (d < 1e29) {
+                depthMin = min(depthMin, d);
+                depthMax = max(depthMax, d);
+            }
+            if (guide[gi + 4] != firstObj) objEdge = true;
+        }
+    }
+
+    float contrast = max(0.0, lumMax - lumMin);
+    float depthEdge = 0.0;
+    if (depthMax > depthMin && depthMin < 1e29) {
+        depthEdge = min(1.0, (depthMax - depthMin) / max(depthMin, 0.1));
+    }
+    float importance = 0.15 + 1.5 * contrast + 0.4 * (objEdge ? 1.0 : 0.0) + 0.4 * depthEdge;
+    importance = clamp(importance, 0.0, 1.0);
+    int req = clamp(int(floor(float(pc.samplesPerPixel) * importance + 0.5)), pc.minSamples, pc.samplesPerPixel);
+
+    int ai = (ly * pc.lowW + lx) * 5;
+    adaptive[ai]     = 0.0;
+    adaptive[ai + 1] = 0.0;
+    adaptive[ai + 2] = float(req);
+    adaptive[ai + 3] = 0.0;
+    adaptive[ai + 4] = 0.0;
+
+    int cx = min(pc.width  - 1, int((float(lx) + 0.5) * invScaleX));
+    int cy = min(pc.height - 1, int((float(ly) + 0.5) * invScaleY));
+    seed[ai]     = 0.0;
+    seed[ai + 1] = 0.0;
+    seed[ai + 2] = 0.0;
+    seed[ai + 3] = 0.0;
+    seed[ai + 4] = guide[(cy * pc.width + cx) * 5 + 4];
+}

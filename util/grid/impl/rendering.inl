@@ -7,74 +7,6 @@
 
 namespace Grid {
 
-struct RenderData {
-    Vec3 position;
-    float size;
-    Eigen::Vector4f color;
-    uint32_t materialIdx;
-    int objectId;
-    uint32_t extent = EXTENT_UNIT;
-
-    const Vec3 boundsMin() const {
-        return (position - Vec3::Constant(0.5f * size));
-    }
-
-    const Vec3 boundsMax() const {
-        return (position + Vec3::Constant(0.5f * size)
-                + Vec3::Constant(size).cwiseProduct(unpackExtent(extent) - Vec3::Ones()));
-    }
-
-    bool isMerged() const { return (extent & ~(EXTENT_STATIC_BIT | EXTENT_REUSE_BIT)) != EXTENT_UNIT; }
-};
-
-template<typename T>
-struct RenderNode_ {
-    Vec3 center;
-    float nodeSize;
-    bool isLeaf;
-    bool isLoaded;
-    uint8_t childMask;
-    
-    uint32_t firstPoint;
-    uint32_t pointCount;
-    int32_t lodPoint;
-    uint32_t firstChild;
-    
-    uint32_t originalNode = INVALID_IDX;
-
-    const Vec3 boundsMin() const {
-        return (center - Vec3::Constant(0.5 * nodeSize));
-    }
-
-    const Vec3 boundsMax() const {
-        return (center + Vec3::Constant(0.5 * nodeSize));
-    }
-};
-
-struct MergeCacheEntry {
-    std::vector<RenderData> boxes;
-    uint32_t sourceCount = 0;
-    uint32_t reuseSignature = 0;
-};
-
-template<typename T>
-struct RenderBuffer_ {
-    std::vector<RenderNode_<T>> nodes;
-    std::vector<RenderData> points;
-    std::vector<RenderMaterial> materials;
-    uint32_t defaultMatIdx;
-
-    std::unordered_map<uint32_t, MergeCacheEntry> mergeCache;
-
-    void clear() {
-        nodes.clear();
-        points.clear();
-        materials.clear();
-    }
-
-    void clearMergeCache() { mergeCache.clear(); }
-};
-
 struct InFlightFrame {
     int width = 0;
     int height = 0;
@@ -113,7 +45,7 @@ struct alignas(16) GPUPaletteEntry {
     uint32_t colorRGBA8;
     uint32_t renderMatIdx;
     uint32_t physMatIdx;
-    uint32_t pad;
+    uint32_t flags;
 };
 
 struct GPUAabb {
@@ -144,11 +76,46 @@ struct BrickGPUData {
     }
 };
 
+///@brief Writes one brick's GPU words: voxel palette bytes and occupancy, then the coarse levels
+///@param b The brick
+///@param matOut BRICK_MAT_STRIDE words of palette bytes
+///@param occOut BRICK_OCC_STRIDE words of occupancy bits
 inline void brickWriteWords(const Brick& b, uint32_t* matOut, uint32_t* occOut) {
+    std::memset(matOut, 0, BRICK_MAT_STRIDE * sizeof(uint32_t));
+    std::memset(occOut, 0, BRICK_OCC_STRIDE * sizeof(uint32_t));
     std::memcpy(matOut, b.mat.data(), BRICK_VOXELS);
     for (uint32_t w = 0; w < BRICK_OCC_WORDS; ++w) {
         occOut[w * 2] = static_cast<uint32_t>(b.occ[w] & 0xFFFFFFFFull);
         occOut[w * 2 + 1] = static_cast<uint32_t>(b.occ[w] >> 32);
+    }
+
+    uint8_t* bytes = reinterpret_cast<uint8_t*>(matOut);
+    uint32_t& occL1lo = occOut[BRICK_OCC_WORDS * 2];
+    uint32_t& occL1hi = occOut[BRICK_OCC_WORDS * 2 + 1];
+    uint32_t& occL23 = occOut[BRICK_OCC_WORDS * 2 + 2];   // bits 0..7 level 2, bit 8 level 3
+    for (uint32_t level = 1; level <= BRICK_LOD_LEVELS; ++level) {
+        const int dim = BRICK_DIM >> level;
+        const int span = 1 << level;
+        for (int cz = 0; cz < dim; ++cz)
+        for (int cy = 0; cy < dim; ++cy)
+        for (int cx = 0; cx < dim; ++cx) {
+            uint16_t counts[256] = {};
+            uint8_t best = BRICK_EMPTY;
+            uint16_t bestCount = 0;
+            for (int z = cz * span; z < (cz + 1) * span; ++z)
+            for (int y = cy * span; y < (cy + 1) * span; ++y)
+            for (int x = cx * span; x < (cx + 1) * span; ++x) {
+                if (!b.get(x, y, z)) continue;
+                const uint8_t p = b.matAt(x, y, z);
+                if (++counts[p] > bestCount) { bestCount = counts[p]; best = p; }
+            }
+            if (bestCount == 0) continue;
+            const uint32_t cell = uint32_t(cx + cy * dim + cz * dim * dim);
+            bytes[BRICK_LOD_BYTE_BASE[level] + cell] = best;
+            if (level == 1) (cell < 32 ? occL1lo : occL1hi) |= 1u << (cell & 31);
+            else if (level == 2) occL23 |= 1u << cell;
+            else occL23 |= 1u << 8;
+        }
     }
 }
 
@@ -158,8 +125,8 @@ inline BrickGPUData brickFlatten(const BrickWorld& world) {
     const size_t brickCount = world.totalBricks();
     g.headers.reserve(brickCount);
     g.aabbs.reserve(brickCount);
-    g.matWords.resize(brickCount * BRICK_MAT_WORDS);
-    g.occWords.resize(brickCount * BRICK_OCC_WORDS * 2);
+    g.matWords.resize(brickCount * BRICK_MAT_STRIDE);
+    g.occWords.resize(brickCount * BRICK_OCC_STRIDE);
 
     std::vector<int> ids;
     ids.reserve(world.objects.size());
@@ -170,7 +137,7 @@ inline BrickGPUData brickFlatten(const BrickWorld& world) {
         const BrickObject& obj = world.objects.at(id);
         uint32_t palOff = static_cast<uint32_t>(g.palette.size());
         for (const PaletteEntry& p : obj.palette) {
-            g.palette.push_back(GPUPaletteEntry{p.colorRGBA8, p.renderMatIdx, p.physMatIdx, 0});
+            g.palette.push_back(GPUPaletteEntry{p.colorRGBA8, p.renderMatIdx, p.physMatIdx, p.flags});
         }
 
         uint32_t first = static_cast<uint32_t>(g.headers.size());
@@ -181,8 +148,8 @@ inline BrickGPUData brickFlatten(const BrickWorld& world) {
             h.by = b.key.y;
             h.bz = b.key.z;
             h.objectId = static_cast<uint32_t>(obj.objectId);
-            h.matWordOffset = i * BRICK_MAT_WORDS;
-            h.occWordOffset = i * BRICK_OCC_WORDS * 2;
+            h.matWordOffset = i * BRICK_MAT_STRIDE;
+            h.occWordOffset = i * BRICK_OCC_STRIDE;
             h.paletteOffset = palOff;
             h.voxelCount = b.count;
             h.originX = obj.origin.x();
@@ -278,6 +245,8 @@ struct alignas(16) GPUCameraData {
     uint32_t wcCapacity;
     uint32_t wcFrame;
     int wcMaxAge;
+    int wcPad0;
+    int wcPad1;
     Vec3 wcOrigin;
     float wcInvCellSize;
     Vec3 ddgiOrigin;
@@ -290,7 +259,19 @@ struct alignas(16) GPUCameraData {
     int ddgiIrrRes;
     int ddgiDepthRes;
     float ddgiDepthSharpness;
+    int ddgiScrollX;
+    int ddgiScrollY;
+    int ddgiScrollZ;
 };
+static_assert(offsetof(GPUCameraData, origin) % 16 == 0);
+static_assert(offsetof(GPUCameraData, dir) % 16 == 0);
+static_assert(offsetof(GPUCameraData, up) % 16 == 0);
+static_assert(offsetof(GPUCameraData, right) % 16 == 0);
+static_assert(offsetof(GPUCameraData, skylight) % 16 == 0);
+static_assert(offsetof(GPUCameraData, bgColor) % 16 == 0);
+static_assert(offsetof(GPUCameraData, wcOrigin) % 16 == 0);
+static_assert(offsetof(GPUCameraData, ddgiOrigin) % 16 == 0);
+static_assert(offsetof(GPUCameraData, ddgiSpacing) % 16 == 0);
 #include "dispatchprobe.inl"
 
 struct alignas(16) GPUWorldCacheEntry {
@@ -392,11 +373,13 @@ struct GpuContext {
     bool frameSlotInFlight[FRAME_SLOTS] = {false, false};
     uint32_t nextFrameSlot = 0;
     VkDeviceSize gbufferCap = 0;
+    VkDeviceSize guideCap = 0;
     
     VkShaderModule fastShader = VK_NULL_HANDLE;
     VkShaderModule smoothShader = VK_NULL_HANDLE;
     VkShaderModule blendShader = VK_NULL_HANDLE;
     VkShaderModule guidedCoeffShader = VK_NULL_HANDLE;
+    VkShaderModule samplePlanShader = VK_NULL_HANDLE;
     VkShaderModule wfInitShader = VK_NULL_HANDLE;
     VkShaderModule wfArgsShader = VK_NULL_HANDLE;
     VkShaderModule wfExtendShader = VK_NULL_HANDLE;
@@ -410,6 +393,7 @@ struct GpuContext {
     VkPipelineLayout smoothPipelineLayout = VK_NULL_HANDLE;
     VkPipelineLayout blendPipelineLayout = VK_NULL_HANDLE;
     VkPipelineLayout guidedCoeffPipelineLayout = VK_NULL_HANDLE;
+    VkPipelineLayout samplePlanPipelineLayout = VK_NULL_HANDLE;
     VkPipelineLayout wfPipelineLayout = VK_NULL_HANDLE;
 
     VkPipeline fastPipeline = VK_NULL_HANDLE;
@@ -417,6 +401,7 @@ struct GpuContext {
     VkPipeline smoothPipeline = VK_NULL_HANDLE;
     VkPipeline blendPipeline = VK_NULL_HANDLE;
     VkPipeline guidedCoeffPipeline = VK_NULL_HANDLE;
+    VkPipeline samplePlanPipeline = VK_NULL_HANDLE;
     VkPipeline wfInitPipe = VK_NULL_HANDLE;
     VkPipeline wfArgsPipe = VK_NULL_HANDLE;
     VkPipeline wfExtendPipe = VK_NULL_HANDLE;
@@ -434,6 +419,7 @@ struct GpuContext {
     VkBuffer wfShadowBuf = VK_NULL_HANDLE;
     VkBuffer wfCounterBuf = VK_NULL_HANDLE;
     VkBuffer guidedCoeffBuffer = VK_NULL_HANDLE;
+    VkBuffer guideBuffer = VK_NULL_HANDLE;
     VkBuffer nodeBuffer = VK_NULL_HANDLE;
     VkBuffer outBuffer = VK_NULL_HANDLE;
     VkBuffer uboBuffer = VK_NULL_HANDLE;
@@ -461,6 +447,7 @@ struct GpuContext {
     VkDescriptorSetLayout smoothDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout blendDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout guidedCoeffDescLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout samplePlanDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout wfDescLayout = VK_NULL_HANDLE;
 
     VkDescriptorSet wfDescSet = VK_NULL_HANDLE;
@@ -469,6 +456,7 @@ struct GpuContext {
     VkDescriptorSet smoothDescSet = VK_NULL_HANDLE;
     VkDescriptorSet blendDescSet = VK_NULL_HANDLE;
     VkDescriptorSet guidedCoeffDescSet = VK_NULL_HANDLE;
+    VkDescriptorSet samplePlanDescSet = VK_NULL_HANDLE;
 
     VkDeviceMemory fastGBufferMem = VK_NULL_HANDLE;
     VkDeviceMemory wfPathMem = VK_NULL_HANDLE;
@@ -479,6 +467,7 @@ struct GpuContext {
     VkDeviceMemory wfShadowMem = VK_NULL_HANDLE;
     VkDeviceMemory wfCounterMem = VK_NULL_HANDLE;
     VkDeviceMemory guidedCoeffMem = VK_NULL_HANDLE;
+    VkDeviceMemory guideMem = VK_NULL_HANDLE;
     VkDeviceMemory nodeMem = VK_NULL_HANDLE;
     VkDeviceMemory outMem = VK_NULL_HANDLE;
     VkDeviceMemory uboMem = VK_NULL_HANDLE;
@@ -737,6 +726,7 @@ struct GpuContext {
         smoothShader = createShaderModule(device, "./bin/smooth.spv");
         blendShader = createShaderModule(device, "./bin/blend.spv");
         guidedCoeffShader = createShaderModule(device, "./bin/guided_coeff.spv");
+        samplePlanShader = createShaderModule(device, "./bin/sample_plan.spv");
         wfInitShader = createShaderModule(device, "./bin/wf_init.spv");
         wfArgsShader = createShaderModule(device, "./bin/wf_args.spv");
         wfExtendShader = createShaderModule(device, "./bin/wf_extend.spv");
@@ -851,7 +841,7 @@ struct GpuContext {
         vkAllocateCommandBuffers(device, &allocInfo, &commandBuffer);
 
         VkDescriptorPoolSize poolSizes[] = { 
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 160},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 192},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 24},
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 6},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
@@ -860,7 +850,7 @@ struct GpuContext {
         VkDescriptorPoolCreateInfo poolCreateInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolCreateInfo.poolSizeCount = 5;
         poolCreateInfo.pPoolSizes = poolSizes;
-        poolCreateInfo.maxSets = 48;
+        poolCreateInfo.maxSets = 56;
         vkCreateDescriptorPool(device, &poolCreateInfo, nullptr, &descriptorPool);
 
         VkDescriptorSetLayoutBinding bindings[16] = {};
@@ -937,6 +927,9 @@ struct GpuContext {
         VkDescriptorSetLayoutCreateInfo gcLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, blBindings};
         vkCreateDescriptorSetLayout(device, &gcLayoutInfo, nullptr, &guidedCoeffDescLayout);
 
+        VkDescriptorSetLayoutCreateInfo spLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, blBindings};
+        vkCreateDescriptorSetLayout(device, &spLayoutInfo, nullptr, &samplePlanDescLayout);
+
         // SVGF reproject: 7 storage buffers + the current camera UBO at binding 7.
         VkDescriptorSetLayoutBinding svBindings[8] = {};
         for(int i=0; i<8; i++) {
@@ -966,6 +959,8 @@ struct GpuContext {
         vkAllocateDescriptorSets(device, &allocSetInfo, &blendDescSet);
         allocSetInfo.pSetLayouts = &guidedCoeffDescLayout;
         vkAllocateDescriptorSets(device, &allocSetInfo, &guidedCoeffDescSet);
+        allocSetInfo.pSetLayouts = &samplePlanDescLayout;
+        vkAllocateDescriptorSets(device, &allocSetInfo, &samplePlanDescSet);
         allocSetInfo.pSetLayouts = &svgfReprojectDescLayout;
         vkAllocateDescriptorSets(device, &allocSetInfo, &svgfReprojectDescSet);
         allocSetInfo.pSetLayouts = &svgfMomentsDescLayout;
@@ -996,6 +991,11 @@ struct GpuContext {
         pipelineLayoutInfo.pSetLayouts = &guidedCoeffDescLayout;
         pipelineLayoutInfo.pPushConstantRanges = &gcPush;
         vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &guidedCoeffPipelineLayout);
+
+        VkPushConstantRange spPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(int) * 6};
+        pipelineLayoutInfo.pSetLayouts = &samplePlanDescLayout;
+        pipelineLayoutInfo.pPushConstantRanges = &spPush;
+        vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &samplePlanPipelineLayout);
 
         VkPushConstantRange srPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(float) * 16 + sizeof(int) * 5};
         pipelineLayoutInfo.pSetLayouts = &svgfReprojectDescLayout;
@@ -1041,6 +1041,11 @@ struct GpuContext {
             computePipelineInfo.layout = guidedCoeffPipelineLayout;
             computePipelineInfo.stage.module = guidedCoeffShader;
             vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &computePipelineInfo, nullptr, &guidedCoeffPipeline);
+        }
+        if (samplePlanShader) {
+            computePipelineInfo.layout = samplePlanPipelineLayout;
+            computePipelineInfo.stage.module = samplePlanShader;
+            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &computePipelineInfo, nullptr, &samplePlanPipeline);
         }
 
         initWavefront();
@@ -1502,6 +1507,67 @@ struct GpuContext {
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     }
 
+
+    ///@brief Copies the fast frame just submitted (in outBuffer) into guideBuffer, on the GPU
+    ///@param size Bytes of guide data (width * height * 5 floats)
+    ///@return False if the sample planning pipeline is unavailable
+    bool keepGuideOnGpu(VkDeviceSize size) {
+        if (!samplePlanPipeline) return false;
+        if (size > guideCap || !guideBuffer) {
+            destroyBuffer(device, guideBuffer, guideMem);
+            createBuffer(device, primaryDevice, size,
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, guideBuffer, guideMem);
+            guideCap = size;
+        }
+        executeSingleTimeCommands([&](VkCommandBuffer cmd) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+            VkBufferCopy region{0, 0, size};
+            vkCmdCopyBuffer(cmd, outBuffer, guideBuffer, 1, &region);
+        });
+        return true;
+    }
+
+    ///@brief Plans per-pixel sample counts from guideBuffer: writes adaptiveBuffer and seeds outBuffer
+    ///@param width Guide width in pixels
+    ///@param height Guide height in pixels
+    ///@param lowW Path tracing width in pixels
+    ///@param lowH Path tracing height in pixels
+    ///@param samplesPerPixel Maximum samples per path traced pixel
+    ///@param minSamples Minimum samples per path traced pixel
+    void planSamplesOnGpu(int width, int height, int lowW, int lowH, int samplesPerPixel, int minSamples) {
+        VkDescriptorBufferInfo infos[3] = { {guideBuffer, 0, VK_WHOLE_SIZE},
+                                            {adaptiveBuffer, 0, VK_WHOLE_SIZE},
+                                            {outBuffer, 0, VK_WHOLE_SIZE} };
+        VkWriteDescriptorSet writes[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = samplePlanDescSet;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &infos[i];
+        }
+        vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+        int pc[6] = {width, height, lowW, lowH, samplesPerPixel, minSamples};
+        executeSingleTimeCommands([&](VkCommandBuffer cmd) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, samplePlanPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, samplePlanPipelineLayout,
+                                    0, 1, &samplePlanDescSet, 0, nullptr);
+            vkCmdPushConstants(cmd, samplePlanPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+            vkCmdDispatch(cmd, (lowW + 7) / 8, (lowH + 7) / 8, 1);
+        });
+    }
+
+    ///@brief Puts the kept guide frame back into outBuffer for the blend pass
+    ///@param size Bytes of guide data
+    void restoreGuideFromGpu(VkDeviceSize size) {
+        copyBuffer(device, guideBuffer, outBuffer, size);
+    }
 
     void ensureLowResBuffer(uint32_t size) {
         if(size > currentLowResOutCap) {
@@ -2446,12 +2512,56 @@ int tileTarget() const {
 
 inline GpuContext vkCtx;
 
+///@brief Per-machine GPU choices, stored in ./cache/gpusettings.json
+struct GpuSettingsStore {
+    ///@brief Location of the settings file
+    static fs::path path() { return fs::path("./cache/gpusettings.json"); }
+
+    ///@brief Reads the stored multi-GPU choice
+    ///@param stored Set to true when the file holds a choice
+    ///@return The stored choice, or false when there is none
+    static bool loadMultiGpu(bool& stored) {
+        stored = false;
+        std::ifstream in(path());
+        if (!in) return false;
+        std::stringstream ss;
+        ss << in.rdbuf();
+        const std::string raw = JsonHelper::parseRaw(ss.str(), "multiGpu");
+        if (raw != "true" && raw != "false") return false;
+        stored = true;
+        return raw == "true";
+    }
+
+    ///@brief Writes the multi-GPU choice so later runs on this machine reuse it
+    ///@param enabled Whether rendering should be split across all suitable GPUs
+    static void saveMultiGpu(bool enabled) {
+        std::error_code ec;
+        fs::create_directories(path().parent_path(), ec);
+        std::ofstream out(path(), std::ios::trunc);
+        if (!out) return;
+        out << "{\n    \"multiGpu\": " << (enabled ? "true" : "false") << "\n}\n";
+    }
+};
+
 struct GpuFleet {
     VkInstance instance = VK_NULL_HANDLE;
     std::vector<GpuContext*> gpus;
     std::vector<std::unique_ptr<GpuContext>> owned;
     bool initialized = false;
-    bool multiEnabled = true;
+    bool multiEnabled = false;
+    bool multiForced = false;
+
+    ///@brief Chooses single or multi-GPU rendering; only takes effect before the first render
+    ///@param enabled True to use every suitable GPU
+    ///@param persist True to store the choice for later runs on this machine
+    ///@return False if the GPUs were already set up and the choice cannot apply this run
+    bool setMultiGpu(bool enabled, bool persist) {
+        if (persist) GpuSettingsStore::saveMultiGpu(enabled);
+        if (initialized) return enabled == (gpus.size() > 1);
+        multiEnabled = enabled;
+        multiForced = true;
+        return true;
+    }
 
     size_t count() const { return gpus.size(); }
     GpuContext& ctx(size_t i) { return *gpus[i]; }
@@ -2486,6 +2596,11 @@ struct GpuFleet {
     void init() {
         if (initialized) return;
         initialized = true;
+
+        if (!multiForced) {
+            bool stored = false;
+            multiEnabled = GpuSettingsStore::loadMultiGpu(stored);
+        }
 
         ensureInstance();
 

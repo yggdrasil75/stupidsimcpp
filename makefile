@@ -36,9 +36,10 @@ else
     $(warning No SIMD support detected, building scalar version)
 endif
 
-CXXFLAGS = $(BASE_CXXFLAGS) $(SIMD_CXXFLAGS) 
+DEPFLAGS = -MMD -MP
+CXXFLAGS = $(BASE_CXXFLAGS) $(SIMD_CXXFLAGS) $(DEPFLAGS)
 
-CHAR_CXXFLAGS = -std=c++23 -O3 -fopenmp -march=native -g $(SIMD_CXXFLAGS)
+CHAR_CXXFLAGS = -std=c++23 -O3 -fopenmp -march=native -g $(SIMD_CXXFLAGS) $(DEPFLAGS)
 CHAR_LDFLAGS = -ltbb
 
 # Source files
@@ -67,7 +68,7 @@ GLSLC := glslc --target-env=vulkan1.3
 SHADER_SRCS := $(SHADER_DIR)/fast_raytrace_hw.comp $(SHADER_DIR)/smooth.comp $(SHADER_DIR)/blend.comp
 SHADER_SRCS += $(SHADER_DIR)/wf_init.comp $(SHADER_DIR)/wf_args.comp $(SHADER_DIR)/wf_extend.comp $(SHADER_DIR)/wf_shade.comp $(SHADER_DIR)/wf_shadow.comp $(SHADER_DIR)/wf_finalize.comp
 SHADER_SRCS += $(SHADER_DIR)/vct_mip.comp $(SHADER_DIR)/guided_coeff.comp $(SHADER_DIR)/aabb_build.comp
-SHADER_SRCS += $(SHADER_DIR)/ddgi_update.comp
+SHADER_SRCS += $(SHADER_DIR)/ddgi_update.comp $(SHADER_DIR)/sample_plan.comp
 SHADER_SRCS += $(SHADER_DIR)/vct_voxelize_brick.comp $(SHADER_DIR)/vct_clear_region.comp
 SHADER_SRCS += $(SHADER_DIR)/svgf_reproject.comp $(SHADER_DIR)/svgf_moments.comp
 SHADER_SPVS := $(patsubst $(SHADER_DIR)/%.comp,$(BIN_DIR)/%.spv,$(SHADER_SRCS))
@@ -106,14 +107,11 @@ tests: $(EXE) $(PRIMARY_EXES) $(SHADER_SPVS)
 
 .PHONY: all tests editor charactertest clean
 
-$(BIN_DIR)/wf_init.spv $(BIN_DIR)/wf_args.spv $(BIN_DIR)/wf_extend.spv $(BIN_DIR)/wf_shade.spv $(BIN_DIR)/wf_shadow.spv $(BIN_DIR)/wf_finalize.spv $(BIN_DIR)/ddgi_update.spv: $(SHADER_DIR)/wf_common.glsl $(SHADER_DIR)/vct_cone.glsl
-
-$(BIN_DIR)/fast_raytrace_hw.spv: $(SHADER_DIR)/brick_common.glsl
-$(BIN_DIR)/smooth.spv $(BIN_DIR)/svgf_reproject.spv $(BIN_DIR)/svgf_moments.spv: $(SHADER_DIR)/svgf_common.glsl
+-include $(wildcard $(BIN_DIR)/*.spv.d)
 
 $(BIN_DIR)/%.spv: $(SHADER_DIR)/%.comp
 	@echo "Compiling shader $< -> $@"
-	$(GLSLC) $< -o $@
+	$(GLSLC) -MD -MF $@.d $< -o $@
 
 $(EXE): $(OBJS)
 	$(CXX) -o $@ $^ $(CXXFLAGS) $(LIBS)
@@ -133,5 +131,8 @@ $(OBJ_DIR)/charactertest.o: $(SRC_DIR)/charactertest.cpp
 charactertest: $(CHARACTER_EXE)
 	@echo "Character generator build complete for $(UNAME_S)"
 
+-include $(wildcard $(OBJ_DIR)/*.d)
+
 clean:
+	rm -f $(OBJ_DIR)/*.d $(BIN_DIR)/*.spv.d
 	rm -f $(EXE) $(PRIMARY_EXES) $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(PRIMARY_TESTS))) $(EDITOR_EXE) $(CHARACTER_EXE) $(OBJS) $(EDITOR_OBJS) $(CHARACTER_OBJS) $(SHADER_SPVS)

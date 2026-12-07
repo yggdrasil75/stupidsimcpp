@@ -6,6 +6,7 @@
 shared vec3 sRadiance[DDGI_RAYS];
 shared vec3 sDir[DDGI_RAYS];
 shared float sDist[DDGI_RAYS];
+shared bool sFresh;
 mat3 probeRotation(uint seed) {
     float u1 = float(pcg_hash(seed) >> 8u) / 16777216.0;
     float u2 = float(pcg_hash(seed + 1u) >> 8u) / 16777216.0;
@@ -40,6 +41,9 @@ void main() {
                      (probe / cam.ddgiProbesX) % cam.ddgiProbesY,
                      probe / (cam.ddgiProbesX * cam.ddgiProbesY));
     vec3 probePos = ddgiProbePosition(probeCoord);
+    const int slot = ddgiProbeIndex(probeCoord);
+    const float key = ddgiProbeKey(probeCoord);
+    if (lane == 0) sFresh = ddgiIrradiance[slot * cam.ddgiIrrRes * cam.ddgiIrrRes].a != key;
 
     mat3 rot = probeRotation(pcg_hash(cam.frameCount));
 
@@ -131,10 +135,10 @@ void main() {
         }
         vec3 result = (wSum > 0.0) ? (sum / wSum) : vec3(0.0);
 
-        int o = probe * irrTexels + tc.y * cam.ddgiIrrRes + tc.x;
+        int o = slot * irrTexels + tc.y * cam.ddgiIrrRes + tc.x;
         vec3 prev = ddgiIrradiance[o].rgb;
-        float hyst = (ddgiIrradiance[o].a > 0.0) ? DDGI_HYSTERESIS : 0.0;
-        ddgiIrradiance[o] = vec4(mix(result, prev, hyst), 1.0);
+        float hyst = sFresh ? 0.0 : DDGI_HYSTERESIS;
+        ddgiIrradiance[o] = vec4(mix(result, prev, hyst), key);
     }
 
     for (int texel = rayIdx; texel < depthTexels; texel += int(gl_WorkGroupSize.x)) {
@@ -153,9 +157,9 @@ void main() {
         }
         vec2 result = (wSum > 0.0) ? (sum / wSum) : vec2(cam.maxDist, cam.maxDist * cam.maxDist);
 
-        int o = probe * depthTexels + tc.y * cam.ddgiDepthRes + tc.x;
+        int o = slot * depthTexels + tc.y * cam.ddgiDepthRes + tc.x;
         vec2 prev = ddgiDepth[o];
-        float hyst = (prev.x > 0.0) ? DDGI_HYSTERESIS : 0.0;
+        float hyst = sFresh ? 0.0 : DDGI_HYSTERESIS;
         ddgiDepth[o] = mix(result, prev, hyst);
     }
 }

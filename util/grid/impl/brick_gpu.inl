@@ -1,8 +1,8 @@
 struct alignas(16) GPUBrickParams {
     float voxelSize;
     uint32_t brickCount;
-    uint32_t pad0 = 0;
-    uint32_t pad1 = 0;
+    float lodPixelAngle = 0.0f;
+    uint32_t lodMaxLevel = 0;
 };
 
 ///@brief A device-local buffer that grows on demand
@@ -98,6 +98,27 @@ void uploadBrickRegions(const std::vector<BrickCopy>& copies) {
     vkFreeMemory(device, stagingMemory, nullptr);
 }
 
+GPUBrickParams brickParams;
+
+void writeBrickParams() {
+    if (!brickParamMemory) return;
+    void* mapped;
+    vkMapMemory(device, brickParamMemory, 0, sizeof(brickParams), 0, &mapped);
+    memcpy(mapped, &brickParams, sizeof(brickParams));
+    vkUnmapMemory(device, brickParamMemory);
+}
+
+///@brief Sets how far away bricks switch to their coarser levels
+///@param pixelAngle World size of one output pixel per unit of distance (2 tan(fov/2) / height)
+///@param maxLevel Coarsest level allowed, 0 to always trace full detail
+void setBrickLod(float pixelAngle, uint32_t maxLevel) {
+    maxLevel = std::min(maxLevel, BRICK_LOD_LEVELS);
+    if (brickParams.lodPixelAngle == pixelAngle && brickParams.lodMaxLevel == maxLevel) return;
+    brickParams.lodPixelAngle = pixelAngle;
+    brickParams.lodMaxLevel = maxLevel;
+    writeBrickParams();
+}
+
 void initBrickBuffers() {
     if (brickInitialized) return;
     createBuffer(device, primaryDevice, sizeof(GPUBrickParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -133,11 +154,9 @@ void uploadBricksFull(const BrickGPUData& g) {
         {brickAabbs.buffer, 0, g.aabbs.data(), aabbBytes},
     });
 
-    GPUBrickParams params{g.voxelSize, static_cast<uint32_t>(g.headers.size())};
-    void* mapped;
-    vkMapMemory(device, brickParamMemory, 0, sizeof(params), 0, &mapped);
-    memcpy(mapped, &params, sizeof(params));
-    vkUnmapMemory(device, brickParamMemory);
+    brickParams.voxelSize = g.voxelSize;
+    brickParams.brickCount = static_cast<uint32_t>(g.headers.size());
+    writeBrickParams();
 
     brickCount = static_cast<uint32_t>(g.headers.size());
     buildBrickAccelerationStructures(brickCount);
@@ -157,9 +176,9 @@ void uploadBricksDirty(const BrickGPUData& g, const std::vector<uint32_t>& touch
         const GPUBrickHeader& h = g.headers[i];
         copies.push_back({brickHeaders.buffer, i * sizeof(GPUBrickHeader), &h, sizeof(GPUBrickHeader)});
         copies.push_back({brickMats.buffer, h.matWordOffset * sizeof(uint32_t),
-                          &g.matWords[h.matWordOffset], BRICK_MAT_WORDS * sizeof(uint32_t)});
+                          &g.matWords[h.matWordOffset], BRICK_MAT_STRIDE * sizeof(uint32_t)});
         copies.push_back({brickOccs.buffer, h.occWordOffset * sizeof(uint32_t),
-                          &g.occWords[h.occWordOffset], BRICK_OCC_WORDS * 2 * sizeof(uint32_t)});
+                          &g.occWords[h.occWordOffset], BRICK_OCC_STRIDE * sizeof(uint32_t)});
     }
     uploadBrickRegions(copies);
 }

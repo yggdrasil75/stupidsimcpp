@@ -136,6 +136,8 @@ layout(binding = 0) uniform CameraData {
     uint wcCapacity;
     uint wcFrame;
     int wcMaxAge;
+    int wcPad0;
+    int wcPad1;
     vec3 wcOrigin;
     float wcInvCellSize;
     vec3 ddgiOrigin;
@@ -148,6 +150,9 @@ layout(binding = 0) uniform CameraData {
     int ddgiIrrRes;
     int ddgiDepthRes;
     float ddgiDepthSharpness;
+    int ddgiScrollX;
+    int ddgiScrollY;
+    int ddgiScrollZ;
 } cam;
 bool adaptiveEnabled() { return cam.dispatchSamples >= cam.targetSamples; }
 
@@ -261,8 +266,19 @@ vec3 octDecode(vec2 f) {
     return normalize(d);
 }
 
+ivec3 ddgiWorldCell(ivec3 c) {
+    return c + ivec3(cam.ddgiScrollX, cam.ddgiScrollY, cam.ddgiScrollZ);
+}
+
 int ddgiProbeIndex(ivec3 c) {
-    return (c.z * cam.ddgiProbesY + c.y) * cam.ddgiProbesX + c.x;
+    ivec3 n = ivec3(cam.ddgiProbesX, cam.ddgiProbesY, cam.ddgiProbesZ);
+    ivec3 s = ((ddgiWorldCell(c) % n) + n) % n;
+    return (s.z * cam.ddgiProbesY + s.y) * cam.ddgiProbesX + s.x;
+}
+
+float ddgiProbeKey(ivec3 c) {
+    ivec3 w = ddgiWorldCell(c) & 255;
+    return float(1 + (w.x | (w.y << 8) | (w.z << 16)));
 }
 
 vec3 ddgiProbePosition(ivec3 c) {
@@ -323,6 +339,7 @@ vec3 ddgiIrradianceAt(vec3 p, vec3 n, vec3 viewDir) {
         }
 
         if (w < 1e-4) continue;
+        if (ddgiIrradiance[ddgiProbeIndex(c) * cam.ddgiIrrRes * cam.ddgiIrrRes].a != ddgiProbeKey(c)) continue;
         sum += ddgiSampleIrradiance(ddgiProbeIndex(c), n) * w;
         wSum += w;
     }
@@ -886,7 +903,7 @@ int voxelTraverse(vec3 ro, vec3 rd, vec3 invD, float maxDist,
                   out int hitIndex, out float outT) {
     BrickHit h;
     if (brickTrace(ro, rd, invD, maxDist, -1, h)) {
-        hitIndex = brickVoxelId(h.brick, h.cell);
+        hitIndex = brickVoxelId(h.brick, h.cell, h.level);
         outT = h.t;
         return 1;
     }
@@ -910,7 +927,7 @@ int getMediumVoxelAt(vec3 hitPoint, vec3 normal, int targetObjectId, int ignoreI
         brickDDAStart(b, ro, normal, invD, max(tIn, 0.0), dda);
         BrickHit h;
         while (brickDDANext(b, dda, min(tOut, GAP_EPSILON), h)) {
-            int id = brickVoxelId(h.brick, h.cell);
+            int id = brickVoxelId(h.brick, h.cell, h.level);
             if (id != ignoreIdx) return id;
         }
     }

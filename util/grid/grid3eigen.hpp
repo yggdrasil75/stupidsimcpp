@@ -67,9 +67,7 @@ public:
     ///@brief Alias for raycasting hit information
     using RayHit = RayHit_<T>;
     ///@brief Alias for render nodes
-    using RenderNode = RenderNode_<T>;
     ///@brief Alias for the rendering buffer
-    using RenderBuffer = RenderBuffer_<T>;
     ///@brief Alias for a group of linked octree components
     using GridObject = GridObject_<T>;
 
@@ -1587,91 +1585,7 @@ private:
         return tMax >= std::max(0.0f, tMin);
     }
 
-    ///@brief Granular hit registration returning precise structural collision values
-    ///@param ray Penetration directional probe
-    ///@param cube Optimized simplified node properties wrapper
-    ///@param t Reference absorbing final entry travel distance
-    ///@param normal Output yielding surface rejection angle
-    ///@param hitPoint Output capturing physical absolute coordinates
-    ///@param tExit Optionally extracts outgoing intersection bounds length
-    ///@return True on functional penetration validation
-    inline bool rayCubeIntersect(const Ray& ray, const RenderData* cube, float& t, Vec3& normal, Vec3& hitPoint, float* tExit = nullptr) const {
-        const Vec3 cbMin = cube->boundsMin();
-        const Vec3 cbMax = cube->boundsMax();
 
-        float t0x = (cbMin[0] - ray.origin[0]) * ray.invDir[0];
-        float t1x = (cbMax[0] - ray.origin[0]) * ray.invDir[0];
-        if (ray.invDir[0] < 0.0f) std::swap(t0x, t1x);
-
-        float t0y = (cbMin[1] - ray.origin[1]) * ray.invDir[1];
-        float t1y = (cbMax[1] - ray.origin[1]) * ray.invDir[1];
-        if (ray.invDir[1] < 0.0f) std::swap(t0y, t1y);
-
-        float t0z = (cbMin[2] - ray.origin[2]) * ray.invDir[2];
-        float t1z = (cbMax[2] - ray.origin[2]) * ray.invDir[2];
-        if (ray.invDir[2] < 0.0f) std::swap(t0z, t1z);
-
-        float tMin = std::max({t0x, t0y, t0z});
-        float tMax = std::min({t1x, t1y, t1z});
-
-        if (tExit) *tExit = tMax;
-
-        if (tMax < std::max(0.0f, tMin) || tMax < 0.0f) {
-            return false;
-        }
-
-        t = tMin < 0.0f ? tMax : tMin;
-        
-        hitPoint = ray.origin + ray.dir * t;
-        
-        Vec3 dMin = (hitPoint - cbMin).cwiseAbs();
-        Vec3 dMax = (hitPoint - cbMax).cwiseAbs();
-        
-        float minDist = std::numeric_limits<float>::max();
-        int minAxis = 0;
-        float sign = 1.0f;
-
-        for (int i = 0; i < Dim; ++i) {
-            if (dMin[i] < minDist) {
-                minDist = dMin[i];
-                minAxis = i;
-                sign = -1.0f;
-            }
-            if (dMax[i] < minDist) {
-                minDist = dMax[i];
-                minAxis = i;
-                sign = 1.0f;
-            }
-        }
-        
-        normal = Vec3::Zero();
-        normal[minAxis] = sign;
-        return true;
-    }
-
-    ///@brief Traverses the octree to construct a simplified array layout for fast rendering routines
-    ///@param buffer The render buffer structure to populate
-    void buildRender(RenderBuffer_<T>& buffer);
-    
-    ///@brief Deep compiler function mapping node structures into linear contiguous render arrays
-    ///@param node Operating point scope
-    ///@param buffer Linearized data destination buffer
-    ///@param nodeIdx Mapped relative insertion point
-    ///@param localObjects Readonly copy of instantiated object metadata
-    void buildRenderNodeAt(uint32_t nodeIndex, RenderBuffer_<T>& buffer, uint32_t nodeIdx, const std::unordered_map<int, std::shared_ptr<GridObject>>& localObjects);
-    
-    ///@brief Greedily merges same-material voxels in a leaf into axis-aligned boxes
-    ///@param buffer Render buffer whose tail range is rewritten in place
-    ///@param first Index of the first point contributed by this leaf
-    ///@return Point count remaining after merging
-    uint32_t mergeLeafPoints(RenderBuffer_<T>& buffer, uint32_t first);
-
-    ///@brief Rapid DDA-style hierarchical step iterator for extremely fast line intersection logic
-    ///@param buffer Renderable linear data footprint mapping tree hierarchy
-    ///@param ray Tracing origin direction
-    ///@param maxDist Safety cap to prevent unconstrained distance execution
-    ///@return Linear list of render properties intersected along the path sequence
-    std::vector<RenderData*> fastVoxelTraverse(const RenderBuffer_<T>& buffer, const Ray& ray, float maxDist);
 public:
     ///@brief Primary instantiation configuring bounding parameters mapping to disk
     ///@param minBound Coordinate floor extent corner
@@ -3537,6 +3451,22 @@ public:
     ///@param radius World-space radius around the hit point to affect.
     bool flattenSurface(const Camera& cam, int px, int py, int width, int height, float radius);
 
+    ///@brief Sets how much of the world the cone-traced radiance volume covers
+    ///@param side Edge length in world units; a scene smaller than this is covered whole,
+    ///            a larger one gets a volume of this size that follows the camera
+    void setGIVolumeSize(float side) { giVolumeSize_ = std::max(side, 1e-2f); }
+    ///@brief Sets the irradiance probe spacing used when the scene outgrows the probe grid
+    ///@param spacing Distance between neighbouring probes in world units
+    void setGIProbeSpacing(float spacing) { giProbeSpacing_ = std::max(spacing, 1e-2f); }
+
+    ///@brief Chooses single or multi-GPU path tracing; call before the first render
+    ///@param enabled True to split work across every suitable GPU
+    ///@param persist True to store the choice in ./cache/gpusettings.json for later runs
+    ///@return False if rendering already started with a different GPU setup
+    bool setMultiGpu(bool enabled, bool persist = true) { return gpuFleet.setMultiGpu(enabled, persist); }
+    ///@brief Number of GPUs path tracing is split across (0 before the first quality render)
+    size_t activeGpuCount() const { return gpuFleet.count(); }
+
     ///@brief Quality render: path traced at ptScale resolution, then denoised and upsampled against a fast guide frame
     ///@param cam Camera to render from
     ///@param height Output height in pixels
@@ -3597,6 +3527,24 @@ private:
     bool prepareWavefrontScene(Vec3& boundsMin, Vec3& boundsMax, int& emissiveCount);
     ///@brief Queue the radiance volume update matching the last ensureBricksUploaded
     void updateBrickRadianceVolume(const Camera& cam, const Vec3& boundsMin, const Vec3& boundsMax);
+    ///@brief Sets PALETTE_FLAG_REUSE on palette entries whose surfaces can use cached lighting
+    ///@param g Flattened brick world, before upload
+    void markReusablePalette(BrickGPUData& g) const;
+    ///@brief Places the irradiance probe grid: spread over the scene on axes where it fits,
+    ///       following the camera in whole-probe steps on axes where it does not
+    ///@param cam Camera the grid follows
+    ///@param sceneMin Minimum corner of the scene
+    ///@param sceneMax Maximum corner of the scene
+    ///@param origin Output position of probe (0, 0, 0)
+    ///@param spacing Output distance between probes per axis
+    ///@param scroll Output grid offset in whole probe cells, for the wrapped probe storage
+    void placeProbeGrid(const Camera& cam, const Vec3& sceneMin, const Vec3& sceneMax,
+                        Vec3& origin, Vec3& spacing, Eigen::Vector3i& scroll) const;
+
+    ///@brief Edge length of the radiance volume once the scene is larger; it then follows the camera
+    float giVolumeSize_ = 64.0f;
+    ///@brief Probe spacing once the scene is larger than the probe grid; it then follows the camera
+    float giProbeSpacing_ = 2.0f;
     ///@brief ensureBricksUploaded + materials, brick light proxies and the radiance volume.
     ///       Used by the fast and gamestyle frames, which have no other light list.
     void prepareBrickFrame(const Camera& cam, int& emissiveCount);
@@ -3607,7 +3555,8 @@ private:
             forEachActivePoint([&](const NodeData& pt) {
                 if (!pt.isVisible()) return;
                 sink(VoxelSource{pt.position, pt.size, packRGBA8(pt.color),
-                                 pt.renderMatIdx, pt.physMatIdx, pt.objectId});
+                                 pt.renderMatIdx, pt.physMatIdx, pt.objectId,
+                                 uint16_t(pt.isStatic() ? PALETTE_FLAG_STATIC : 0)});
             });
         };
         BrickWorld world;

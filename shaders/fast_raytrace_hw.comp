@@ -261,12 +261,12 @@ int budgetFromAlpha(float a) {
 
 GPURenderData brickHitPoint(BrickHit h) {
     GPURenderData p;
-    p.position = brickVoxelCenter(h.brick, h.cell);
-    p.size = bp.voxelSize;
+    p.position = brickCellCenter(h.brick, h.cell, h.level);
+    p.size = brickLevelCell(h.level);
     p.color = palette[h.pal].colorRGBA8;
     p.materialIdx = palette[h.pal].renderMatIdx;
     p.objectId = int(h.objectId);
-    p.extent = 0u;
+    p.extent = brickPaletteExtent(h.pal);
     return p;
 }
 

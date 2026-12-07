@@ -146,9 +146,10 @@ private:
         sim.grid.setLODFalloff(viewConfig.lodDropoff);
         
         if (viewConfig.slowRender) {
-            currentPreviewFrame = sim.grid.renderFrame(cam, viewConfig.outWidth, viewConfig.outHeight, frame::colormap::RGB, viewConfig.rayCount, viewConfig.reflectCount, viewConfig.globalIllumination, viewConfig.useLod);
+            currentPreviewFrame = sim.grid.superBlendedRenderFrameVulkan(cam, viewConfig.outHeight, viewConfig.outWidth, 0.5f, frame::colormap::RGB,
+                                                                         viewConfig.rayCount, viewConfig.reflectCount, viewConfig.globalIllumination, viewConfig.useLod);
         } else {
-            currentPreviewFrame = sim.grid.fastRenderFrame(cam, viewConfig.outWidth, viewConfig.outHeight, frame::colormap::RGB);
+            currentPreviewFrame = sim.grid.fastRenderFrameVulkan(cam, viewConfig.outHeight, viewConfig.outWidth, frame::colormap::RGB);
         }
         
         if (textu == 0) {
