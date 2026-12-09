@@ -204,17 +204,17 @@ static constexpr VkDeviceSize WF_OFF_SHADE_ARGS  = 32;
 static constexpr VkDeviceSize WF_OFF_SHADOW_ARGS = 48;
 
 struct alignas(16) GPUCameraData {
-    Vec3 origin;
+    Vec3 origin = Vec3::Zero();
     float lodMinDist;
-    Vec3 dir;
+    Vec3 dir = Vec3::Zero();
     float invLodf;
-    Vec3 up;
+    Vec3 up = Vec3::Zero();
     float minVisibility;
-    Vec3 right;
+    Vec3 right = Vec3::Zero();
     float maxDist;
-    Vec3 skylight;
+    Vec3 skylight = Vec3::Zero();
     float tanfovx;
-    Vec3 bgColor;
+    Vec3 bgColor = Vec3::Zero();
     float tanfovy;
     int width;
     int height;
@@ -244,11 +244,11 @@ struct alignas(16) GPUCameraData {
     int wcMaxAge;
     int wcPad0;
     int wcPad1;
-    Vec3 wcOrigin;
+    Vec3 wcOrigin = Vec3::Zero();
     float wcInvCellSize;
-    Vec3 ddgiOrigin;
+    Vec3 ddgiOrigin = Vec3::Zero();
     float ddgiEnabled;
-    Vec3 ddgiSpacing;
+    Vec3 ddgiSpacing = Vec3::Zero();
     float ddgiNormalBias;
     int ddgiProbesX;
     int ddgiProbesY;
@@ -344,57 +344,81 @@ static uint32_t vctMipCount(uint32_t res) {
     return m;
 }
 
+///@brief A Vulkan buffer and its memory. Host-visible buffers stay mapped while they exist.
+struct GpuBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    ///@brief Bytes asked for when the buffer was created
+    VkDeviceSize capacity = 0;
+    ///@brief The whole buffer on the host, or nullptr for device memory
+    void* mapped = nullptr;
+    ///@brief False when host writes need a flush and host reads an invalidate
+    bool coherent = true;
+    ///@brief Hash of the last upload that asked to skip repeats; 0 when unknown
+    uint64_t contentHash = 0;
+    operator VkBuffer() const { return buffer; }
+};
+
+///@brief Memory a GpuBuffer lives in
+enum class GpuMemory {
+    Device,     ///< device local, not mapped
+    Host,       ///< host visible and coherent, mapped
+    HostCached, ///< host visible, cached when the device offers it, mapped: for reading back
+};
+
+static constexpr uint32_t GPU_FRAME_SLOTS = 2;
+struct ComputeLayout {
+    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSet sets[GPU_FRAME_SLOTS] = {};
+    std::vector<VkDescriptorType> types;
+};
+
+///@brief What one binding of a descriptor set points at: a buffer, an acceleration structure or an image
+struct DescriptorSource {
+    uint32_t binding;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    const VkAccelerationStructureKHR* tlas = nullptr;
+    VkDescriptorImageInfo image{};
+    VkDeviceSize range = VK_WHOLE_SIZE;
+    DescriptorSource(uint32_t b, VkBuffer buf) : binding(b), buffer(buf) {}
+    DescriptorSource(uint32_t b, VkBuffer buf, VkDeviceSize r) : binding(b), buffer(buf), range(r) {}
+    DescriptorSource(uint32_t b, const VkAccelerationStructureKHR* as) : binding(b), tlas(as) {}
+    DescriptorSource(uint32_t b, VkDescriptorImageInfo img) : binding(b), image(img) {}
+};
+
 struct GpuContext {
     VkInstance instance = VK_NULL_HANDLE;
-    int score = -1;
     VkDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice primaryDevice = VK_NULL_HANDLE;
     VkPhysicalDeviceType deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER;
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queueFamilyIndex = 0;
     VkCommandPool commandPool = VK_NULL_HANDLE;
-    VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
-    static constexpr uint32_t POST_SLOTS = 2;
-    VkFence postFenceRing[POST_SLOTS] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    bool postSlotInFlight[POST_SLOTS] = {false, false};
-    uint32_t nextPostSlot = 0;
-    uint32_t lastPostSlot = 0;
-    VkCommandBuffer wfCmd[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkFence wfFence[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    static constexpr uint32_t FRAME_SLOTS = 2;
-    VkCommandBuffer frameCmd[FRAME_SLOTS] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkFence frameFence[FRAME_SLOTS] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    void* frameStagingMapped[FRAME_SLOTS] = {nullptr, nullptr};
-    bool frameStagingCoherent[FRAME_SLOTS] = {true, true};
-    uint32_t frameStagingCap[FRAME_SLOTS] = {0, 0};
-    bool frameSlotInFlight[FRAME_SLOTS] = {false, false};
-    uint32_t nextFrameSlot = 0;
-    VkDeviceSize gbufferCap = 0;
-    VkDeviceSize guideCap = 0;
-    
-    VkShaderModule fastShader = VK_NULL_HANDLE;
-    VkShaderModule smoothShader = VK_NULL_HANDLE;
-    VkShaderModule blendShader = VK_NULL_HANDLE;
-    VkShaderModule guidedCoeffShader = VK_NULL_HANDLE;
-    VkShaderModule samplePlanShader = VK_NULL_HANDLE;
-    VkShaderModule wfInitShader = VK_NULL_HANDLE;
-    VkShaderModule wfArgsShader = VK_NULL_HANDLE;
-    VkShaderModule wfExtendShader = VK_NULL_HANDLE;
-    VkShaderModule wfShadeShader = VK_NULL_HANDLE;
-    VkShaderModule wfShadowShader = VK_NULL_HANDLE;
-    VkShaderModule wfFinalizeShader = VK_NULL_HANDLE;
-    VkShaderModule ddgiUpdateShader = VK_NULL_HANDLE;
 
-    VkPipelineLayout fastPipelineLayout = VK_NULL_HANDLE;
-    VkPipelineLayout pbrPipelineLayout = VK_NULL_HANDLE;
-    VkPipelineLayout smoothPipelineLayout = VK_NULL_HANDLE;
-    VkPipelineLayout blendPipelineLayout = VK_NULL_HANDLE;
-    VkPipelineLayout guidedCoeffPipelineLayout = VK_NULL_HANDLE;
-    VkPipelineLayout samplePlanPipelineLayout = VK_NULL_HANDLE;
-    VkPipelineLayout wfPipelineLayout = VK_NULL_HANDLE;
+    VkSemaphore timeline = VK_NULL_HANDLE;
+    uint64_t lastTicket = 0;
+    struct RingEntry {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        uint64_t ticket = 0;
+    };
+    std::vector<RingEntry> cmdRing;
+    int recordingEntry = -1;
+
+    static constexpr uint32_t FRAME_SLOTS = GPU_FRAME_SLOTS;
+    uint32_t frameSlot = FRAME_SLOTS - 1;
+    uint64_t slotTicket[FRAME_SLOTS] = {0, 0};
+
+    ComputeLayout fastLayout;
+    ComputeLayout smoothLayout;
+    ComputeLayout blendLayout;
+    ComputeLayout guidedCoeffLayout;
+    ComputeLayout samplePlanLayout;
+    ComputeLayout wfLayout;
+    ComputeLayout svgfReprojectLayout;
+    ComputeLayout svgfMomentsLayout;
 
     VkPipeline fastPipeline = VK_NULL_HANDLE;
-    VkPipeline pbrPipeline = VK_NULL_HANDLE;
     VkPipeline smoothPipeline = VK_NULL_HANDLE;
     VkPipeline blendPipeline = VK_NULL_HANDLE;
     VkPipeline guidedCoeffPipeline = VK_NULL_HANDLE;
@@ -406,135 +430,53 @@ struct GpuContext {
     VkPipeline wfShadowPipe = VK_NULL_HANDLE;
     VkPipeline wfFinalizePipe = VK_NULL_HANDLE;
     VkPipeline ddgiUpdatePipe = VK_NULL_HANDLE;
-
-    VkBuffer fastGBuffer = VK_NULL_HANDLE;
-    VkBuffer wfPathBuf = VK_NULL_HANDLE;
-    VkBuffer wfPathHitBuf = VK_NULL_HANDLE;
-    VkBuffer wfExtendABuf = VK_NULL_HANDLE;
-    VkBuffer wfExtendBBuf = VK_NULL_HANDLE;
-    VkBuffer wfShadeBuf = VK_NULL_HANDLE;
-    VkBuffer wfShadowBuf = VK_NULL_HANDLE;
-    VkBuffer wfCounterBuf = VK_NULL_HANDLE;
-    VkBuffer guidedCoeffBuffer = VK_NULL_HANDLE;
-    VkBuffer guideBuffer = VK_NULL_HANDLE;
-    VkBuffer nodeBuffer = VK_NULL_HANDLE;
-    VkBuffer outBuffer = VK_NULL_HANDLE;
-    VkBuffer uboBuffer = VK_NULL_HANDLE;
-    VkBuffer fastPointBuffer = VK_NULL_HANDLE;
-    VkBuffer skyboxBuffer = VK_NULL_HANDLE;
-    VkBuffer lightBuffer = VK_NULL_HANDLE;
-    VkBuffer fogBuffer = VK_NULL_HANDLE;
-    VkBuffer finalOutBuffer[POST_SLOTS] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkBuffer finalScratchBuffer = VK_NULL_HANDLE;
-    VkBuffer lowResOutBuffer = VK_NULL_HANDLE;
-    VkBuffer adaptiveBuffer = VK_NULL_HANDLE;
-    VkBuffer materialBuffer = VK_NULL_HANDLE;
-    VkBuffer outStagingBuffer = VK_NULL_HANDLE;
-    VkBuffer xferStagingBuffer = VK_NULL_HANDLE;
-    VkBuffer smoothScratchBuffer = VK_NULL_HANDLE;
-    VkBuffer sellmeierBuffer = VK_NULL_HANDLE;
-    VkBuffer worldCacheBuffer = VK_NULL_HANDLE;
-    VkBuffer ddgiIrradianceBuffer = VK_NULL_HANDLE;
-    VkBuffer ddgiDepthBuffer = VK_NULL_HANDLE;
-    VkBuffer frameStaging[FRAME_SLOTS] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkBuffer gbufferBuffer = VK_NULL_HANDLE;
-
-    VkDescriptorSetLayout fastDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout pbrDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout smoothDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout blendDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout guidedCoeffDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout samplePlanDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout wfDescLayout = VK_NULL_HANDLE;
-
-    VkDescriptorSet wfDescSet = VK_NULL_HANDLE;
-    VkDescriptorSet fastDescSet = VK_NULL_HANDLE;
-    VkDescriptorSet pbrDescSet = VK_NULL_HANDLE;
-    VkDescriptorSet smoothDescSet = VK_NULL_HANDLE;
-    VkDescriptorSet blendDescSet = VK_NULL_HANDLE;
-    VkDescriptorSet guidedCoeffDescSet = VK_NULL_HANDLE;
-    VkDescriptorSet samplePlanDescSet = VK_NULL_HANDLE;
-
-    VkDeviceMemory fastGBufferMem = VK_NULL_HANDLE;
-    VkDeviceMemory wfPathMem = VK_NULL_HANDLE;
-    VkDeviceMemory wfPathHitMem = VK_NULL_HANDLE;
-    VkDeviceMemory wfExtendAMem = VK_NULL_HANDLE;
-    VkDeviceMemory wfExtendBMem = VK_NULL_HANDLE;
-    VkDeviceMemory wfShadeMem = VK_NULL_HANDLE;
-    VkDeviceMemory wfShadowMem = VK_NULL_HANDLE;
-    VkDeviceMemory wfCounterMem = VK_NULL_HANDLE;
-    VkDeviceMemory guidedCoeffMem = VK_NULL_HANDLE;
-    VkDeviceMemory guideMem = VK_NULL_HANDLE;
-    VkDeviceMemory nodeMem = VK_NULL_HANDLE;
-    VkDeviceMemory outMem = VK_NULL_HANDLE;
-    VkDeviceMemory uboMem = VK_NULL_HANDLE;
-    VkDeviceMemory fastPointMem = VK_NULL_HANDLE;
-    VkDeviceMemory skyboxMem = VK_NULL_HANDLE;
-    VkDeviceMemory lightMem = VK_NULL_HANDLE;
-    VkDeviceMemory finalOutMem[POST_SLOTS] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDeviceMemory finalScratchMem = VK_NULL_HANDLE;
-    VkDeviceMemory lowResOutMem = VK_NULL_HANDLE;
-    VkDeviceMemory adaptiveMem = VK_NULL_HANDLE;
-    VkDeviceMemory materialMem = VK_NULL_HANDLE;
-    VkDeviceMemory fogMem = VK_NULL_HANDLE;
-    VkDeviceMemory outStagingMem = VK_NULL_HANDLE;
-    VkDeviceMemory xferStagingMem = VK_NULL_HANDLE;
-    VkDeviceMemory smoothScratchMem = VK_NULL_HANDLE;
-    VkDeviceMemory sellmeierMem = VK_NULL_HANDLE;
-    VkDeviceMemory worldCacheMem = VK_NULL_HANDLE;
-    VkDeviceMemory ddgiIrradianceMem = VK_NULL_HANDLE;
-    VkDeviceMemory ddgiDepthMem = VK_NULL_HANDLE;
-    VkDeviceMemory frameStagingMem[FRAME_SLOTS] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDeviceMemory gbufferMem = VK_NULL_HANDLE;
-    
-    VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
-    
-
-    uint32_t currentFastGCap = 0;
-    uint32_t currentFastPointsCap = 0;
-    uint32_t wfPathCap = 0;
-    uint32_t currentGuidedCoeffCap = 0;
-    uint32_t currentFogCap = 0;
-    uint32_t currentNodesCap = 0;
-    uint32_t currentOutCap = 0;
-    uint32_t currentSkyboxCap = 0;
-    uint32_t currentLightCap = 0;
-    uint32_t currentFinalOutCap[POST_SLOTS] = {0, 0};
-    uint32_t currentFinalScratchCap = 0;
-    uint32_t currentLowResOutCap = 0;
-    uint32_t currentAdaptiveCap = 0;
-    uint32_t currentMaterialCap = 0;
-    uint32_t currentScratchCap = 0;
-    uint32_t lastBlasPrimCount = 0;
-    uint32_t framesSinceFullBuild = 0;
-    uint32_t currentOutStagingCap = 0;
-    uint32_t currentXferStagingCap = 0;
-    uint32_t currentSmoothScratchCap = 0;
-    uint32_t currentSellmeierCap = 0;
-    uint32_t sellmeierWidth = 0;
-    uint32_t sellmeierRows = 0;
-    uint32_t worldCacheCap = 0;
-    uint32_t ddgiProbeCap = 0;
-    VkBuffer reservoirBuffer = VK_NULL_HANDLE;
-    VkDeviceMemory reservoirMem = VK_NULL_HANDLE;
-    uint32_t reservoirCap = 0;
-    static constexpr int SVGF_HIST_STRIDE = 12;
-    VkShaderModule svgfReprojectShader = VK_NULL_HANDLE;
-    VkShaderModule svgfMomentsShader = VK_NULL_HANDLE;
-    VkPipelineLayout svgfReprojectPipeLayout = VK_NULL_HANDLE;
-    VkPipelineLayout svgfMomentsPipeLayout = VK_NULL_HANDLE;
     VkPipeline svgfReprojectPipe = VK_NULL_HANDLE;
     VkPipeline svgfMomentsPipe = VK_NULL_HANDLE;
-    VkDescriptorSetLayout svgfReprojectDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout svgfMomentsDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSet svgfReprojectDescSet = VK_NULL_HANDLE;
-    VkDescriptorSet svgfMomentsDescSet = VK_NULL_HANDLE;
-    VkBuffer svgfHistBuffer[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDeviceMemory svgfHistMem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkBuffer svgfVarBuffer[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDeviceMemory svgfVarMem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    uint32_t svgfHistCap = 0;
-    uint32_t svgfVarCap = 0;
+
+    GpuBuffer frameStaging[FRAME_SLOTS];
+    GpuBuffer wfPathBuf;
+    GpuBuffer wfPathHitBuf;
+    GpuBuffer wfExtendABuf;
+    GpuBuffer wfExtendBBuf;
+    GpuBuffer wfShadeBuf;
+    GpuBuffer wfShadowBuf;
+    GpuBuffer wfCounterBuf;
+    GpuBuffer guidedCoeffBuffer;
+    GpuBuffer guideBuffer;
+    GpuBuffer nodeBuffer;
+    GpuBuffer outBuffer;
+    GpuBuffer uboBuffer;
+    GpuBuffer fastPointBuffer;
+    GpuBuffer skyboxBuffer;
+    GpuBuffer lightBuffer;
+    GpuBuffer fogBuffer;
+    GpuBuffer finalOutBuffer[FRAME_SLOTS];
+    GpuBuffer finalScratchBuffer;
+    GpuBuffer lowResOutBuffer;
+    GpuBuffer adaptiveBuffer;
+    GpuBuffer materialBuffer;
+    GpuBuffer xferStagingBuffer;
+    GpuBuffer smoothScratchBuffer;
+    GpuBuffer sellmeierBuffer;
+    GpuBuffer worldCacheBuffer;
+    GpuBuffer ddgiIrradianceBuffer;
+    GpuBuffer ddgiDepthBuffer;
+    GpuBuffer gbufferBuffer;
+    GpuBuffer reservoirBuffer;
+    GpuBuffer placeholderBuffer;
+    GpuBuffer ptCameraBuffer;
+    VkDeviceSize ptCameraStride = 0;
+    std::vector<uint8_t> ptCameraHost;
+    bool wfDescStale = true;
+    std::vector<VkDescriptorSet> smoothSets[FRAME_SLOTS];
+
+    VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
+
+    uint32_t sellmeierWidth = 0;
+    uint32_t sellmeierRows = 0;
+    static constexpr int SVGF_HIST_STRIDE = 12;
+    GpuBuffer svgfHistBuffer[2];
+    GpuBuffer svgfVarBuffer[2];
     int svgfHistSlot = 0;
     bool svgfHistValid = false;
     uint32_t svgfWidth = 0, svgfHeight = 0;
@@ -554,19 +496,7 @@ struct GpuContext {
     bool svgfEnabled = true;
 
     bool initialized = false;
-    bool blasTopologyValid = false;
-    bool pbrPointsResident = false;
-    bool fastPointsResident = false;
-    bool postPassInFlight = false;
-    bool outMemCoherent = true;
-    bool outStagingCoherent = true;
-    bool xferStagingCoherent = true;
     bool vctReady = false;
-
-    int lastBlasOrderingTag = -1;
-
-    void* outStagingMapped = nullptr;
-    void* xferStagingMapped = nullptr;
 
     uint32_t findMemoryType(VkPhysicalDevice& phDevice, uint32_t typeFilter, VkMemoryPropertyFlags properties) {
         VkPhysicalDeviceMemoryProperties memProperties;
@@ -599,79 +529,345 @@ struct GpuContext {
         return 0;
     }
 
-    void createReadbackBuffer(VkDevice& device, VkPhysicalDevice& PhDevice, VkDeviceSize size, VkBuffer& buffer, VkDeviceMemory& bufferMemory, bool& coherentOut) {
-        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bufferInfo.size = size;
-        bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        vkCreateBuffer(device, &bufferInfo, nullptr, &buffer);
-
-        VkMemoryRequirements memRequirements;
-        vkGetBufferMemoryRequirements(device, buffer, &memRequirements);
-
-        bool gotCached = false;
-        uint32_t typeIdx = findMemoryTypePreferred(PhDevice, memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-             VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, gotCached);
-
-        // Determine coherence of the chosen type so we know whether to invalidate.
-        VkPhysicalDeviceMemoryProperties memProps;
-        vkGetPhysicalDeviceMemoryProperties(PhDevice, &memProps);
-        coherentOut = (memProps.memoryTypes[typeIdx].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
-
-        VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        allocInfo.allocationSize = memRequirements.size;
-        allocInfo.memoryTypeIndex = typeIdx;
-        vkAllocateMemory(device, &allocInfo, nullptr, &bufferMemory);
-        vkBindBufferMemory(device, buffer, bufferMemory, 0);
+    ///@brief Highest ticket the GPU has finished
+    uint64_t completedTicket() {
+        uint64_t v = 0;
+        vkGetSemaphoreCounterValue(device, timeline, &v);
+        return v;
     }
-    void ensureFrameSlot(uint32_t slot, VkDeviceSize outSize) {
-        if (frameCmd[slot] == VK_NULL_HANDLE) {
+
+    ///@brief True when the submit with this ticket has finished; ticket 0 is always done
+    bool isDone(uint64_t ticket) { return ticket == 0 || completedTicket() >= ticket; }
+
+    ///@brief Waits until the submit with this ticket has finished
+    void waitFor(uint64_t ticket) {
+        if (isDone(ticket)) return;
+        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount = 1;
+        wi.pSemaphores = &timeline;
+        wi.pValues = &ticket;
+        vkWaitSemaphores(device, &wi, UINT64_MAX);
+    }
+
+    ///@brief The command buffer being recorded
+    VkCommandBuffer rec() {
+        if (recordingEntry >= 0) return cmdRing[recordingEntry].cmd;
+        const uint64_t done = completedTicket();
+        for (size_t i = 0; i < cmdRing.size(); ++i) {
+            if (cmdRing[i].ticket <= done) {
+                recordingEntry = int(i);
+                break;
+            }
+        }
+        if (recordingEntry < 0) {
             VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
             ai.commandPool = commandPool;
             ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             ai.commandBufferCount = 1;
-            vkAllocateCommandBuffers(device, &ai, &frameCmd[slot]);
+            RingEntry e;
+            vkAllocateCommandBuffers(device, &ai, &e.cmd);
+            cmdRing.push_back(e);
+            recordingEntry = int(cmdRing.size()) - 1;
         }
-        if (frameFence[slot] == VK_NULL_HANDLE) {
-            VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            vkCreateFence(device, &fi, nullptr, &frameFence[slot]);
-        }
-        if (outSize > frameStagingCap[slot]) {
-            if (frameSlotInFlight[slot]) {
-                vkWaitForFences(device, 1, &frameFence[slot], VK_TRUE, UINT64_MAX);
-                frameSlotInFlight[slot] = false;
-            }
-            if (frameStaging[slot]) {
-                vkUnmapMemory(device, frameStagingMem[slot]);
-                vkDestroyBuffer(device, frameStaging[slot], nullptr);
-                vkFreeMemory(device, frameStagingMem[slot], nullptr);
-                frameStagingMapped[slot] = nullptr;
-            }
-            createReadbackBuffer(device, primaryDevice, outSize, frameStaging[slot],
-                                 frameStagingMem[slot], frameStagingCoherent[slot]);
-            vkMapMemory(device, frameStagingMem[slot], 0, VK_WHOLE_SIZE, 0, &frameStagingMapped[slot]);
-            frameStagingCap[slot] = (uint32_t)outSize;
-        }
+        VkCommandBuffer cmd = cmdRing[recordingEntry].cmd;
+        vkResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &bi);
+        return cmd;
     }
 
-    void createBuffer(VkDevice& device, VkPhysicalDevice& PhDevice, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
-                        VkBuffer& buffer, VkDeviceMemory& bufferMemory) {
-        VkBufferCreateInfo bufferInfo{};
-        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bufferInfo.size = size;
+    ///@brief Ticket the open recording will get when it is submitted
+    uint64_t pendingTicket() const { return lastTicket + 1; }
+
+    uint64_t submit() {
+        if (recordingEntry < 0) return lastTicket;
+        RingEntry& e = cmdRing[recordingEntry];
+        recordingEntry = -1;
+        vkEndCommandBuffer(e.cmd);
+        e.ticket = ++lastTicket;
+        VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        ts.signalSemaphoreValueCount = 1;
+        ts.pSignalSemaphoreValues = &e.ticket;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.pNext = &ts;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &e.cmd;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &timeline;
+        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        return e.ticket;
+    }
+
+    ///@brief Submits anything recorded and waits for all work sent so far
+    void finish() { waitFor(submit()); }
+
+    uint32_t beginFrame() {
+        frameSlot = (frameSlot + 1) % FRAME_SLOTS;
+        waitFor(slotTicket[frameSlot]);
+        slotTicket[frameSlot] = 0;
+        return frameSlot;
+    }
+
+    ///@brief Sends what the frame recorded so far; its slot stays busy until that has run
+    void submitFrame() { slotTicket[frameSlot] = submit(); }
+
+    ///@brief Waits until the frame that used a slot has finished, e.g. before reading its output
+    void awaitSlot(uint32_t slot) {
+        if (slot < FRAME_SLOTS) waitFor(slotTicket[slot]);
+    }
+
+    ///@brief This frame's descriptor set of a layout
+    VkDescriptorSet& frameSet(ComputeLayout& l) { return l.sets[frameSlot]; }
+
+    ///@brief Records a full memory barrier: everything recorded or submitted before it finishes
+    ///       its writes before anything after it starts. Every recorded pass begins with one.
+    void passBarrier(VkCommandBuffer cmd) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+
+    ///@brief Records a copy between two device buffers, ordered after earlier work
+    void recordCopy(VkBuffer src, VkBuffer dst, VkDeviceSize size, const char* gpuLabel = nullptr) {
+        VkCommandBuffer cmd = rec();
+        const int timer = gpuLabel ? gpuTimerBegin(cmd) : -1;
+        passBarrier(cmd);
+        VkBufferCopy region{0, 0, size};
+        vkCmdCopyBuffer(cmd, src, dst, 1, &region);
+        gpuTimerEnd(cmd, timer, gpuLabel);
+    }
+
+    ///@brief Makes room for count path tracing camera records, keeping those already written
+    void ensurePathTraceCameras(uint32_t count) {
+        if (!ptCameraStride) {
+            VkPhysicalDeviceProperties props;
+            vkGetPhysicalDeviceProperties(primaryDevice, &props);
+            const VkDeviceSize align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16);
+            ptCameraStride = (sizeof(GPUCameraData) + align - 1) / align * align;
+        }
+        const VkDeviceSize bytes = ptCameraStride * count;
+        if (ptCameraBuffer && bytes <= ptCameraBuffer.capacity) return;
+        const VkDeviceSize grown = std::max(bytes * 2, ptCameraStride * 8);
+        ptCameraHost.resize(grown, 0);
+        uploadDeviceLocal(ptCameraBuffer, ptCameraHost.data(), grown, grown, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false);
+        wfDescStale = true;
+    }
+
+    ///@brief Sets one path tracing camera record, in queue order: work recorded earlier keeps
+    ///       reading the previous value
+    ///@param index 0 for the frame camera, 1 and up for tiles
+    void setPathTraceCamera(uint32_t index, const GPUCameraData& cd) {
+        ensurePathTraceCameras(index + 1);
+        const VkDeviceSize offset = VkDeviceSize(index) * ptCameraStride;
+        memcpy(ptCameraHost.data() + offset, &cd, sizeof(GPUCameraData));
+        uploadDeviceLocal(ptCameraBuffer, &cd, sizeof(GPUCameraData), ptCameraBuffer.capacity,
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false, offset);
+    }
+
+    ///@brief Creates b holding at least bytes, or recreates it when it is smaller; contents
+    ///       are not kept. Recreating first submits and waits for everything, since earlier
+    ///       work may still use the old buffer. Usage with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT gets
+    ///       memory that has a device address.
+    ///@param b Buffer to create or grow
+    ///@param bytes Bytes it must hold
+    ///@param usage Usage flags
+    ///@param kind Memory it lives in; host memory is mapped for the buffer's lifetime
+    ///@return True when the buffer was created, so its contents and descriptors are stale
+    bool ensureBuffer(GpuBuffer& b, VkDeviceSize bytes, VkBufferUsageFlags usage,
+                      GpuMemory kind = GpuMemory::Device) {
+        if (b.buffer && bytes <= b.capacity) return false;
+        if (b.buffer) {
+            finish();   // recorded or running work may still use the old buffer
+            destroyBuffer(b);
+        }
+        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bufferInfo.size = bytes;
         bufferInfo.usage = usage;
         bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        vkCreateBuffer(device, &bufferInfo, nullptr, &buffer);
+        vkCreateBuffer(device, &bufferInfo, nullptr, &b.buffer);
 
-        VkMemoryRequirements memRequirements;
-        vkGetBufferMemoryRequirements(device, buffer, &memRequirements);
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device, b.buffer, &req);
+        uint32_t type = 0;
+        if (kind == GpuMemory::HostCached) {
+            bool cached = false;
+            type = findMemoryTypePreferred(primaryDevice, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, cached);
+        } else {
+            type = findMemoryType(primaryDevice, req.memoryTypeBits,
+                                  kind == GpuMemory::Host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                                                          : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        }
+        VkMemoryAllocateFlagsInfo addressFlags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+        addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) allocInfo.pNext = &addressFlags;
+        allocInfo.allocationSize = req.size;
+        allocInfo.memoryTypeIndex = type;
+        vkAllocateMemory(device, &allocInfo, nullptr, &b.memory);
+        vkBindBufferMemory(device, b.buffer, b.memory, 0);
 
-        VkMemoryAllocateInfo allocInfo{};
-        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocInfo.allocationSize = memRequirements.size;
-        allocInfo.memoryTypeIndex = findMemoryType(PhDevice, memRequirements.memoryTypeBits, properties);
-        vkAllocateMemory(device, &allocInfo, nullptr, &bufferMemory);
-        vkBindBufferMemory(device, buffer, bufferMemory, 0);
+        VkPhysicalDeviceMemoryProperties memProps;
+        vkGetPhysicalDeviceMemoryProperties(primaryDevice, &memProps);
+        b.coherent = (memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+        if (kind != GpuMemory::Device) vkMapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped);
+        b.capacity = bytes;
+        b.contentHash = 0;
+        return true;
+    }
+
+    ///@brief Frees b and resets it to empty; does not wait for the GPU
+    void destroyBuffer(GpuBuffer& b) {
+        if (!b.buffer) return;
+        if (b.mapped) vkUnmapMemory(device, b.memory);
+        vkDestroyBuffer(device, b.buffer, nullptr);
+        vkFreeMemory(device, b.memory, nullptr);
+        b = GpuBuffer{};
+    }
+
+    ///@brief Makes host writes to a mapped buffer visible to the device
+    void flushBuffer(const GpuBuffer& b) {
+        if (b.coherent || !b.mapped) return;
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = b.memory;
+        range.size = VK_WHOLE_SIZE;
+        vkFlushMappedMemoryRanges(device, 1, &range);
+    }
+
+    ///@brief Makes device writes to a mapped buffer visible to the host
+    void invalidateBuffer(const GpuBuffer& b) {
+        if (b.coherent || !b.mapped) return;
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = b.memory;
+        range.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(device, 1, &range);
+    }
+
+    ///@brief Copies bytes into a mapped buffer
+    ///@param b Host buffer to write
+    ///@param data Bytes to copy
+    ///@param bytes Number of bytes
+    ///@param offset Byte offset into the buffer
+    void writeMapped(GpuBuffer& b, const void* data, VkDeviceSize bytes, VkDeviceSize offset = 0) {
+        if (!b.mapped || bytes == 0) return;
+        memcpy(static_cast<char*>(b.mapped) + offset, data, bytes);
+        flushBuffer(b);
+    }
+
+    ///@brief Allocates another descriptor set of a layout's set layout
+    VkDescriptorSet allocateDescriptorSet(VkDescriptorSetLayout setLayout) {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = descriptorPool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &setLayout;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        if (vkAllocateDescriptorSets(device, &ai, &set) != VK_SUCCESS) {
+            std::cerr << "failed to allocate a descriptor set" << std::endl;
+            return VK_NULL_HANDLE;
+        }
+        return set;
+    }
+
+    ///@brief Creates a descriptor set layout, a pipeline layout over it, and one set of it
+    ///@param count Number of bindings, numbered from 0
+    ///@param type Descriptor type of every binding not listed in others
+    ///@param others Bindings of another type, as {binding, type}
+    ///@param pushBytes Size of the push constant block, 0 for none
+    ///@param perFrame True for a set per frame slot (written every frame), false for one set
+    ///       written once
+    ComputeLayout makeComputeLayout(uint32_t count, VkDescriptorType type,
+                                    std::initializer_list<std::pair<uint32_t, VkDescriptorType>> others,
+                                    uint32_t pushBytes, bool perFrame = true) {
+        std::vector<VkDescriptorSetLayoutBinding> bindings(count);
+        for (uint32_t i = 0; i < count; ++i) bindings[i] = {i, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        for (const auto& o : others) bindings[o.first].descriptorType = o.second;
+
+        ComputeLayout l;
+        for (const VkDescriptorSetLayoutBinding& b : bindings) l.types.push_back(b.descriptorType);
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = count;
+        li.pBindings = bindings.data();
+        vkCreateDescriptorSetLayout(device, &li, nullptr, &l.setLayout);
+
+        VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &l.setLayout;
+        pli.pushConstantRangeCount = pushBytes ? 1 : 0;
+        pli.pPushConstantRanges = pushBytes ? &push : nullptr;
+        vkCreatePipelineLayout(device, &pli, nullptr, &l.layout);
+
+        for (uint32_t i = 0; i < (perFrame ? FRAME_SLOTS : 1u); ++i) l.sets[i] = allocateDescriptorSet(l.setLayout);
+        return l;
+    }
+
+    ///@brief Points bindings of a descriptor set at buffers, acceleration structures or images.
+    ///       A null buffer binds placeholderBuffer; a null acceleration structure leaves its
+    ///       binding as it was.
+    ///@param l Layout the set was allocated from; gives each binding's type
+    ///@param set Set to update
+    ///@param sources Bindings to write
+    void writeSet(const ComputeLayout& l, VkDescriptorSet set, std::initializer_list<DescriptorSource> sources) {
+        std::vector<VkWriteDescriptorSet> writes;
+        std::vector<VkDescriptorBufferInfo> buffers;
+        std::vector<VkDescriptorImageInfo> images;
+        std::vector<VkWriteDescriptorSetAccelerationStructureKHR> structures;
+        writes.reserve(sources.size());
+        buffers.reserve(sources.size());
+        images.reserve(sources.size());
+        structures.reserve(sources.size());
+        for (const DescriptorSource& src : sources) {
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = set;
+            w.dstBinding = src.binding;
+            w.descriptorCount = 1;
+            w.descriptorType = l.types[src.binding];
+            if (w.descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+                if (!src.tlas || !*src.tlas) continue;
+                VkWriteDescriptorSetAccelerationStructureKHR as{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+                as.accelerationStructureCount = 1;
+                as.pAccelerationStructures = src.tlas;
+                structures.push_back(as);
+                w.pNext = &structures.back();
+            } else if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                       w.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                images.push_back(src.image);
+                w.pImageInfo = &images.back();
+            } else {
+                buffers.push_back({src.buffer ? src.buffer : placeholderBuffer.buffer, 0, src.buffer ? src.range : VK_WHOLE_SIZE});
+                w.pBufferInfo = &buffers.back();
+            }
+            writes.push_back(w);
+        }
+        if (!writes.empty()) vkUpdateDescriptorSets(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+    }
+
+    ///@brief Creates a compute pipeline from a SPIR-V file
+    ///@param l Layout the shader was written for
+    ///@param spvPath Path of the compiled shader
+    ///@return The pipeline, or VK_NULL_HANDLE when the shader is missing
+    VkPipeline makeComputePipeline(const ComputeLayout& l, const char* spvPath) {
+        VkShaderModule module = createShaderModule(device, spvPath);
+        if (!module) return VK_NULL_HANDLE;
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.pName = "main";
+        ci.stage.module = module;
+        ci.layout = l.layout;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+        vkDestroyShaderModule(device, module, nullptr);
+        return pipeline;
+    }
+
+    void ensureFrameSlot(uint32_t slot, VkDeviceSize outSize) {
+        ensureBuffer(frameStaging[slot], outSize,
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     GpuMemory::HostCached);
     }
 
     VkShaderModule createShaderModule(VkDevice& device, const std::string& path) {
@@ -688,8 +884,8 @@ struct GpuContext {
         VkShaderModuleCreateInfo moduleInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         moduleInfo.codeSize = buffer.size();
         moduleInfo.pCode = reinterpret_cast<const uint32_t*>(buffer.data());
-        VkShaderModule shaderModule;
-        vkCreateShaderModule(device, &moduleInfo, nullptr, &shaderModule);
+        VkShaderModule shaderModule = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(device, &moduleInfo, nullptr, &shaderModule) != VK_SUCCESS) return VK_NULL_HANDLE;
         return shaderModule;
     }
 
@@ -718,40 +914,21 @@ struct GpuContext {
         }
     }
     
-    void createAllShaderModules() {
-        fastShader = createShaderModule(device, "./bin/fast_raytrace_hw.spv");
-        smoothShader = createShaderModule(device, "./bin/smooth.spv");
-        blendShader = createShaderModule(device, "./bin/blend.spv");
-        guidedCoeffShader = createShaderModule(device, "./bin/guided_coeff.spv");
-        samplePlanShader = createShaderModule(device, "./bin/sample_plan.spv");
-        wfInitShader = createShaderModule(device, "./bin/wf_init.spv");
-        wfArgsShader = createShaderModule(device, "./bin/wf_args.spv");
-        wfExtendShader = createShaderModule(device, "./bin/wf_extend.spv");
-        wfShadeShader = createShaderModule(device, "./bin/wf_shade.spv");
-        wfShadowShader = createShaderModule(device, "./bin/wf_shadow.spv");
-        wfFinalizeShader = createShaderModule(device, "./bin/wf_finalize.spv");
-        svgfReprojectShader = createShaderModule(device, "./bin/svgf_reproject.spv");
-        svgfMomentsShader = createShaderModule(device, "./bin/svgf_moments.spv");
-    }
-
-    void init(VkPhysicalDevice PhDevice = VK_NULL_HANDLE, VkInstance sharedInstance = VK_NULL_HANDLE) {
+    ///@brief Creates the instance and a device on the best-scoring GPU; does nothing once done
+    void init() {
         uint32_t extCount;
         if (initialized) return;
 
-        if (sharedInstance != VK_NULL_HANDLE) {
-            instance = sharedInstance;
-        } else if (instance == VK_NULL_HANDLE) {
+        if (instance == VK_NULL_HANDLE) {
             VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-            appInfo.apiVersion = VK_API_VERSION_1_2;
+            appInfo.apiVersion = VK_API_VERSION_1_3;
             vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
             VkInstanceCreateInfo createInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
             createInfo.pApplicationInfo = &appInfo;
             vkCreateInstance(&createInfo, nullptr, &instance);
         }
 
-        if (PhDevice != VK_NULL_HANDLE) {
-            primaryDevice = PhDevice;
-        } else {
+        {
             uint32_t deviceCount = 0;
             vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
             std::vector<VkPhysicalDevice> devices(deviceCount);
@@ -810,6 +987,7 @@ struct GpuContext {
         asFeatures.accelerationStructure = VK_TRUE;
         rqFeatures.rayQuery = VK_TRUE;
         features12.bufferDeviceAddress = VK_TRUE;
+        features12.timelineSemaphore = VK_TRUE;
 
         VkDeviceCreateInfo deviceCreateInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         deviceCreateInfo.pNext = &deviceFeatures2;
@@ -831,425 +1009,206 @@ struct GpuContext {
         poolInfo.queueFamilyIndex = queueFamilyIndex;
         vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool);
 
-        VkCommandBufferAllocateInfo allocInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        allocInfo.commandPool = commandPool;
-        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        allocInfo.commandBufferCount = 1;
-        vkAllocateCommandBuffers(device, &allocInfo, &commandBuffer);
+        VkSemaphoreTypeCreateInfo timelineType{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        timelineType.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timelineType};
+        vkCreateSemaphore(device, &semInfo, nullptr, &timeline);
 
         VkDescriptorPoolSize poolSizes[] = { 
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 192},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 24},
-            {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 6},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 48},
+            {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 12},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 8}
         };
         VkDescriptorPoolCreateInfo poolCreateInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        poolCreateInfo.poolSizeCount = 5;
+        poolCreateInfo.poolSizeCount = 6;
         poolCreateInfo.pPoolSizes = poolSizes;
-        poolCreateInfo.maxSets = 56;
+        poolCreateInfo.maxSets = 128;
         vkCreateDescriptorPool(device, &poolCreateInfo, nullptr, &descriptorPool);
 
-        VkDescriptorSetLayoutBinding bindings[16] = {};
-        for(int i=0; i<6; i++) {
-            bindings[i].binding = i;
-            bindings[i].descriptorType = i==3 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            bindings[i].descriptorCount = 1;
-            bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        }
-        
-        bindings[6].binding = 6;
-        bindings[6].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-        bindings[6].descriptorCount = 1;
-        bindings[6].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        
-        bindings[7].binding = 7;
-        bindings[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bindings[7].descriptorCount = 1;
-        bindings[7].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        ensureBuffer(placeholderBuffer, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        executeSingleTimeCommands([&](VkCommandBuffer cmd) { vkCmdFillBuffer(cmd, placeholderBuffer, 0, 256, 0u); });
 
-        bindings[8].binding = 8;
-        bindings[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bindings[8].descriptorCount = 1;
-        bindings[8].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        const VkDescriptorType UBO = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        const VkDescriptorType SSBO = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        // fast frame: 0-5 scene, 6 TLAS, 7 adaptive, 8 materials, 9-10 radiance volume, 11-15 brick world
+        fastLayout = makeComputeLayout(16, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+                                                  {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, {10, UBO}, {15, UBO}}, 0);
+        smoothLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 8);
+        blendLayout = makeComputeLayout(5, SSBO, {}, sizeof(int) * 5 + sizeof(float));
+        // guided-filter coefficients: guide (full), PT (low), coeff out, gbuffer
+        guidedCoeffLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 5);
+        samplePlanLayout = makeComputeLayout(3, SSBO, {}, sizeof(int) * 6);
+        // SVGF reproject: 7 storage buffers and the current camera at binding 7
+        svgfReprojectLayout = makeComputeLayout(8, SSBO, {{7, UBO}}, sizeof(float) * 16 + sizeof(int) * 5);
+        svgfMomentsLayout = makeComputeLayout(6, SSBO, {}, sizeof(int) * 2 + sizeof(float) * 3);
 
-        // VCT: mipmapped radiance volume sampler + params UBO
-        bindings[9].binding = 9;
-        bindings[9].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        bindings[9].descriptorCount = 1;
-        bindings[9].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-
-        bindings[10].binding = 10;
-        bindings[10].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        bindings[10].descriptorCount = 1;
-        bindings[10].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-
-        // brick world (fast pipeline only): headers, mat words, occupancy, palette, params
-        for (int i = 11; i < 16; i++) {
-            bindings[i].binding = i;
-            bindings[i].descriptorType = i == 15 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            bindings[i].descriptorCount = 1;
-            bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        }
-
-        VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        layoutInfo.bindingCount = 16;
-        layoutInfo.pBindings = bindings;
-        vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &fastDescLayout);
-
-        layoutInfo.bindingCount = 11;
-        vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &pbrDescLayout);
-
-        VkDescriptorSetLayoutBinding smBindings[7] = {};
-        for(int i=0; i<7; i++) {
-            smBindings[i].binding = i;
-            smBindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            smBindings[i].descriptorCount = 1;
-            smBindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        }
-        VkDescriptorSetLayoutCreateInfo smLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 7, smBindings};
-        vkCreateDescriptorSetLayout(device, &smLayoutInfo, nullptr, &smoothDescLayout);
-
-        VkDescriptorSetLayoutBinding blBindings[5] = {};
-        for(int i=0; i<5; i++) {
-            blBindings[i].binding = i;
-            blBindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            blBindings[i].descriptorCount = 1;
-            blBindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        }
-        VkDescriptorSetLayoutCreateInfo blLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, blBindings};
-        vkCreateDescriptorSetLayout(device, &blLayoutInfo, nullptr, &blendDescLayout);
-
-        // Guided-filter coefficient pass: guide (full), PT (low), coeff out, gbuffer.
-        VkDescriptorSetLayoutCreateInfo gcLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, blBindings};
-        vkCreateDescriptorSetLayout(device, &gcLayoutInfo, nullptr, &guidedCoeffDescLayout);
-
-        VkDescriptorSetLayoutCreateInfo spLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, blBindings};
-        vkCreateDescriptorSetLayout(device, &spLayoutInfo, nullptr, &samplePlanDescLayout);
-
-        // SVGF reproject: 7 storage buffers + the current camera UBO at binding 7.
-        VkDescriptorSetLayoutBinding svBindings[8] = {};
-        for(int i=0; i<8; i++) {
-            svBindings[i].binding = i;
-            svBindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            svBindings[i].descriptorCount = 1;
-            svBindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        }
-        svBindings[7].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        VkDescriptorSetLayoutCreateInfo srLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 8, svBindings};
-        vkCreateDescriptorSetLayout(device, &srLayoutInfo, nullptr, &svgfReprojectDescLayout);
-
-        svBindings[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        VkDescriptorSetLayoutCreateInfo smtLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 6, svBindings};
-        vkCreateDescriptorSetLayout(device, &smtLayoutInfo, nullptr, &svgfMomentsDescLayout);
-
-        VkDescriptorSetAllocateInfo allocSetInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        allocSetInfo.descriptorPool = descriptorPool;
-        allocSetInfo.descriptorSetCount = 1;
-        allocSetInfo.pSetLayouts = &fastDescLayout;
-        vkAllocateDescriptorSets(device, &allocSetInfo, &fastDescSet);
-        allocSetInfo.pSetLayouts = &pbrDescLayout;
-        vkAllocateDescriptorSets(device, &allocSetInfo, &pbrDescSet);
-        allocSetInfo.pSetLayouts = &smoothDescLayout;
-        vkAllocateDescriptorSets(device, &allocSetInfo, &smoothDescSet);
-        allocSetInfo.pSetLayouts = &blendDescLayout;
-        vkAllocateDescriptorSets(device, &allocSetInfo, &blendDescSet);
-        allocSetInfo.pSetLayouts = &guidedCoeffDescLayout;
-        vkAllocateDescriptorSets(device, &allocSetInfo, &guidedCoeffDescSet);
-        allocSetInfo.pSetLayouts = &samplePlanDescLayout;
-        vkAllocateDescriptorSets(device, &allocSetInfo, &samplePlanDescSet);
-        allocSetInfo.pSetLayouts = &svgfReprojectDescLayout;
-        vkAllocateDescriptorSets(device, &allocSetInfo, &svgfReprojectDescSet);
-        allocSetInfo.pSetLayouts = &svgfMomentsDescLayout;
-        vkAllocateDescriptorSets(device, &allocSetInfo, &svgfMomentsDescSet);
-
-        createAllShaderModules();
-
-        VkPipelineLayoutCreateInfo pipelineLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pipelineLayoutInfo.setLayoutCount = 1;
-        pipelineLayoutInfo.pSetLayouts = &fastDescLayout;
-        vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &fastPipelineLayout);
-        pipelineLayoutInfo.pSetLayouts = &pbrDescLayout;
-        vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pbrPipelineLayout);
-
-        VkPushConstantRange smPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(int) * 8};
-        pipelineLayoutInfo.pSetLayouts = &smoothDescLayout;
-        pipelineLayoutInfo.pushConstantRangeCount = 1;
-        pipelineLayoutInfo.pPushConstantRanges = &smPush;
-        vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &smoothPipelineLayout);
-
-        VkPushConstantRange blPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(int) * 5 + sizeof(float)};
-        pipelineLayoutInfo.pSetLayouts = &blendDescLayout;
-        pipelineLayoutInfo.pushConstantRangeCount = 1;
-        pipelineLayoutInfo.pPushConstantRanges = &blPush;
-        vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &blendPipelineLayout);
-
-        VkPushConstantRange gcPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(int) * 5};
-        pipelineLayoutInfo.pSetLayouts = &guidedCoeffDescLayout;
-        pipelineLayoutInfo.pPushConstantRanges = &gcPush;
-        vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &guidedCoeffPipelineLayout);
-
-        VkPushConstantRange spPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(int) * 6};
-        pipelineLayoutInfo.pSetLayouts = &samplePlanDescLayout;
-        pipelineLayoutInfo.pPushConstantRanges = &spPush;
-        vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &samplePlanPipelineLayout);
-
-        VkPushConstantRange srPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(float) * 16 + sizeof(int) * 5};
-        pipelineLayoutInfo.pSetLayouts = &svgfReprojectDescLayout;
-        pipelineLayoutInfo.pPushConstantRanges = &srPush;
-        vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &svgfReprojectPipeLayout);
-
-        VkPushConstantRange smtPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(int) * 2 + sizeof(float) * 3};
-        pipelineLayoutInfo.pSetLayouts = &svgfMomentsDescLayout;
-        pipelineLayoutInfo.pPushConstantRanges = &smtPush;
-        vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &svgfMomentsPipeLayout);
-
-        VkComputePipelineCreateInfo computePipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        computePipelineInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        computePipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        computePipelineInfo.stage.pName = "main";
-
-        if (fastShader) {
-            computePipelineInfo.layout = fastPipelineLayout;
-            computePipelineInfo.stage.module = fastShader;
-            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &computePipelineInfo, nullptr, &fastPipeline);
-        }
-        if (smoothShader) {
-            computePipelineInfo.layout = smoothPipelineLayout;
-            computePipelineInfo.stage.module = smoothShader;
-            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &computePipelineInfo, nullptr, &smoothPipeline);
-        }
-        if (blendShader) {
-            computePipelineInfo.layout = blendPipelineLayout;
-            computePipelineInfo.stage.module = blendShader;
-            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &computePipelineInfo, nullptr, &blendPipeline);
-        }
-        if (svgfReprojectShader) {
-            computePipelineInfo.layout = svgfReprojectPipeLayout;
-            computePipelineInfo.stage.module = svgfReprojectShader;
-            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &computePipelineInfo, nullptr, &svgfReprojectPipe);
-        }
-        if (svgfMomentsShader) {
-            computePipelineInfo.layout = svgfMomentsPipeLayout;
-            computePipelineInfo.stage.module = svgfMomentsShader;
-            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &computePipelineInfo, nullptr, &svgfMomentsPipe);
-        }
-        if (guidedCoeffShader) {
-            computePipelineInfo.layout = guidedCoeffPipelineLayout;
-            computePipelineInfo.stage.module = guidedCoeffShader;
-            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &computePipelineInfo, nullptr, &guidedCoeffPipeline);
-        }
-        if (samplePlanShader) {
-            computePipelineInfo.layout = samplePlanPipelineLayout;
-            computePipelineInfo.stage.module = samplePlanShader;
-            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &computePipelineInfo, nullptr, &samplePlanPipeline);
-        }
+        fastPipeline = makeComputePipeline(fastLayout, "./bin/fast_raytrace_hw.spv");
+        smoothPipeline = makeComputePipeline(smoothLayout, "./bin/smooth.spv");
+        blendPipeline = makeComputePipeline(blendLayout, "./bin/blend.spv");
+        guidedCoeffPipeline = makeComputePipeline(guidedCoeffLayout, "./bin/guided_coeff.spv");
+        samplePlanPipeline = makeComputePipeline(samplePlanLayout, "./bin/sample_plan.spv");
+        svgfReprojectPipe = makeComputePipeline(svgfReprojectLayout, "./bin/svgf_reproject.spv");
+        svgfMomentsPipe = makeComputePipeline(svgfMomentsLayout, "./bin/svgf_moments.spv");
 
         initWavefront();
 
         vctInit();
 
+        initGpuTimers();
+
         initialized = true;
     }
     
-    void destroyBuffer(VkDevice& device, VkBuffer& bf, VkDeviceMemory& mm) {
-        if (bf) {
-            vkDestroyBuffer(device, bf, nullptr);
-            vkFreeMemory(device, mm, nullptr);
-            bf = VK_NULL_HANDLE;
-        }
-    }
-
-    void destroyFrameSlots() {
-        for (uint32_t i = 0; i < FRAME_SLOTS; ++i) {
-            if (frameSlotInFlight[i] && frameFence[i] != VK_NULL_HANDLE) {
-                vkWaitForFences(device, 1, &frameFence[i], VK_TRUE, UINT64_MAX);
-                frameSlotInFlight[i] = false;
-            }
-            if (frameStaging[i]) {
-                vkUnmapMemory(device, frameStagingMem[i]);
-                vkDestroyBuffer(device, frameStaging[i], nullptr);
-                vkFreeMemory(device, frameStagingMem[i], nullptr);
-                frameStaging[i] = VK_NULL_HANDLE;
-                frameStagingMapped[i] = nullptr;
-                frameStagingCap[i] = 0;
-            }
-            if (frameFence[i] != VK_NULL_HANDLE) {
-                vkDestroyFence(device, frameFence[i], nullptr);
-                frameFence[i] = VK_NULL_HANDLE;
-            }
-            if (frameCmd[i] != VK_NULL_HANDLE) {
-                vkFreeCommandBuffers(device, commandPool, 1, &frameCmd[i]);
-                frameCmd[i] = VK_NULL_HANDLE;
-            }
-        }
-        nextFrameSlot = 0;
-    }
-
-    void destroyPostSlots() {
-        for (uint32_t i = 0; i < POST_SLOTS; ++i) {
-            if (postSlotInFlight[i] && postFenceRing[i] != VK_NULL_HANDLE) {
-                vkWaitForFences(device, 1, &postFenceRing[i], VK_TRUE, UINT64_MAX);
-                postSlotInFlight[i] = false;
-            }
-            if (postFenceRing[i] != VK_NULL_HANDLE) {
-                vkDestroyFence(device, postFenceRing[i], nullptr);
-                postFenceRing[i] = VK_NULL_HANDLE;
-            }
-            if (finalOutBuffer[i]) {
-                vkDestroyBuffer(device, finalOutBuffer[i], nullptr);
-                vkFreeMemory(device, finalOutMem[i], nullptr);
-                finalOutBuffer[i] = VK_NULL_HANDLE;
-                finalOutMem[i] = VK_NULL_HANDLE;
-                currentFinalOutCap[i] = 0;
-            }
-        }
-        if (finalScratchBuffer) {
-            vkDestroyBuffer(device, finalScratchBuffer, nullptr);
-            vkFreeMemory(device, finalScratchMem, nullptr);
-            finalScratchBuffer = VK_NULL_HANDLE;
-            finalScratchMem = VK_NULL_HANDLE;
-            currentFinalScratchCap = 0;
-        }
-        nextPostSlot = 0;
-        lastPostSlot = 0;
-        postPassInFlight = false;
-    }
-
-    void executeSingleTimeCommands(std::function<void(VkCommandBuffer)> action) {
-        VkCommandBufferAllocateInfo allocInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        allocInfo.commandPool = commandPool;
-        allocInfo.commandBufferCount = 1;
-
-        VkCommandBuffer cmd;
-        vkAllocateCommandBuffers(device, &allocInfo, &cmd);
-
-        VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &beginInfo);
-
+    ///@brief Records action after whatever is being recorded, submits it all and waits
+    ///@param action Records the commands
+    ///@param gpuLabel When set, the GPU time of the commands is recorded under this name
+    void executeSingleTimeCommands(std::function<void(VkCommandBuffer)> action, const char* gpuLabel = nullptr) {
+        VkCommandBuffer cmd = rec();
+        const int timer = gpuLabel ? gpuTimerBegin(cmd) : -1;
         action(cmd);
-
-        vkEndCommandBuffer(cmd);
-
-        VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &cmd;
-
-        vkQueueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE);
-        vkQueueWaitIdle(queue);
-
-        vkFreeCommandBuffers(device, commandPool, 1, &cmd);
+        gpuTimerEnd(cmd, timer, gpuLabel);
+        finish();
     }
 
-    void copyBuffer(VkDevice device, VkBuffer srcBuffer, VkBuffer dstBuffer, VkDeviceSize size) {
+    ///@brief Copies size bytes from src to dst on the GPU and waits for it
+    void copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize size) {
         executeSingleTimeCommands([&](VkCommandBuffer cmd) {
             VkBufferCopy copyRegion{};
             copyRegion.size = size;
-            vkCmdCopyBuffer(cmd, srcBuffer, dstBuffer, 1, &copyRegion);
+            vkCmdCopyBuffer(cmd, src, dst, 1, &copyRegion);
         });
     }
 
-    void ensureXferStaging(uint32_t size) {
-        if (size <= currentXferStagingCap) return;
-        if (xferStagingBuffer) {
-            vkUnmapMemory(device, xferStagingMem);
-            vkDestroyBuffer(device, xferStagingBuffer, nullptr);
-            vkFreeMemory(device, xferStagingMem, nullptr);
-            xferStagingMapped = nullptr;
-        }
-        createReadbackBuffer(device, primaryDevice, size, xferStagingBuffer, xferStagingMem, xferStagingCoherent);
-        vkMapMemory(device, xferStagingMem, 0, VK_WHOLE_SIZE, 0, &xferStagingMapped);
-        currentXferStagingCap = size;
+    ///@brief Makes sure the shared transfer staging buffer holds at least size bytes
+    void ensureXferStaging(VkDeviceSize size) {
+        ensureBuffer(xferStagingBuffer, size,
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     GpuMemory::HostCached);
     }
 
-    void flushXferStaging(uint32_t size) {
-        if (xferStagingCoherent) return;
-        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-        range.memory = xferStagingMem;
-        range.offset = 0;
-        range.size = VK_WHOLE_SIZE;
-        vkFlushMappedMemoryRanges(device, 1, &range);
-    }
-
-    void invalidateXferStaging() {
-        if (xferStagingCoherent) return;
-        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-        range.memory = xferStagingMem;
-        range.offset = 0;
-        range.size = VK_WHOLE_SIZE;
-        vkInvalidateMappedMemoryRanges(device, 1, &range);
-    }
-
+    ///@brief Copies host bytes into a device buffer and waits for the copy
     void uploadToBuffer(VkBuffer dst, const void* src, uint32_t size) {
         if (!src || size == 0) return;
         ensureXferStaging(size);
-        memcpy(xferStagingMapped, src, size);
-        flushXferStaging(size);
-        copyBuffer(device, xferStagingBuffer, dst, size);
+        writeMapped(xferStagingBuffer, src, size);
+        copyBuffer(xferStagingBuffer, dst, size);
     }
 
-    void downloadFromBuffer(VkBuffer src, void* dst, uint32_t size) {
-        if (!dst || size == 0) return;
-        ensureXferStaging(size);
-        copyBuffer(device, src, xferStagingBuffer, size);
-        invalidateXferStaging();
-        memcpy(dst, xferStagingMapped, size);
-    }
+    ///@brief A mapped host buffer that uploads take slices of; reused once every copy out of it ran
+    struct StagingChunk {
+        GpuBuffer buffer;
+        VkDeviceSize used = 0;
+        ///@brief Submit that carries the last copy out of this chunk
+        uint64_t ticket = 0;
+    };
+    std::vector<StagingChunk> stagingChunks;
+    ///@brief Chunk new slices come from, or -1
+    int stagingCurrent = -1;
+    static constexpr VkDeviceSize STAGING_CHUNK_BYTES = VkDeviceSize(4) << 20;
 
-    void updateDeviceLocalBuffer(VkBuffer& buffer, VkDeviceMemory& memory, uint32_t& currentCap, 
-                                 const void* data, uint32_t dataSize, uint32_t allocSize, VkBufferUsageFlags usage) {
-        if (allocSize > currentCap) {
-            if (buffer) {
-                vkDestroyBuffer(device, buffer, nullptr);
-                vkFreeMemory(device, memory, nullptr);
+    ///@brief Part of a staging chunk to copy from
+    struct StagingSlice {
+        VkBuffer buffer;
+        VkDeviceSize offset;
+        uint8_t* data;
+    };
+
+    ///@brief Takes bytes of staging memory for a copy that is recorded next (before any submit)
+    StagingSlice stage(VkDeviceSize bytes) {
+        bytes = (bytes + 15) & ~VkDeviceSize(15);
+        if (stagingCurrent >= 0) {
+            StagingChunk& c = stagingChunks[stagingCurrent];
+            if (c.used + bytes > c.buffer.capacity) stagingCurrent = -1;
+        }
+        if (stagingCurrent < 0) {
+            for (size_t i = 0; i < stagingChunks.size(); ++i) {
+                StagingChunk& c = stagingChunks[i];
+                if (c.ticket <= lastTicket && isDone(c.ticket) && bytes <= c.buffer.capacity) {
+                    c.used = 0;
+                    stagingCurrent = int(i);
+                    break;
+                }
             }
-            createBuffer(device, primaryDevice, allocSize, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, buffer, memory);
-            currentCap = allocSize;
         }
-
-        if (data && dataSize > 0) {
-            VkBuffer stagingBuffer;
-            VkDeviceMemory stagingMem;
-            createBuffer(device, primaryDevice, dataSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 
-                         stagingBuffer, stagingMem);
-
-            void* mappedData;
-            vkMapMemory(device, stagingMem, 0, dataSize, 0, &mappedData);
-            memcpy(mappedData, data, dataSize);
-            vkUnmapMemory(device, stagingMem);
-
-            copyBuffer(device, stagingBuffer, buffer, dataSize);
-
-            vkDestroyBuffer(device, stagingBuffer, nullptr);
-            vkFreeMemory(device, stagingMem, nullptr);
+        if (stagingCurrent < 0) {
+            StagingChunk c;
+            ensureBuffer(c.buffer, std::max(bytes, STAGING_CHUNK_BYTES), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, GpuMemory::Host);
+            stagingChunks.push_back(c);
+            stagingCurrent = int(stagingChunks.size()) - 1;
         }
+        StagingChunk& c = stagingChunks[stagingCurrent];
+        StagingSlice slice{c.buffer, c.used, static_cast<uint8_t*>(c.buffer.mapped) + c.used};
+        c.used += bytes;
+        c.ticket = pendingTicket();
+        return slice;
     }
 
-    void createBufferWithAddress(VkDevice& device, VkDeviceSize size, VkBufferUsageFlags usage, 
-                                 VkMemoryPropertyFlags properties, VkBuffer& buffer, VkDeviceMemory& bufferMemory) {
-        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bufferInfo.size = size;
-        bufferInfo.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        vkCreateBuffer(device, &bufferInfo, nullptr, &buffer);
+    ///@brief 64-bit FNV-1a over the bytes, eight at a time
+    static uint64_t hashBytes(const void* data, size_t size) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        uint64_t h = 1469598103934665603ull ^ uint64_t(size);
+        size_t i = 0;
+        for (; i + 8 <= size; i += 8) {
+            uint64_t w;
+            std::memcpy(&w, p + i, 8);
+            h = (h ^ w) * 1099511628211ull;
+        }
+        for (; i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
+        return h;
+    }
 
-        VkMemoryRequirements memReqs;
-        vkGetBufferMemoryRequirements(device, buffer, &memReqs);
+    ///@brief Makes sure a device-local buffer exists and holds data. The copy is recorded and
+    ///       goes to the GPU with the next submit: a barrier before it lets earlier GPU work
+    ///       finish with the old contents, and one after it makes the new contents visible to
+    ///       everything after it.
+    ///@param b Destination, created or grown here
+    ///@param data Bytes to upload, or nullptr to only make sure the buffer exists
+    ///@param dataBytes Number of bytes to upload
+    ///@param allocBytes Capacity the buffer needs
+    ///@param usage Usage flags besides TRANSFER_DST
+    ///@param skipUnchanged Skip the copy when data is identical to the last upload into b
+    ///       (whole-buffer uploads only)
+    ///@param dstOffset Byte offset in b to copy to
+    void uploadDeviceLocal(GpuBuffer& b, const void* data, VkDeviceSize dataBytes, VkDeviceSize allocBytes,
+                           VkBufferUsageFlags usage, bool skipUnchanged, VkDeviceSize dstOffset = 0) {
+        ensureBuffer(b, allocBytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        if (!data || dataBytes == 0) return;
+        if (skipUnchanged) {
+            const uint64_t h = hashBytes(data, dataBytes) | 1ull;   // never 0, which means unknown
+            if (b.contentHash == h) return;
+            b.contentHash = h;
+        }
 
-        VkMemoryAllocateFlagsInfo allocFlagsInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-        allocFlagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkCommandBuffer cmd = rec();   // before stage(): starting a recording never submits
+        const StagingSlice src = stage(dataBytes);
+        memcpy(src.data, data, dataBytes);
+        const int timer = gpuTimerBegin(cmd);
+        VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        before.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &before, 0, nullptr, 0, nullptr);
+        VkBufferCopy region{src.offset, dstOffset, dataBytes};
+        vkCmdCopyBuffer(cmd, src.buffer, b, 1, &region);
+        VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 1, &after, 0, nullptr, 0, nullptr);
+        gpuTimerEnd(cmd, timer, "uploads");
+    }
 
-        VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        allocInfo.pNext = &allocFlagsInfo;
-        allocInfo.allocationSize = memReqs.size;
-        allocInfo.memoryTypeIndex = findMemoryType(primaryDevice, memReqs.memoryTypeBits, properties);
-        
-        vkAllocateMemory(device, &allocInfo, nullptr, &bufferMemory);
-        vkBindBufferMemory(device, buffer, bufferMemory, 0);
+    ///@brief Uploads a vector into a device-local storage buffer of at least 256 bytes,
+    ///       skipping the copy when the contents did not change
+    template<typename T>
+    void uploadVector(GpuBuffer& b, const std::vector<T>& v) {
+        const VkDeviceSize bytes = VkDeviceSize(v.size()) * sizeof(T);
+        uploadDeviceLocal(b, v.empty() ? nullptr : v.data(), bytes, std::max<VkDeviceSize>(256, bytes),
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     }
 
     VkDeviceAddress getBufferDeviceAddress(VkBuffer buffer) {
@@ -1259,60 +1218,25 @@ struct GpuContext {
     }
 
 
-    VkQueryPool fastQueryPool[FRAME_SLOTS] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-
-    ///@brief Records the GPU execution time of the fast dispatch that ran in `slot` under
-    ///       "fastDispatch (GPU)" in FunctionTimer. Unlike the CPU timers this excludes fence
-    ///       waits and readback, so it separates GPU-bound from stall-bound frames.
-    void recordFastGpuTime(uint32_t slot) {
-        if (slot >= FRAME_SLOTS || !fastQueryPool[slot]) return;
-        uint64_t timestamps[2] = {0, 0};
-        VkResult res = vkGetQueryPoolResults(device, fastQueryPool[slot], 0, 2, sizeof(timestamps), timestamps,
-                                             sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
-        if (res != VK_SUCCESS) return;
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(primaryDevice, &props);
-        double seconds = static_cast<double>(timestamps[1] - timestamps[0]) * props.limits.timestampPeriod * 1e-9;
-        FunctionTimer::recordTiming("fastDispatch (GPU)", seconds);
-    }
-
     ///@brief Records and submits the fast pipeline over the whole frame, no wait.
     ///@return The slot index this frame was submitted on; pass it to awaitFastFullFrame.
     uint32_t submitFastFullFrame(int width, int height, VkDeviceSize outSize) {
-        const uint32_t slot = nextFrameSlot;
-        nextFrameSlot = (nextFrameSlot + 1) % FRAME_SLOTS;
-
+        const uint32_t slot = frameSlot;   // beginFrame waited for its previous use
         ensureFrameSlot(slot, outSize);
-
-        if (frameSlotInFlight[slot]) {
-            vkWaitForFences(device, 1, &frameFence[slot], VK_TRUE, UINT64_MAX);
-            frameSlotInFlight[slot] = false;
-        }
-        vkResetFences(device, 1, &frameFence[slot]);
-
-        if (!fastQueryPool[slot]) {
-            VkQueryPoolCreateInfo queryInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            queryInfo.queryCount = 2;
-            vkCreateQueryPool(device, &queryInfo, nullptr, &fastQueryPool[slot]);
-        }
-
         writeFastDescriptors();
+        vctPreparePending(slot);
 
-        VkCommandBuffer cmd = frameCmd[slot];
-        vkResetCommandBuffer(cmd, 0);
-
-        VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &beginInfo);
+        VkCommandBuffer cmd = rec();
+        passBarrier(cmd);   // after the previous frame's copy out of outBuffer
+        const int vctTimer = gpuTimerBegin(cmd);
         vctRecordPending(cmd, slot);
-        vkCmdResetQueryPool(cmd, fastQueryPool[slot], 0, 2);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fastQueryPool[slot], 0);
+        gpuTimerEnd(cmd, vctTimer, "radiance volume");
+        const int fastTimer = gpuTimerBegin(cmd);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fastPipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fastPipelineLayout,
-                                0, 1, &fastDescSet, 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fastLayout.layout,
+                                0, 1, &frameSet(fastLayout), 0, nullptr);
         vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fastQueryPool[slot], 1);
+        gpuTimerEnd(cmd, fastTimer, "fast frame");
 
         VkBufferMemoryBarrier toXfer{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
         toXfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1342,167 +1266,51 @@ struct GpuContext {
                              VK_PIPELINE_STAGE_HOST_BIT, 0,
                              0, nullptr, 1, &toHost, 0, nullptr);
 
-        vkEndCommandBuffer(cmd);
-
-        VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &cmd;
-        vkQueueSubmit(queue, 1, &submitInfo, frameFence[slot]);
-        frameSlotInFlight[slot] = true;
+        submitFrame();
         return slot;
     }
 
-    void awaitFastFullFrame(uint32_t slot) {
-        if (slot >= FRAME_SLOTS || !frameSlotInFlight[slot]) return;
-        vkWaitForFences(device, 1, &frameFence[slot], VK_TRUE, UINT64_MAX);
-        frameSlotInFlight[slot] = false;
-    }
-
-    void awaitAllFastFrames() {
-        for (uint32_t i = 0; i < FRAME_SLOTS; ++i) awaitFastFullFrame(i);
-    }
+    ///@brief Waits until no fast frame is running on the GPU. Every fast frame shares the
+    ///       camera uniform buffer, the descriptor set and outBuffer, so the next frame may
+    ///       only write them once the previous one has finished.
 
     const float* readbackSlot(uint32_t slot) {
-        if (slot >= FRAME_SLOTS || !frameStagingMapped[slot]) return nullptr;
-        if (!frameStagingCoherent[slot]) {
-            VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-            range.memory = frameStagingMem[slot];
-            range.offset = 0;
-            range.size = VK_WHOLE_SIZE;
-            vkInvalidateMappedMemoryRanges(device, 1, &range);
-        }
-        return static_cast<const float*>(frameStagingMapped[slot]);
+        if (slot >= FRAME_SLOTS || !frameStaging[slot].mapped) return nullptr;
+        invalidateBuffer(frameStaging[slot]);
+        return static_cast<const float*>(frameStaging[slot].mapped);
     }
 
-    void dispatchFastFullFrame(int width, int height, VkDeviceSize outSize) {
-        awaitFastFullFrame(submitFastFullFrame(width, height, outSize));
-    }
-
-    void updateFogBuffer(const std::vector<GPUFogVolume>& vols) {
-        size_t allocSize = std::max((size_t)256, vols.size() * sizeof(GPUFogVolume));
-        size_t dataSize = vols.size() * sizeof(GPUFogVolume);
-        updateDeviceLocalBuffer(fogBuffer, fogMem, currentFogCap,
-                                vols.empty() ? nullptr : vols.data(), dataSize, allocSize,
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    }
-
-    void updateLightBuffer(const std::vector<uint32_t>& lights) {
-        size_t allocSize = std::max((size_t)256, lights.size() * sizeof(uint32_t));
-        size_t dataSize = lights.size() * sizeof(uint32_t);
-        updateDeviceLocalBuffer(lightBuffer, lightMem, currentLightCap, 
-                                lights.empty() ? nullptr : lights.data(), dataSize, allocSize, 
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    }
-    
-    void updateMaterialBuffer(const std::vector<GPUMaterial>& materials) {
-        size_t allocSize = std::max((size_t)256, materials.size() * sizeof(GPUMaterial));
-        size_t dataSize = materials.size() * sizeof(GPUMaterial);
-        updateDeviceLocalBuffer(materialBuffer, materialMem, currentMaterialCap, 
-                                materials.empty() ? nullptr : materials.data(), dataSize, allocSize, 
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    }
+    void updateFogBuffer(const std::vector<GPUFogVolume>& vols) { uploadVector(fogBuffer, vols); }
+    void updateLightBuffer(const std::vector<uint32_t>& lights) { uploadVector(lightBuffer, lights); }
+    void updateMaterialBuffer(const std::vector<GPUMaterial>& materials) { uploadVector(materialBuffer, materials); }
 
     void updateSellmeierBuffer(const std::vector<float>& lut, uint32_t width, uint32_t rows) {
         sellmeierWidth = width;
         sellmeierRows = rows;
-        size_t dataSize = lut.size() * sizeof(float);
-        size_t allocSize = std::max((size_t)256, dataSize);
-        updateDeviceLocalBuffer(sellmeierBuffer, sellmeierMem, currentSellmeierCap,
-                                lut.empty() ? nullptr : lut.data(), dataSize, allocSize,
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        uploadVector(sellmeierBuffer, lut);
     }
 
     void updateCommonBuffers(size_t outSize, GPUCameraData& camData) {
-        size_t allocSize = (size_t)256;
+        const VkBufferUsageFlags storageXfer = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         ensureGBuffer(uint32_t(camData.width), uint32_t(camData.height));
-        
-        // Use device local memory for nodes (critical for tree traversal performance)
-        updateDeviceLocalBuffer(nodeBuffer, nodeMem, currentNodesCap, 
-                                nullptr, 0, allocSize, 
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-
-        // outBuffer remains HOST_VISIBLE because it is mapped/read directly in grid3render.cpp
-        if(outSize > currentOutCap) {
-            if(outBuffer) {
-                vkDestroyBuffer(device, outBuffer, nullptr);
-                vkFreeMemory(device, outMem, nullptr);
-            }
-            createBuffer(device, primaryDevice, outSize,
-                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, outBuffer, outMem);
-            outMemCoherent = true; // no host mapping of outMem anymore
-            currentOutCap = outSize;
-
-            if (outStagingBuffer) {
-                vkUnmapMemory(device, outStagingMem);
-                vkDestroyBuffer(device, outStagingBuffer, nullptr);
-                vkFreeMemory(device, outStagingMem, nullptr);
-                outStagingMapped = nullptr;
-            }
-            createReadbackBuffer(device, primaryDevice, outSize, outStagingBuffer, outStagingMem, outStagingCoherent);
-            vkMapMemory(device, outStagingMem, 0, VK_WHOLE_SIZE, 0, &outStagingMapped);
-            currentOutStagingCap = outSize;
-        }
-
-        size_t adaptiveSize = outSize; 
-        if(adaptiveSize > currentAdaptiveCap) {
-            if(adaptiveBuffer) {
-                vkDestroyBuffer(device, adaptiveBuffer, nullptr);
-                vkFreeMemory(device, adaptiveMem, nullptr);
-            }
-            createBuffer(device, primaryDevice, adaptiveSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, adaptiveBuffer, adaptiveMem);
-            currentAdaptiveCap = adaptiveSize;
-        }
-
-        size_t uboSize = sizeof(GPUCameraData);
-        if(!uboBuffer) {
-            createBuffer(device, primaryDevice, uboSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, uboBuffer, uboMem);
-        }
-
-        void* data;
-        vkMapMemory(device, uboMem, 0, uboSize, 0, &data);
-        memcpy(data, &camData, uboSize);
-        vkUnmapMemory(device, uboMem);
+        ensureBuffer(nodeBuffer, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        ensureBuffer(outBuffer, outSize, storageXfer);
+        ensureBuffer(adaptiveBuffer, outSize, storageXfer);
     }
 
-    const float* readbackOut(VkDeviceSize size) {
-        copyBuffer(device, outBuffer, outStagingBuffer, size);
-        if (!outStagingCoherent) {
-            VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-            range.memory = outStagingMem;
-            range.offset = 0;
-            range.size = VK_WHOLE_SIZE;
-            vkInvalidateMappedMemoryRanges(device, 1, &range);
-        }
-        return static_cast<const float*>(outStagingMapped);
-    }
-
+    ///@brief Sets the fast frame's camera, in queue order: frames still running keep reading
+    ///       their own. Path tracing uses setPathTraceCamera.
     void updateCameraData(const GPUCameraData& camData) {
-        void* data;
-        vkMapMemory(device, uboMem, 0, sizeof(GPUCameraData), 0, &data);
-        memcpy(data, &camData, sizeof(GPUCameraData));
-        vkUnmapMemory(device, uboMem);
+        uploadDeviceLocal(uboBuffer, &camData, sizeof(GPUCameraData), sizeof(GPUCameraData),
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
     }
 
-    void updateSkyboxBuffer(const std::vector<Eigen::Vector4f>& skyData) {
-        size_t allocSize = std::max((size_t)256, skyData.size() * sizeof(Eigen::Vector4f));
-        size_t dataSize = skyData.size() * sizeof(Eigen::Vector4f);
-        updateDeviceLocalBuffer(skyboxBuffer, skyboxMem, currentSkyboxCap, 
-                                skyData.empty() ? nullptr : skyData.data(), dataSize, allocSize, 
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    }
+    void updateSkyboxBuffer(const std::vector<Eigen::Vector4f>& skyData) { uploadVector(skyboxBuffer, skyData); }
 
     ///@brief The fast pipeline's point array only feeds light sampling (emissiveIndices);
     ///       geometry comes from the brick buffers, so no acceleration structure is built here.
-    void updateEmissiveProxyBuffer(const std::vector<GPURenderData>& points) {
-        size_t allocSize = std::max((size_t)256, points.size() * sizeof(GPURenderData));
-        size_t dataSize = points.size() * sizeof(GPURenderData);
-        updateDeviceLocalBuffer(fastPointBuffer, fastPointMem, currentFastPointsCap,
-                                points.empty() ? nullptr : points.data(), dataSize, allocSize,
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    }
+    void updateEmissiveProxyBuffer(const std::vector<GPURenderData>& points) { uploadVector(fastPointBuffer, points); }
 
 
     ///@brief Copies the fast frame just submitted (in outBuffer) into guideBuffer, on the GPU
@@ -1510,22 +1318,9 @@ struct GpuContext {
     ///@return False if the sample planning pipeline is unavailable
     bool keepGuideOnGpu(VkDeviceSize size) {
         if (!samplePlanPipeline) return false;
-        if (size > guideCap || !guideBuffer) {
-            destroyBuffer(device, guideBuffer, guideMem);
-            createBuffer(device, primaryDevice, size,
-                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, guideBuffer, guideMem);
-            guideCap = size;
-        }
-        executeSingleTimeCommands([&](VkCommandBuffer cmd) {
-            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 1, &mb, 0, nullptr, 0, nullptr);
-            VkBufferCopy region{0, 0, size};
-            vkCmdCopyBuffer(cmd, outBuffer, guideBuffer, 1, &region);
-        });
+        ensureBuffer(guideBuffer, size,
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        recordCopy(outBuffer, guideBuffer, size, "guide copy");
         return true;
     }
 
@@ -1537,121 +1332,53 @@ struct GpuContext {
     ///@param samplesPerPixel Maximum samples per path traced pixel
     ///@param minSamples Minimum samples per path traced pixel
     void planSamplesOnGpu(int width, int height, int lowW, int lowH, int samplesPerPixel, int minSamples) {
-        VkDescriptorBufferInfo infos[3] = { {guideBuffer, 0, VK_WHOLE_SIZE},
-                                            {adaptiveBuffer, 0, VK_WHOLE_SIZE},
-                                            {outBuffer, 0, VK_WHOLE_SIZE} };
-        VkWriteDescriptorSet writes[3] = {};
-        for (int i = 0; i < 3; ++i) {
-            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = samplePlanDescSet;
-            writes[i].dstBinding = i;
-            writes[i].descriptorCount = 1;
-            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[i].pBufferInfo = &infos[i];
-        }
-        vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+        writeSet(samplePlanLayout, frameSet(samplePlanLayout), {{0, guideBuffer}, {1, adaptiveBuffer}, {2, outBuffer}});
         int pc[6] = {width, height, lowW, lowH, samplesPerPixel, minSamples};
-        executeSingleTimeCommands([&](VkCommandBuffer cmd) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, samplePlanPipeline);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, samplePlanPipelineLayout,
-                                    0, 1, &samplePlanDescSet, 0, nullptr);
-            vkCmdPushConstants(cmd, samplePlanPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
-            vkCmdDispatch(cmd, (lowW + 7) / 8, (lowH + 7) / 8, 1);
-        });
+        VkCommandBuffer cmd = rec();
+        const int timer = gpuTimerBegin(cmd);
+        passBarrier(cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, samplePlanPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, samplePlanLayout.layout,
+                                0, 1, &frameSet(samplePlanLayout), 0, nullptr);
+        vkCmdPushConstants(cmd, samplePlanLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        vkCmdDispatch(cmd, (lowW + 7) / 8, (lowH + 7) / 8, 1);
+        gpuTimerEnd(cmd, timer, "sample plan");
     }
 
     ///@brief Puts the kept guide frame back into outBuffer for the blend pass
     ///@param size Bytes of guide data
     void restoreGuideFromGpu(VkDeviceSize size) {
-        copyBuffer(device, guideBuffer, outBuffer, size);
+        recordCopy(guideBuffer, outBuffer, size);
     }
 
     void ensureLowResBuffer(uint32_t size) {
-        if(size > currentLowResOutCap) {
-            if(lowResOutBuffer) {
-                vkDestroyBuffer(device, lowResOutBuffer, nullptr);
-                vkFreeMemory(device, lowResOutMem, nullptr);
-            }
-            // Retained HOST_VISIBLE so it can be mapped later if necessary
-            createBuffer(device, primaryDevice, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 
-                         lowResOutBuffer, lowResOutMem);
-            currentLowResOutCap = size;
-        }
-    }
-
-    void retainFastGBuffer(uint32_t fastOutSize) {
-        if (fastOutSize > currentFastGCap) {
-            if (fastGBuffer) {
-                vkDestroyBuffer(device, fastGBuffer, nullptr);
-                vkFreeMemory(device, fastGBufferMem, nullptr);
-            }
-            createBuffer(device, primaryDevice, fastOutSize,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, fastGBuffer, fastGBufferMem);
-            currentFastGCap = fastOutSize;
-        }
-        copyBuffer(device, outBuffer, fastGBuffer, fastOutSize);
+        ensureBuffer(lowResOutBuffer, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     }
 
     void ensureFinalOutSlot(uint32_t slot, uint32_t finalSize) {
-        if (finalSize > currentFinalOutCap[slot]) {
-            if (postSlotInFlight[slot] && postFenceRing[slot] != VK_NULL_HANDLE) {
-                vkWaitForFences(device, 1, &postFenceRing[slot], VK_TRUE, UINT64_MAX);
-                postSlotInFlight[slot] = false;
-            }
-            if (finalOutBuffer[slot]) {
-                vkDestroyBuffer(device, finalOutBuffer[slot], nullptr);
-                vkFreeMemory(device, finalOutMem[slot], nullptr);
-            }
-            createBuffer(device, primaryDevice, finalSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, finalOutBuffer[slot], finalOutMem[slot]);
-            currentFinalOutCap[slot] = finalSize;
-        }
+        ensureBuffer(finalOutBuffer[slot], finalSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, GpuMemory::HostCached);
     }
 
     void dispatchSmoothPasses(int width, int height, int samples, int iters, bool toFinal, bool deferFinalWait = false, int useAlbedo = 1,
                               int varMode = 0, VkBuffer histFeedback = VK_NULL_HANDLE, bool intermediate = false) {
         uint32_t finalSize = width * height * 3 * sizeof(float);
-        uint32_t postSlot = nextPostSlot;
+        const uint32_t postSlot = frameSlot;
         VkBuffer finalTarget;
         if (intermediate) {
-            if (finalSize > currentFinalScratchCap) {
-                if (finalScratchBuffer) {
-                    vkDestroyBuffer(device, finalScratchBuffer, nullptr);
-                    vkFreeMemory(device, finalScratchMem, nullptr);
-                }
-                createBuffer(device, primaryDevice, finalSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                             finalScratchBuffer, finalScratchMem);
-                currentFinalScratchCap = finalSize;
-            }
+            ensureBuffer(finalScratchBuffer, finalSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
             finalTarget = finalScratchBuffer;
         } else {
             ensureFinalOutSlot(postSlot, finalSize);
             finalTarget = finalOutBuffer[postSlot];
         }
 
-        uint32_t scratchSize = width * height * 5 * sizeof(float);
-        if (scratchSize > currentSmoothScratchCap) {
-            if (smoothScratchBuffer) {
-                vkDestroyBuffer(device, smoothScratchBuffer, nullptr);
-                vkFreeMemory(device, smoothScratchMem, nullptr);
-            }
-            createBuffer(device, primaryDevice, scratchSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, smoothScratchBuffer, smoothScratchMem);
-            currentSmoothScratchCap = scratchSize;
+        ensureBuffer(smoothScratchBuffer, VkDeviceSize(width) * height * 5 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        for (GpuBuffer& v : svgfVarBuffer) {
+            ensureBuffer(v, VkDeviceSize(width) * height * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         }
 
-        uint32_t varSize = width * height * sizeof(float);
-        if (varSize > svgfVarCap) {
-            for (int i = 0; i < 2; ++i) {
-                destroyBuffer(device, svgfVarBuffer[i], svgfVarMem[i]);
-                createBuffer(device, primaryDevice, varSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, svgfVarBuffer[i], svgfVarMem[i]);
-            }
-            svgfVarCap = varSize;
-        }
-
+        std::vector<VkDescriptorSet>& sets = smoothSets[frameSlot];
+        while (sets.size() < size_t(iters)) sets.push_back(allocateDescriptorSet(smoothLayout.setLayout));
         VkBuffer src = outBuffer;
         VkBuffer dst = smoothScratchBuffer;
 
@@ -1659,62 +1386,30 @@ struct GpuContext {
             bool finalPass = toFinal && (it == iters - 1);
             int step = 1 << it;
             VkBuffer outBuf = finalPass ? finalTarget : dst;
-            if (finalPass && !intermediate) lastPostSlot = postSlot;
 
-            VkDescriptorBufferInfo bInfos[7] = {
-                {src, 0, VK_WHOLE_SIZE},
-                {outBuf, 0, VK_WHOLE_SIZE},
-                {adaptiveBuffer, 0, VK_WHOLE_SIZE},
-                {gbufferBuffer ? gbufferBuffer : adaptiveBuffer, 0, VK_WHOLE_SIZE},
-                {svgfVarBuffer[it % 2], 0, VK_WHOLE_SIZE},
-                {svgfVarBuffer[(it + 1) % 2], 0, VK_WHOLE_SIZE},
-                {histFeedback ? histFeedback : adaptiveBuffer, 0, VK_WHOLE_SIZE}
-            };
-            VkWriteDescriptorSet writes[7] = {};
-            for(int i=0; i<7; i++) {
-                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[i].dstSet = smoothDescSet;
-                writes[i].dstBinding = i;
-                writes[i].descriptorCount = 1;
-                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                writes[i].pBufferInfo = &bInfos[i];
-            }
-            vkUpdateDescriptorSets(device, 7, writes, 0, nullptr);
+            writeSet(smoothLayout, sets[it], {
+                {0, src}, {1, outBuf}, {2, adaptiveBuffer},
+                {3, gbufferBuffer ? gbufferBuffer.buffer : adaptiveBuffer.buffer},
+                {4, svgfVarBuffer[it % 2]}, {5, svgfVarBuffer[(it + 1) % 2]},
+                {6, histFeedback ? histFeedback : adaptiveBuffer.buffer}});
 
-            VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-            vkBeginCommandBuffer(commandBuffer, &beginInfo);
-            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, smoothPipeline);
-            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, smoothPipelineLayout, 0, 1, &smoothDescSet, 0, nullptr);
+            VkCommandBuffer cmd = rec();
+            const int timer = gpuTimerBegin(cmd);
+            passBarrier(cmd);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, smoothPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, smoothLayout.layout, 0, 1, &sets[it], 0, nullptr);
 
             struct { int w, h, s, step, finalPass, useAlbedo, varMode, feedbackHist; } pc = {
                 width, height, samples, step, finalPass ? 1 : 0, useAlbedo,
                 varMode, (histFeedback && it == 0) ? 1 : 0
             };
-            vkCmdPushConstants(commandBuffer, smoothPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            vkCmdDispatch(commandBuffer, (width + 15) / 16, (height + 15) / 16, 1);
-            vkEndCommandBuffer(commandBuffer);
+            vkCmdPushConstants(cmd, smoothLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
+            gpuTimerEnd(cmd, timer, "denoise filter");
 
-            VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            submitInfo.commandBufferCount = 1;
-            submitInfo.pCommandBuffers = &commandBuffer;
-
-            VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            VkFence fence;
-            vkCreateFence(device, &fenceInfo, nullptr, &fence);
-            vkQueueSubmit(queue, 1, &submitInfo, fence);
-            if (finalPass && deferFinalWait && !intermediate) {
-                if (postSlotInFlight[postSlot] && postFenceRing[postSlot] != VK_NULL_HANDLE) {
-                    vkWaitForFences(device, 1, &postFenceRing[postSlot], VK_TRUE, UINT64_MAX);
-                    vkDestroyFence(device, postFenceRing[postSlot], nullptr);
-                }
-                postFenceRing[postSlot] = fence;
-                postSlotInFlight[postSlot] = true;
-                postPassInFlight = true;
-                nextPostSlot = (postSlot + 1) % POST_SLOTS;
-            } else {
-                vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-                vkDestroyFence(device, fence, nullptr);
-                if (finalPass && !intermediate) nextPostSlot = (postSlot + 1) % POST_SLOTS;
+            if (finalPass && !intermediate) {
+                if (deferFinalWait) submitFrame();
+                else finish();
             }
 
             if (!finalPass) {
@@ -1732,14 +1427,11 @@ struct GpuContext {
             svgfWidth = width;
             svgfHeight = height;
         }
-        if (histSize <= svgfHistCap) return;
-        for (int i = 0; i < 2; ++i) {
-            destroyBuffer(device, svgfHistBuffer[i], svgfHistMem[i]);
-            createBuffer(device, primaryDevice, histSize,
-                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, svgfHistBuffer[i], svgfHistMem[i]);
+        bool created = false;
+        for (GpuBuffer& h : svgfHistBuffer) {
+            created |= ensureBuffer(h, histSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         }
-        svgfHistCap = histSize;
+        if (!created) return;
         svgfHistValid = false;
         // Zeroed history means historyLength == 0, which every validity test rejects.
         executeSingleTimeCommands([&](VkCommandBuffer cmd) {
@@ -1751,26 +1443,17 @@ struct GpuContext {
     ///@brief Drops the temporal history, e.g. on a scene or camera cut.
     void resetSVGF() { svgfHistValid = false; }
 
-    ///@brief Runs a compute pass on `commandBuffer` and waits for it.
+    ///@brief Records one SVGF compute pass
     void runSVGFPass(VkPipeline pipe, VkPipelineLayout layout, VkDescriptorSet set,
                      const void* push, uint32_t pushSize, int width, int height) {
-        VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        vkBeginCommandBuffer(commandBuffer, &beginInfo);
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
-        vkCmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize, push);
-        vkCmdDispatch(commandBuffer, (width + 15) / 16, (height + 15) / 16, 1);
-        vkEndCommandBuffer(commandBuffer);
-
-        VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &commandBuffer;
-        VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VkFence fence;
-        vkCreateFence(device, &fenceInfo, nullptr, &fence);
-        vkQueueSubmit(queue, 1, &submitInfo, fence);
-        vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-        vkDestroyFence(device, fence, nullptr);
+        VkCommandBuffer cmd = rec();
+        const int timer = gpuTimerBegin(cmd);
+        passBarrier(cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize, push);
+        vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
+        gpuTimerEnd(cmd, timer, "svgf temporal");
     }
 
     ///@brief Temporal half of SVGF: reprojection and moment accumulation.
@@ -1793,33 +1476,11 @@ struct GpuContext {
         VkBuffer histOut = svgfHistBuffer[histOutSlot];
         VkBuffer gbuf = gbufferBuffer ? gbufferBuffer : adaptiveBuffer;
 
-        auto writeSet = [&](VkDescriptorSet set, const VkDescriptorBufferInfo* infos, int count, int uboBinding) {
-            VkWriteDescriptorSet w[8] = {};
-            for (int i = 0; i < count; ++i) {
-                w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                w[i].dstSet = set;
-                w[i].dstBinding = i;
-                w[i].descriptorCount = 1;
-                w[i].descriptorType = (i == uboBinding) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                                        : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                w[i].pBufferInfo = &infos[i];
-            }
-            vkUpdateDescriptorSets(device, count, w, 0, nullptr);
-        };
-
         // Reproject reads outBuffer and writes the scratch; it samples neighbours
         // so it cannot write outBuffer in place.
-        VkDescriptorBufferInfo reInfos[8] = {
-            {outBuffer, 0, VK_WHOLE_SIZE},
-            {gbuf, 0, VK_WHOLE_SIZE},
-            {histIn, 0, VK_WHOLE_SIZE},
-            {histOut, 0, VK_WHOLE_SIZE},
-            {smoothScratchBuffer, 0, VK_WHOLE_SIZE},
-            {adaptiveBuffer, 0, VK_WHOLE_SIZE},
-            {svgfVarBuffer[1], 0, VK_WHOLE_SIZE},
-            {uboBuffer, 0, VK_WHOLE_SIZE}
-        };
-        writeSet(svgfReprojectDescSet, reInfos, 8, 7);
+        writeSet(svgfReprojectLayout, frameSet(svgfReprojectLayout), {
+            {0, outBuffer}, {1, gbuf}, {2, histIn}, {3, histOut}, {4, smoothScratchBuffer},
+            {5, adaptiveBuffer}, {6, svgfVarBuffer[1]}, {7, ptCameraBuffer, sizeof(GPUCameraData)}});
 
         struct {
             float prevOx, prevOy, prevOz;
@@ -1836,25 +1497,18 @@ struct GpuContext {
             svgfPrevCam.tanfovx, svgfPrevCam.tanfovy, svgfAlpha, svgfMomentsAlpha,
             width, height, samples, svgfHistValid ? 0 : 1, std::max(1, svgfMaxHistory)
         };
-        runSVGFPass(svgfReprojectPipe, svgfReprojectPipeLayout, svgfReprojectDescSet,
+        runSVGFPass(svgfReprojectPipe, svgfReprojectLayout.layout, frameSet(svgfReprojectLayout),
                     &rp, sizeof(rp), width, height);
 
         // Moments moves colour back into outBuffer so the a-trous chain starts
         // where dispatchSmoothPasses always starts.
-        VkDescriptorBufferInfo moInfos[6] = {
-            {smoothScratchBuffer, 0, VK_WHOLE_SIZE},
-            {outBuffer, 0, VK_WHOLE_SIZE},
-            {histOut, 0, VK_WHOLE_SIZE},
-            {gbuf, 0, VK_WHOLE_SIZE},
-            {svgfVarBuffer[1], 0, VK_WHOLE_SIZE},
-            {svgfVarBuffer[0], 0, VK_WHOLE_SIZE}
-        };
-        writeSet(svgfMomentsDescSet, moInfos, 6, -1);
+        writeSet(svgfMomentsLayout, frameSet(svgfMomentsLayout), {
+            {0, smoothScratchBuffer}, {1, outBuffer}, {2, histOut}, {3, gbuf}, {4, svgfVarBuffer[1]}, {5, svgfVarBuffer[0]}});
 
         struct { int w, h; float phiNormal, phiDepth, histThreshold; } mp = {
             width, height, 64.0f, 1.0f, 4.0f
         };
-        runSVGFPass(svgfMomentsPipe, svgfMomentsPipeLayout, svgfMomentsDescSet,
+        runSVGFPass(svgfMomentsPipe, svgfMomentsLayout.layout, frameSet(svgfMomentsLayout),
                     &mp, sizeof(mp), width, height);
 
         // samples == 1: reproject already divided by the sample count.
@@ -1887,118 +1541,47 @@ struct GpuContext {
     void dispatchBlend(int width, int height, int lowW, int lowH, float pbrScale, int samples,
                        bool deferWait = false) {
         uint32_t finalSize = width * height * 3 * sizeof(float);
-        uint32_t postSlot = nextPostSlot;
+        const uint32_t postSlot = frameSlot;
         ensureFinalOutSlot(postSlot, finalSize);
-        lastPostSlot = postSlot;
 
-        uint32_t coeffSize = uint32_t(lowW) * uint32_t(lowH) * 24 * sizeof(float);
-        if (coeffSize > currentGuidedCoeffCap) {
-            if (guidedCoeffBuffer) {
-                vkDestroyBuffer(device, guidedCoeffBuffer, nullptr);
-                vkFreeMemory(device, guidedCoeffMem, nullptr);
-            }
-            createBuffer(device, primaryDevice, coeffSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, guidedCoeffBuffer, guidedCoeffMem);
-            currentGuidedCoeffCap = coeffSize;
-        }
+        ensureBuffer(guidedCoeffBuffer, VkDeviceSize(lowW) * lowH * 24 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 
         VkBuffer gbuf = gbufferBuffer ? gbufferBuffer : adaptiveBuffer;
-        VkDescriptorBufferInfo gcInfos[4] = { {outBuffer, 0, VK_WHOLE_SIZE}, {lowResOutBuffer, 0, VK_WHOLE_SIZE}, {guidedCoeffBuffer, 0, VK_WHOLE_SIZE}, {gbuf, 0, VK_WHOLE_SIZE} };
-        VkDescriptorBufferInfo bInfos[5]  = { {outBuffer, 0, VK_WHOLE_SIZE}, {lowResOutBuffer, 0, VK_WHOLE_SIZE}, {finalOutBuffer[postSlot], 0, VK_WHOLE_SIZE}, {guidedCoeffBuffer, 0, VK_WHOLE_SIZE}, {gbuf, 0, VK_WHOLE_SIZE} };
-        VkWriteDescriptorSet writes[9] = {};
-        for(int i=0; i<4; i++) {
-            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = guidedCoeffDescSet;
-            writes[i].dstBinding = i;
-            writes[i].descriptorCount = 1;
-            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[i].pBufferInfo = &gcInfos[i];
-        }
-        for(int i=0; i<5; i++) {
-            writes[4 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[4 + i].dstSet = blendDescSet;
-            writes[4 + i].dstBinding = i;
-            writes[4 + i].descriptorCount = 1;
-            writes[4 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[4 + i].pBufferInfo = &bInfos[i];
-        }
-        vkUpdateDescriptorSets(device, 9, writes, 0, nullptr);
+        writeSet(guidedCoeffLayout, frameSet(guidedCoeffLayout), {{0, outBuffer}, {1, lowResOutBuffer}, {2, guidedCoeffBuffer}, {3, gbuf}});
+        writeSet(blendLayout, frameSet(blendLayout), {
+            {0, outBuffer}, {1, lowResOutBuffer}, {2, finalOutBuffer[postSlot]}, {3, guidedCoeffBuffer}, {4, gbuf}});
 
-        VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        vkBeginCommandBuffer(commandBuffer, &beginInfo);
+        VkCommandBuffer cmd = rec();
+        const int blendTimer = gpuTimerBegin(cmd);
+        passBarrier(cmd);
 
         // Pass 1: fit PT ~= a*guide + b per low-res pixel.
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, guidedCoeffPipeline);
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, guidedCoeffPipelineLayout, 0, 1, &guidedCoeffDescSet, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, guidedCoeffPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, guidedCoeffLayout.layout, 0, 1, &frameSet(guidedCoeffLayout), 0, nullptr);
         struct { int lw, lh, fw, fh, s; } gpc = {lowW, lowH, width, height, samples};
-        vkCmdPushConstants(commandBuffer, guidedCoeffPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gpc), &gpc);
-        vkCmdDispatch(commandBuffer, (lowW + 15) / 16, (lowH + 15) / 16, 1);
+        vkCmdPushConstants(cmd, guidedCoeffLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gpc), &gpc);
+        vkCmdDispatch(cmd, (lowW + 15) / 16, (lowH + 15) / 16, 1);
 
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &barrier, 0, nullptr, 0, nullptr);
 
         // Pass 2: out_full = a * guide_full + b.
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, blendPipeline);
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, blendPipelineLayout, 0, 1, &blendDescSet, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blendPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blendLayout.layout, 0, 1, &frameSet(blendLayout), 0, nullptr);
         
         struct { int w, h, lw, lh; float ps; int s; } pc = {width, height, lowW, lowH, pbrScale, samples};
-        vkCmdPushConstants(commandBuffer, blendPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(commandBuffer, (width + 15) / 16, (height + 15) / 16, 1);
-        vkEndCommandBuffer(commandBuffer);
-
-        VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &commandBuffer;
-
-        if (!deferWait) {
-            VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            VkFence fence;
-            vkCreateFence(device, &fenceInfo, nullptr, &fence);
-            vkQueueSubmit(queue, 1, &submitInfo, fence);
-            vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-            vkDestroyFence(device, fence, nullptr);
-            nextPostSlot = (postSlot + 1) % POST_SLOTS;
-            return;
-        }
-
-        if (postSlotInFlight[postSlot] && postFenceRing[postSlot] != VK_NULL_HANDLE) {
-            vkWaitForFences(device, 1, &postFenceRing[postSlot], VK_TRUE, UINT64_MAX);
-            vkResetFences(device, 1, &postFenceRing[postSlot]);
-        } else if (postFenceRing[postSlot] == VK_NULL_HANDLE) {
-            VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            vkCreateFence(device, &fenceInfo, nullptr, &postFenceRing[postSlot]);
-        }
-        vkQueueSubmit(queue, 1, &submitInfo, postFenceRing[postSlot]);
-        postSlotInFlight[postSlot] = true;
-        postPassInFlight = true;
-        nextPostSlot = (postSlot + 1) % POST_SLOTS;
+        vkCmdPushConstants(cmd, blendLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
+        gpuTimerEnd(cmd, blendTimer, "blend");
+        if (deferWait) submitFrame();
+        else finish();
     }
 
-    void awaitPostPass() {
-        if (!postPassInFlight) return;
-        for (uint32_t s = 0; s < POST_SLOTS; ++s) {
-            if (postSlotInFlight[s] && postFenceRing[s] != VK_NULL_HANDLE) {
-                vkWaitForFences(device, 1, &postFenceRing[s], VK_TRUE, UINT64_MAX);
-                postSlotInFlight[s] = false;
-            }
-        }
-        postPassInFlight = false;
-    }
-
-    ///@brief Wait only on one double-buffered final slot (the one being read back).
-    void awaitPostSlot(uint32_t slot) {
-        if (slot >= POST_SLOTS) return;
-        if (postSlotInFlight[slot] && postFenceRing[slot] != VK_NULL_HANDLE) {
-            vkWaitForFences(device, 1, &postFenceRing[slot], VK_TRUE, UINT64_MAX);
-            postSlotInFlight[slot] = false;
-        }
-        bool any = false;
-        for (uint32_t s = 0; s < POST_SLOTS; ++s) any |= postSlotInFlight[s];
-        postPassInFlight = any;
-    }
+///@brief Extra extend/shade rounds per sample for refraction and internal reflection
+static constexpr int WF_TRANSPARENT_ROUNDS = 8;
 
 struct WFPushConstants {
     int parity;
@@ -2010,132 +1593,60 @@ struct WFPushConstants {
 
 void initWavefront() {
     // 0..21 wavefront buffers, 22..26 brick world (headers, mat words, occupancy, palette, params)
-    VkDescriptorSetLayoutBinding b[27] = {};
-    for (int i = 0; i < 27; ++i) {
-        b[i].binding = i;
-        b[i].descriptorCount = 1;
-        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    }
-    b[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    b[5].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-    b[26].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    wfLayout = makeComputeLayout(27, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                 {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC},
+                                  {5, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+                                  {26, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}},
+                                 sizeof(WFPushConstants));
+    wfInitPipe = makeComputePipeline(wfLayout, "./bin/wf_init.spv");
+    wfArgsPipe = makeComputePipeline(wfLayout, "./bin/wf_args.spv");
+    wfExtendPipe = makeComputePipeline(wfLayout, "./bin/wf_extend.spv");
+    wfShadePipe = makeComputePipeline(wfLayout, "./bin/wf_shade.spv");
+    wfShadowPipe = makeComputePipeline(wfLayout, "./bin/wf_shadow.spv");
+    wfFinalizePipe = makeComputePipeline(wfLayout, "./bin/wf_finalize.spv");
+    ddgiUpdatePipe = makeComputePipeline(wfLayout, "./bin/ddgi_update.spv");
+}
 
-    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    li.bindingCount = 27;
-    li.pBindings = b;
-    vkCreateDescriptorSetLayout(device, &li, nullptr, &wfDescLayout);
+///@brief Makes sure a buffer exists and, when it was just created, fills it with zeros
+///@return True when the buffer was created
+bool ensureZeroedBuffer(GpuBuffer& b, VkDeviceSize bytes) {
+    if (!ensureBuffer(b, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return false;
+    executeSingleTimeCommands([&](VkCommandBuffer cmd) {
+        vkCmdFillBuffer(cmd, b, 0, bytes, 0u);
+    });
+    return true;
+}
 
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = descriptorPool;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &wfDescLayout;
-    vkAllocateDescriptorSets(device, &ai, &wfDescSet);
-
-    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(WFPushConstants)};
-    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    pli.setLayoutCount = 1;
-    pli.pSetLayouts = &wfDescLayout;
-    pli.pushConstantRangeCount = 1;
-    pli.pPushConstantRanges = &pcr;
-    vkCreatePipelineLayout(device, &pli, nullptr, &wfPipelineLayout);
-
-    wfInitShader = createShaderModule(device, "./bin/wf_init.spv");
-    wfArgsShader = createShaderModule(device, "./bin/wf_args.spv");
-    wfExtendShader = createShaderModule(device, "./bin/wf_extend.spv");
-    wfShadeShader = createShaderModule(device, "./bin/wf_shade.spv");
-    wfShadowShader = createShaderModule(device, "./bin/wf_shadow.spv");
-    wfFinalizeShader = createShaderModule(device, "./bin/wf_finalize.spv");
-
-    auto makePipe = [&](VkShaderModule m, VkPipeline& out) {
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.pName = "main";
-        ci.stage.module = m;
-        ci.layout = wfPipelineLayout;
-        vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &out);
-    };
-    makePipe(wfInitShader,     wfInitPipe);
-    makePipe(wfArgsShader,     wfArgsPipe);
-    makePipe(wfExtendShader,   wfExtendPipe);
-    makePipe(wfShadeShader,    wfShadePipe);
-    makePipe(wfShadowShader,   wfShadowPipe);
-    makePipe(wfFinalizeShader, wfFinalizePipe);
-
-    ddgiUpdateShader = createShaderModule(device, "./bin/ddgi_update.spv");
-    if (ddgiUpdateShader != VK_NULL_HANDLE) makePipe(ddgiUpdateShader, ddgiUpdatePipe);
+///@brief Rounds up to a power of two
+static uint32_t pow2Ceil(uint32_t v) {
+    uint32_t p = 1u;
+    while (p < v) p <<= 1;
+    return p;
 }
 
 void ensureWorldCache(uint32_t capacity) {
-    uint32_t cap = 1u;
-    while (cap < capacity) cap <<= 1;
-    if (worldCacheBuffer && cap <= worldCacheCap) return;
-    destroyBuffer(device, worldCacheBuffer, worldCacheMem);
-    const VkDeviceSize bytes = VkDeviceSize(cap) * sizeof(GPUWorldCacheEntry);
-    createBuffer(device, primaryDevice, bytes,
-                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, worldCacheBuffer, worldCacheMem);
-    worldCacheCap = cap;
-    clearWorldCache();
+    wfDescStale |= ensureZeroedBuffer(worldCacheBuffer, VkDeviceSize(pow2Ceil(capacity)) * sizeof(GPUWorldCacheEntry));
 }
 
 void clearWorldCache() {
     if (!worldCacheBuffer) return;
-    const VkDeviceSize bytes = VkDeviceSize(worldCacheCap) * sizeof(GPUWorldCacheEntry);
     executeSingleTimeCommands([&](VkCommandBuffer cmd) {
-        vkCmdFillBuffer(cmd, worldCacheBuffer, 0, bytes, 0u);
+        vkCmdFillBuffer(cmd, worldCacheBuffer, 0, worldCacheBuffer.capacity, 0u);
     });
 }
 
 void ensureReservoirs(uint32_t capacity) {
-    uint32_t cap = 1u;
-    while (cap < capacity) cap <<= 1;
-    if (reservoirBuffer && cap <= reservoirCap) return;
-    destroyBuffer(device, reservoirBuffer, reservoirMem);
-    const VkDeviceSize bytes = VkDeviceSize(cap) * sizeof(GPUReservoir);
-    createBuffer(device, primaryDevice, bytes,
-                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, reservoirBuffer, reservoirMem);
-    reservoirCap = cap;
-    executeSingleTimeCommands([&](VkCommandBuffer cmd) {
-        vkCmdFillBuffer(cmd, reservoirBuffer, 0, bytes, 0u);
-    });
+    wfDescStale |= ensureZeroedBuffer(reservoirBuffer, VkDeviceSize(pow2Ceil(capacity)) * sizeof(GPUReservoir));
 }
 
 void ensureGBuffer(uint32_t fullW, uint32_t fullH) {
-    VkDeviceSize bytes = VkDeviceSize(fullW) * VkDeviceSize(fullH) * 8 * sizeof(float);
-    if (bytes == 0) return;
-    if (gbufferBuffer && bytes <= gbufferCap) return;
-    destroyBuffer(device, gbufferBuffer, gbufferMem);
-    createBuffer(device, primaryDevice, bytes,
-                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, gbufferBuffer, gbufferMem);
-    gbufferCap = bytes;
-    executeSingleTimeCommands([&](VkCommandBuffer cmd) {
-        vkCmdFillBuffer(cmd, gbufferBuffer, 0, bytes, 0u);
-    });
+    const VkDeviceSize bytes = VkDeviceSize(fullW) * VkDeviceSize(fullH) * 8 * sizeof(float);
+    if (bytes > 0) wfDescStale |= ensureZeroedBuffer(gbufferBuffer, bytes);
 }
 
 void ensureDDGIBuffers(uint32_t probeCount) {
-    if (ddgiIrradianceBuffer && probeCount <= ddgiProbeCap) return;
-    destroyBuffer(device, ddgiIrradianceBuffer, ddgiIrradianceMem);
-    destroyBuffer(device, ddgiDepthBuffer, ddgiDepthMem);
-
-    const VkDeviceSize irrBytes = VkDeviceSize(probeCount) * DDGI_IRR_RES * DDGI_IRR_RES * 4 * sizeof(float);
-    const VkDeviceSize depthBytes = VkDeviceSize(probeCount) * DDGI_DEPTH_RES * DDGI_DEPTH_RES * 2 * sizeof(float);
-    const VkBufferUsageFlags use = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-    createBuffer(device, primaryDevice, irrBytes, use, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                 ddgiIrradianceBuffer, ddgiIrradianceMem);
-    createBuffer(device, primaryDevice, depthBytes, use, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                 ddgiDepthBuffer, ddgiDepthMem);
-    ddgiProbeCap = probeCount;
-
-    executeSingleTimeCommands([&](VkCommandBuffer cmd) {
-        vkCmdFillBuffer(cmd, ddgiIrradianceBuffer, 0, irrBytes, 0u);
-        vkCmdFillBuffer(cmd, ddgiDepthBuffer, 0, depthBytes, 0u);
-    });
+    wfDescStale |= ensureZeroedBuffer(ddgiIrradianceBuffer, VkDeviceSize(probeCount) * DDGI_IRR_RES * DDGI_IRR_RES * 4 * sizeof(float));
+    wfDescStale |= ensureZeroedBuffer(ddgiDepthBuffer, VkDeviceSize(probeCount) * DDGI_DEPTH_RES * DDGI_DEPTH_RES * 2 * sizeof(float));
 }
 
 uint32_t ddgiProbeCursor = 0;
@@ -2147,100 +1658,59 @@ void dispatchDDGIUpdate(uint32_t probeCount) {
     const uint32_t budget = std::min<uint32_t>(uint32_t(DDGI_PROBES_PER_FRAME), probeCount);
     const uint32_t first = ddgiProbeCursor % probeCount;
     ddgiProbeCursor = (ddgiProbeCursor + budget) % probeCount;
-    executeSingleTimeCommands([&](VkCommandBuffer cmd) {
+    if (wfDescStale) {
+        finish();
+        writeWavefrontDescriptors();
+    }
+    VkCommandBuffer cmd = rec();
+    const int timer = gpuTimerBegin(cmd);
+    passBarrier(cmd);
+    {
+        const uint32_t cameraOffset = 0;   // the frame camera
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ddgiUpdatePipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                wfPipelineLayout, 0, 1, &wfDescSet, 0, nullptr);
+                                wfLayout.layout, 0, 1, &frameSet(wfLayout), 1, &cameraOffset);
         // a window that wraps past the last probe is issued as two dispatches
         const uint32_t firstCount = std::min(budget, probeCount - first);
         WFPushConstants pc{int(first), 0, 0, 0};
-        vkCmdPushConstants(cmd, wfPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdPushConstants(cmd, wfLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, firstCount, 1, 1);
         if (firstCount < budget) {
             pc.parity = 0;
-            vkCmdPushConstants(cmd, wfPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdPushConstants(cmd, wfLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             vkCmdDispatch(cmd, budget - firstCount, 1, 1);
         }
-    });
+    }
+    gpuTimerEnd(cmd, timer, "probe update");
 }
 
 void ensureWavefrontBuffers(uint32_t maxPaths) {
-    if (maxPaths <= wfPathCap && wfPathBuf) return;
-    destroyBuffer(device, wfPathBuf, wfPathMem);
-    destroyBuffer(device, wfPathHitBuf, wfPathHitMem);
-    destroyBuffer(device, wfExtendABuf, wfExtendAMem);
-    destroyBuffer(device, wfExtendBBuf, wfExtendBMem);
-    destroyBuffer(device, wfShadeBuf, wfShadeMem);
-    destroyBuffer(device, wfShadowBuf, wfShadowMem);
-    destroyBuffer(device, wfCounterBuf, wfCounterMem);
-
     const VkBufferUsageFlags store = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    const VkMemoryPropertyFlags devLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-
-    createBuffer(device, primaryDevice, maxPaths * WF_PATH_STRIDE, store, devLocal, wfPathBuf, wfPathMem);
-    createBuffer(device, primaryDevice, maxPaths * WF_PATHHIT_STRIDE, store, devLocal, wfPathHitBuf, wfPathHitMem);
-    createBuffer(device, primaryDevice, maxPaths * sizeof(uint32_t), store, devLocal, wfExtendABuf, wfExtendAMem);
-    createBuffer(device, primaryDevice, maxPaths * sizeof(uint32_t), store, devLocal, wfExtendBBuf, wfExtendBMem);
-    createBuffer(device, primaryDevice, maxPaths * sizeof(uint32_t), store, devLocal, wfShadeBuf, wfShadeMem);
-    createBuffer(device, primaryDevice, maxPaths * WF_SHADOW_STRIDE, store, devLocal, wfShadowBuf, wfShadowMem);
-    createBuffer(device, primaryDevice, WF_COUNTER_SIZE, store | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, devLocal, wfCounterBuf, wfCounterMem);
-    wfPathCap = maxPaths;
+    const VkDeviceSize n = maxPaths;
+    bool created = false;
+    created |= ensureBuffer(wfPathBuf, n * WF_PATH_STRIDE, store);
+    created |= ensureBuffer(wfPathHitBuf, n * WF_PATHHIT_STRIDE, store);
+    created |= ensureBuffer(wfExtendABuf, n * sizeof(uint32_t), store);
+    created |= ensureBuffer(wfExtendBBuf, n * sizeof(uint32_t), store);
+    created |= ensureBuffer(wfShadeBuf, n * sizeof(uint32_t), store);
+    created |= ensureBuffer(wfShadowBuf, n * WF_SHADOW_STRIDE, store);
+    created |= ensureBuffer(wfCounterBuf, WF_COUNTER_SIZE, store | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+    wfDescStale |= created;
 }
 
 void writeWavefrontDescriptors() {
-    VkDescriptorBufferInfo bi[27] = {};
-    bi[0]  = {uboBuffer, 0, VK_WHOLE_SIZE};
-    bi[1]  = {fastPointBuffer, 0, VK_WHOLE_SIZE};   // emissive proxies; geometry is the brick world
-    bi[2]  = {materialBuffer, 0, VK_WHOLE_SIZE};
-    bi[3]  = {skyboxBuffer, 0, VK_WHOLE_SIZE};
-    bi[4]  = {lightBuffer, 0, VK_WHOLE_SIZE};
-    bi[6]  = {outBuffer, 0, VK_WHOLE_SIZE};
-    bi[7]  = {adaptiveBuffer, 0, VK_WHOLE_SIZE};
-    bi[8]  = {wfPathBuf, 0, VK_WHOLE_SIZE};
-    bi[9]  = {wfExtendABuf, 0, VK_WHOLE_SIZE};
-    bi[10] = {wfExtendBBuf, 0, VK_WHOLE_SIZE};
-    bi[11] = {wfShadeBuf, 0, VK_WHOLE_SIZE};
-    bi[12] = {wfShadowBuf, 0, VK_WHOLE_SIZE};
-    bi[13] = {wfCounterBuf, 0, VK_WHOLE_SIZE};
-    bi[14] = {wfPathHitBuf, 0, VK_WHOLE_SIZE};
-    bi[15] = {sellmeierBuffer ? sellmeierBuffer : materialBuffer, 0, VK_WHOLE_SIZE};
-    bi[16] = {fogBuffer ? fogBuffer : materialBuffer, 0, VK_WHOLE_SIZE};
-    bi[17] = {worldCacheBuffer ? worldCacheBuffer : materialBuffer, 0, VK_WHOLE_SIZE};
-    bi[18] = {ddgiIrradianceBuffer ? ddgiIrradianceBuffer : materialBuffer, 0, VK_WHOLE_SIZE};
-    bi[19] = {ddgiDepthBuffer ? ddgiDepthBuffer : materialBuffer, 0, VK_WHOLE_SIZE};
-    bi[20] = {reservoirBuffer ? reservoirBuffer : materialBuffer, 0, VK_WHOLE_SIZE};
-    bi[21] = {gbufferBuffer ? gbufferBuffer : materialBuffer, 0, VK_WHOLE_SIZE};
-    bi[22] = {brickHeaders.buffer, 0, VK_WHOLE_SIZE};
-    bi[23] = {brickMats.buffer, 0, VK_WHOLE_SIZE};
-    bi[24] = {brickOccs.buffer, 0, VK_WHOLE_SIZE};
-    bi[25] = {brickPalette.buffer, 0, VK_WHOLE_SIZE};
-    bi[26] = {brickParamBuffer, 0, VK_WHOLE_SIZE};
-
-    VkWriteDescriptorSet w[27] = {};
-    int n = 0;
-    for (int i = 0; i < 27; ++i) {
-        if (i == 5) continue;
-        w[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w[n].dstSet = wfDescSet;
-        w[n].dstBinding = i;
-        w[n].descriptorCount = 1;
-        w[n].descriptorType = (i == 0 || i == 26) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                                  : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        w[n].pBufferInfo = &bi[i];
-        ++n;
-    }
-    VkWriteDescriptorSetAccelerationStructureKHR asInfo{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
-    asInfo.accelerationStructureCount = 1;
-    asInfo.pAccelerationStructures = &brickTlas;
-    w[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    w[n].pNext = &asInfo;
-    w[n].dstSet = wfDescSet;
-    w[n].dstBinding = 5;
-    w[n].descriptorCount = 1;
-    w[n].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-    ++n;
-
-    vkUpdateDescriptorSets(device, n, w, 0, nullptr);
+    // optional buffers fall back to the material buffer, which the shaders then leave alone
+    auto orMaterials = [&](const GpuBuffer& b) { return b ? b.buffer : materialBuffer.buffer; };
+    writeSet(wfLayout, frameSet(wfLayout), {
+        {0, ptCameraBuffer, sizeof(GPUCameraData)}, {1, fastPointBuffer}, {2, materialBuffer}, {3, skyboxBuffer}, {4, lightBuffer},
+        {5, &brickTlas}, {6, outBuffer}, {7, adaptiveBuffer},
+        {8, wfPathBuf}, {9, wfExtendABuf}, {10, wfExtendBBuf}, {11, wfShadeBuf}, {12, wfShadowBuf},
+        {13, wfCounterBuf}, {14, wfPathHitBuf},
+        {15, orMaterials(sellmeierBuffer)}, {16, orMaterials(fogBuffer)}, {17, orMaterials(worldCacheBuffer)},
+        {18, orMaterials(ddgiIrradianceBuffer)}, {19, orMaterials(ddgiDepthBuffer)},
+        {20, orMaterials(reservoirBuffer)}, {21, orMaterials(gbufferBuffer)},
+        {22, brickHeaders}, {23, brickMats}, {24, brickOccs}, {25, brickPalette}, {26, brickParamBuffer}});
+    wfDescStale = false;
 }
 
 void wfBufBarrier(VkCommandBuffer cmd,
@@ -2317,10 +1787,19 @@ void wfBind(VkCommandBuffer cmd, VkPipeline pipe) {
 }
 void wfPush(VkCommandBuffer cmd, int parity, int stage, int sampleIndex) {
     WFPushConstants pc{parity, stage, sampleIndex, 0};
-    vkCmdPushConstants(cmd, wfPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdPushConstants(cmd, wfLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 }
 
-void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel, int sampleStart = 0) {
+///@brief Path traces one tile, submitting every samplesPerSubmit samples
+///@param tileW Tile width in pixels
+///@param tileH Tile height in pixels
+///@param maxBounces Maximum bounces per path
+///@param samplesPerPixel Samples to trace
+///@param sampleStart First sample index
+///@param cameraIndex Path tracing camera record this tile reads (see setPathTraceCamera)
+///@param wait True to wait for the GPU before returning
+void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel, int sampleStart = 0,
+                       uint32_t cameraIndex = 0, bool wait = true) {
     // TIME_FUNCTION;
     uint32_t maxPaths = uint32_t(tileW) * uint32_t(tileH);
     if (maxPaths == 0 || samplesPerPixel <= 0) return;
@@ -2328,39 +1807,31 @@ void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel
     ensureWorldCache(WC_CAPACITY);
     ensureReservoirs(WC_CAPACITY);
     ensureDDGIBuffers(uint32_t(DDGI_PROBES_X * DDGI_PROBES_Y * DDGI_PROBES_Z));
-    writeWavefrontDescriptors();
+    ensurePathTraceCameras(cameraIndex + 1);
+    // a set may not change under a command buffer that has recorded with it: send those first
+    if (wfDescStale) {
+        finish();
+        writeWavefrontDescriptors();
+    }
+    const uint32_t cameraOffset = uint32_t(VkDeviceSize(cameraIndex) * ptCameraStride);
 
     const uint32_t WG = 64;
     uint32_t pathGroups = uint32_t((maxPaths + WG - 1) / WG);
-    int maxIters = maxBounces + 2;
+    // rounds for the bounces, plus room for refractions and reflections inside transparent
+    // objects; a round with no live paths dispatches nothing
+    const int maxIters = maxBounces + 2 + WF_TRANSPARENT_ROUNDS;
 
     const int samplesPerSubmit = 2;
 
-    if (wfCmd[0] == VK_NULL_HANDLE) {
-        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cai.commandPool = commandPool;
-        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cai.commandBufferCount = 2;
-        vkAllocateCommandBuffers(device, &cai, wfCmd);
-        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-        vkCreateFence(device, &fi, nullptr, &wfFence[0]);
-        vkCreateFence(device, &fi, nullptr, &wfFence[1]);
-    }
-
-    int slot = 0;
     int sampleEnd = sampleStart + samplesPerPixel;
-    for (int s0 = sampleStart; s0 < sampleEnd; s0 += samplesPerSubmit, slot ^= 1) {
+    int ptTimer = -1;   // begins in the first submission, ends in the last
+    for (int s0 = sampleStart; s0 < sampleEnd; s0 += samplesPerSubmit) {
         int s1 = std::min(s0 + samplesPerSubmit, sampleEnd);
-        VkCommandBuffer cmd = wfCmd[slot];
-        vkWaitForFences(device, 1, &wfFence[slot], VK_TRUE, UINT64_MAX);
-        vkResetFences(device, 1, &wfFence[slot]);
-
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
+        VkCommandBuffer cmd = rec();
+        if (s0 == sampleStart) ptTimer = gpuTimerBegin(cmd);
+        passBarrier(cmd);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                wfPipelineLayout, 0, 1, &wfDescSet, 0, nullptr);
+                                wfLayout.layout, 0, 1, &frameSet(wfLayout), 1, &cameraOffset);
 
         for (int s = s0; s < s1; ++s) {
             wfBind(cmd, wfArgsPipe);
@@ -2407,13 +1878,10 @@ void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel
             wfBarrierData(cmd);
         }
 
-        vkEndCommandBuffer(cmd);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        vkQueueSubmit(queue, 1, &si, wfFence[slot]);
+        if (s1 >= sampleEnd) gpuTimerEnd(cmd, ptTimer, "path trace");
+        submit();
     }
-    vkWaitForFences(device, 2, wfFence, VK_TRUE, UINT64_MAX);
+    if (wait) finish();
 
 }
 
@@ -2427,17 +1895,17 @@ double probeTileEdge(int edge, const GPUCameraData& cam) {
     cd.tileH = edge;
     cd.currentSampleOffset = 0;
     cd.dispatchSamples = 1;
-    updateCameraData(cd);
+    setPathTraceCamera(1, cd);
 
     for (int i = 0; i < PROBE_WARMUP; ++i) {
-        dispatchWavefront(edge, edge, PROBE_BOUNCES, 1, 0);
+        dispatchWavefront(edge, edge, PROBE_BOUNCES, 1, 0, 1);
     }
 
     const double mpix = static_cast<double>(edge) * static_cast<double>(edge) / 1.0e6;
     double best = 0.0;
     for (int i = 0; i < PROBE_REPEATS; ++i) {
         const auto t0 = std::chrono::steady_clock::now();
-        dispatchWavefront(edge, edge, PROBE_BOUNCES, 1, 0);
+        dispatchWavefront(edge, edge, PROBE_BOUNCES, 1, 0, 1);
         const double ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
         best = std::max(best, mpix / std::max(ms, 1.0e-3));
@@ -2449,6 +1917,7 @@ void probeTileTarget(const GPUCameraData& cam) {
     if (tileProfile.probed) return;
 
     const uint64_t key = deviceKeyOf(primaryDevice);
+    tileProfileStore.load();
     TileProfile cached;
     if (tileProfileStore.find(key, cached)) {
         tileProfile = cached;
@@ -2504,151 +1973,10 @@ int tileTarget() const {
 
 #include "vct_host.inl"
 #include "brick_gpu.inl"
+#include "gpu_timers.inl"
 
 };
 
 inline GpuContext vkCtx;
 
-///@brief Per-machine GPU choices, stored in ./cache/gpusettings.json
-struct GpuSettingsStore {
-    ///@brief Location of the settings file
-    static fs::path path() { return fs::path("./cache/gpusettings.json"); }
-
-    ///@brief Reads the stored multi-GPU choice
-    ///@param stored Set to true when the file holds a choice
-    ///@return The stored choice, or false when there is none
-    static bool loadMultiGpu(bool& stored) {
-        stored = false;
-        std::ifstream in(path());
-        if (!in) return false;
-        std::stringstream ss;
-        ss << in.rdbuf();
-        const std::string raw = JsonHelper::parseRaw(ss.str(), "multiGpu");
-        if (raw != "true" && raw != "false") return false;
-        stored = true;
-        return raw == "true";
-    }
-
-    ///@brief Writes the multi-GPU choice so later runs on this machine reuse it
-    ///@param enabled Whether rendering should be split across all suitable GPUs
-    static void saveMultiGpu(bool enabled) {
-        std::error_code ec;
-        fs::create_directories(path().parent_path(), ec);
-        std::ofstream out(path(), std::ios::trunc);
-        if (!out) return;
-        out << "{\n    \"multiGpu\": " << (enabled ? "true" : "false") << "\n}\n";
-    }
-};
-
-struct GpuFleet {
-    VkInstance instance = VK_NULL_HANDLE;
-    std::vector<GpuContext*> gpus;
-    std::vector<std::unique_ptr<GpuContext>> owned;
-    bool initialized = false;
-    bool multiEnabled = false;
-    bool multiForced = false;
-
-    ///@brief Chooses single or multi-GPU rendering; only takes effect before the first render
-    ///@param enabled True to use every suitable GPU
-    ///@param persist True to store the choice for later runs on this machine
-    ///@return False if the GPUs were already set up and the choice cannot apply this run
-    bool setMultiGpu(bool enabled, bool persist) {
-        if (persist) GpuSettingsStore::saveMultiGpu(enabled);
-        if (initialized) return enabled == (gpus.size() > 1);
-        multiEnabled = enabled;
-        multiForced = true;
-        return true;
-    }
-
-    size_t count() const { return gpus.size(); }
-    GpuContext& ctx(size_t i) { return *gpus[i]; }
-
-    std::vector<VkDevice> devices() const {
-        std::vector<VkDevice> v;
-        v.reserve(gpus.size());
-        for (auto* g : gpus) v.push_back(g->device);
-        return v;
-    }
-    std::vector<VkPhysicalDevice> physicalDevices() const {
-        std::vector<VkPhysicalDevice> v;
-        v.reserve(gpus.size());
-        for (auto* g : gpus) v.push_back(g->primaryDevice);
-        return v;
-    }
-
-    VkInstance ensureInstance() {
-        if (instance != VK_NULL_HANDLE) return instance;
-        if (vkCtx.initialized && vkCtx.instance != VK_NULL_HANDLE) {
-            instance = vkCtx.instance;
-            return instance;
-        }
-        VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-        appInfo.apiVersion = VK_API_VERSION_1_2;
-        VkInstanceCreateInfo createInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-        createInfo.pApplicationInfo = &appInfo;
-        vkCreateInstance(&createInfo, nullptr, &instance);
-        return instance;
-    }
-
-    void init() {
-        if (initialized) return;
-        initialized = true;
-
-        if (!multiForced) {
-            bool stored = false;
-            multiEnabled = GpuSettingsStore::loadMultiGpu(stored);
-        }
-
-        ensureInstance();
-
-        uint32_t deviceCount = 0;
-        vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
-        std::vector<VkPhysicalDevice> all(deviceCount);
-        vkEnumeratePhysicalDevices(instance, &deviceCount, all.data());
-
-        struct Cand {
-            VkPhysicalDevice dev;
-            int score;
-        };
-        std::vector<Cand> cands;
-        for (auto dev : all) {
-            int s = GpuContext::scorePhysicalDevice(dev);
-            if (s >= 0) cands.push_back({dev, s});
-        }
-        std::stable_sort(cands.begin(), cands.end(),
-                         [](const Cand& a, const Cand& b) { return a.score > b.score; });
-
-        if (!cands.empty() && cands.front().score >= 2) {
-            cands.erase(std::remove_if(cands.begin(), cands.end(),
-                        [](const Cand& c) { return c.score <= 1; }), cands.end());
-        }
-        if (!multiEnabled && cands.size() > 1) cands.resize(1);
-
-        if (!vkCtx.initialized) {
-            vkCtx.init(cands.empty() ? VK_NULL_HANDLE : cands.front().dev, instance);
-        }
-        if (!cands.empty()) vkCtx.score = cands.front().score;
-        gpus.push_back(&vkCtx);
-
-        for (auto& c : cands) {
-            if (c.dev == vkCtx.primaryDevice) continue;
-            auto g = std::make_unique<GpuContext>();
-            g->init(c.dev, instance);
-            g->score = c.score;
-            gpus.push_back(g.get());
-            owned.push_back(std::move(g));
-        }
-    }
-    void probeTileTargets(const GPUCameraData& cam) {
-        if (tileProbed) return;
-        tileProbed = true;
-        tileProfileStore.load();
-        for (size_t g = 0; g < gpus.size(); ++g) {
-            gpus[g]->probeTileTarget(cam);
-        }
-    }
-
-    bool tileProbed = false;
-};
-inline GpuFleet gpuFleet;
 }

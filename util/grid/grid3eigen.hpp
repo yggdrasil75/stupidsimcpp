@@ -3459,14 +3459,6 @@ public:
     ///@param spacing Distance between neighbouring probes in world units
     void setGIProbeSpacing(float spacing) { giProbeSpacing_ = std::max(spacing, 1e-2f); }
 
-    ///@brief Chooses single or multi-GPU path tracing; call before the first render
-    ///@param enabled True to split work across every suitable GPU
-    ///@param persist True to store the choice in ./cache/gpusettings.json for later runs
-    ///@return False if rendering already started with a different GPU setup
-    bool setMultiGpu(bool enabled, bool persist = true) { return gpuFleet.setMultiGpu(enabled, persist); }
-    ///@brief Number of GPUs path tracing is split across (0 before the first quality render)
-    size_t activeGpuCount() const { return gpuFleet.count(); }
-
     ///@brief Quality render: path traced at ptScale resolution, then denoised and upsampled against a fast guide frame
     ///@param cam Camera to render from
     ///@param height Output height in pixels

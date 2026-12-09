@@ -167,153 +167,47 @@ static void uploadFogVolumes(GpuContext& vkCtx, GPUCameraData& camData,
     camData.fogVolumeCount = static_cast<int>(gpuFog.size());
 }
 
-static void runWavefrontTilesMultiGPU(int width, int height, const GPUCameraData& camTemplate,
-                                      int samplesPerPixel, int maxBounces, int sampleOffset, size_t pixFloats, size_t bufBytes,
-                                      bool buffersPreSeeded = false) {
-    // TIME_FUNCTION;
+///@brief Path traces the low-resolution frame in tiles. Every tile reads its own camera
+///       record, so the tiles go to the GPU back to back without waiting.
+///@param width Path tracing width in pixels
+///@param height Path tracing height in pixels
+///@param camTemplate Camera data; tile fields are filled in per tile
+///@param samplesPerPixel Samples per pixel
+///@param maxBounces Maximum bounces per path
+///@param sampleOffset First global sample index
+static void runWavefrontTiles(int width, int height, const GPUCameraData& camTemplate,
+                              int samplesPerPixel, int maxBounces, int sampleOffset) {
     using Tile = Eigen::Matrix<int, 4, 1>;
-
-    gpuFleet.probeTileTargets(camTemplate);
-
-    int start = 0;
-    const size_t nGPU = gpuFleet.count();
-
-    if (nGPU <= 1) {
-        const std::vector<Tile> tiles = buildTiles(width, height, vkCtx.tileTarget());
-        for (const auto& t : tiles) {
-            GPUCameraData cd = camTemplate;
-            cd.tileOffsetX = t.x();
-            cd.tileOffsetY = t.y();
-            cd.tileW = t.z();
-            cd.tileH = t.w();
-            cd.currentSampleOffset = sampleOffset;
-            cd.dispatchSamples = samplesPerPixel;
-            vkCtx.updateCameraData(cd);
-            vkCtx.dispatchWavefront(t.z(), t.w(), maxBounces, samplesPerPixel, start);
-        }
-        return;
+    vkCtx.probeTileTarget(camTemplate);
+    const std::vector<Tile> tiles = buildTiles(width, height, vkCtx.tileTarget());
+    vkCtx.ensurePathTraceCameras(uint32_t(tiles.size()) + 1);
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        const Tile& t = tiles[i];
+        GPUCameraData cd = camTemplate;
+        cd.tileOffsetX = t.x();
+        cd.tileOffsetY = t.y();
+        cd.tileW = t.z();
+        cd.tileH = t.w();
+        cd.currentSampleOffset = sampleOffset;
+        cd.dispatchSamples = samplesPerPixel;
+        vkCtx.setPathTraceCamera(uint32_t(i) + 1, cd);
     }
-
-
-    std::vector<float> zeros(pixFloats, 0.0f);
-    std::vector<float> seedPix, seedAd;
-    if (buffersPreSeeded) {
-        seedPix.resize(pixFloats);
-        seedAd.resize(pixFloats);
-        vkCtx.downloadFromBuffer(vkCtx.outBuffer, seedPix.data(), bufBytes);
-        vkCtx.downloadFromBuffer(vkCtx.adaptiveBuffer, seedAd.data(), bufBytes);
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        vkCtx.dispatchWavefront(tiles[i].z(), tiles[i].w(), maxBounces, samplesPerPixel, 0, uint32_t(i) + 1, false);
     }
-
-    static std::vector<double> speedEMA;
-    if (speedEMA.size() != nGPU) speedEMA.assign(nGPU, 0.0);
-    bool needCalib = false;
-    for (size_t g = 0; g < nGPU; ++g) needCalib |= (speedEMA[g] <= 0.0);
-    if (needCalib) {
-        int calibTarget = TILE_MAX;
-        for (size_t g = 0; g < nGPU; ++g) {
-            calibTarget = std::min(calibTarget, gpuFleet.ctx(g).tileTarget());
-        }
-        const std::vector<Tile> calibTiles = buildTiles(width, height, calibTarget);
-        const Tile& ct = calibTiles[calibTiles.size() / 2];
-        std::vector<std::thread> calib;
-        for (size_t g = 0; g < nGPU; ++g) {
-            calib.emplace_back([&, g] {
-                auto& ctx = gpuFleet.ctx(g);
-                GPUCameraData cd = camTemplate;
-                cd.tileOffsetX = ct.x();
-                cd.tileOffsetY = ct.y();
-                cd.tileW = ct.z();
-                cd.tileH = ct.w();
-                cd.currentSampleOffset = 1;
-                cd.dispatchSamples = 1;
-                ctx.updateCameraData(cd);
-                auto t0 = std::chrono::steady_clock::now();
-                ctx.dispatchWavefront(ct.z(), ct.w(), maxBounces, 1, 0);
-                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                speedEMA[g] = 1.0 / std::max(ms, 1e-3);
-            });
-        }
-        for (auto& t : calib) t.join();
-    }
-
-    double speedSum = 0.0;
-    for (size_t g = 0; g < nGPU; ++g) speedSum += speedEMA[g];
-    std::vector<int> counts(nGPU, 0);
-    int assigned = 0;
-    size_t fastest = 0;
-    for (size_t g = 0; g < nGPU; ++g) {
-        counts[g] = (int)std::floor(samplesPerPixel * speedEMA[g] / speedSum);
-        assigned += counts[g];
-        if (speedEMA[g] > speedEMA[fastest]) fastest = g;
-    }
-    counts[fastest] += samplesPerPixel - assigned;
-
-    for (size_t g = 0; g < nGPU; ++g) {
-        auto& ctx = gpuFleet.ctx(g);
-        const float* pix = (g == 0 && buffersPreSeeded) ? seedPix.data() : zeros.data();
-        const float* ad  = (g == 0 && buffersPreSeeded) ? seedAd.data()  : zeros.data();
-        ctx.uploadToBuffer(ctx.outBuffer, pix, bufBytes);
-        ctx.uploadToBuffer(ctx.adaptiveBuffer, ad, bufBytes);
-    }
-
-    std::vector<double> msSpent(nGPU, 0.0);
-    std::vector<std::thread> workers;
-    for (size_t g = 0; g < nGPU; ++g) {
-        int myStart = start, myCount = counts[g];
-        start += myCount;
-        if (myCount <= 0) continue;
-        workers.emplace_back([&, g, myStart, myCount] {
-            auto t0 = std::chrono::steady_clock::now();
-            const std::vector<Tile> myTiles = buildTiles(width, height, gpuFleet.ctx(g).tileTarget());
-            for (const auto& t : myTiles) {
-                GPUCameraData cd = camTemplate;
-                cd.tileOffsetX = t.x();
-                cd.tileOffsetY = t.y();
-                cd.tileW = t.z();
-                cd.tileH = t.w();
-                cd.currentSampleOffset = sampleOffset;
-                cd.dispatchSamples = myCount;
-                gpuFleet.ctx(g).updateCameraData(cd);
-                gpuFleet.ctx(g).dispatchWavefront(t.z(), t.w(), maxBounces, myCount, myStart);
-            }
-            msSpent[g] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        });
-    }
-    for (auto& w : workers) w.join();
-
-    for (size_t g = 0; g < nGPU; ++g) {
-        if (counts[g] > 0 && msSpent[g] > 0.0) {
-            double measured = double(counts[g]) / msSpent[g];
-            speedEMA[g] = 0.5 * speedEMA[g] + 0.5 * measured;
-        }
-    }
-
-    std::vector<float> merged(pixFloats, 0.0f), mergedAd(pixFloats, 0.0f), tmp(pixFloats);
-    for (size_t g = 0; g < nGPU; ++g) {
-        auto& ctx = gpuFleet.ctx(g);
-        if (g != 0 && counts[g] <= 0) continue;
-        const float* src = ctx.readbackOut(bufBytes);
-        for (size_t i = 0; i < pixFloats; ++i) merged[i] += src[i];
-
-        ctx.downloadFromBuffer(ctx.adaptiveBuffer, tmp.data(), bufBytes);
-        for (size_t i = 0; i < pixFloats; ++i) mergedAd[i] += tmp[i];
-    }
-    vkCtx.uploadToBuffer(vkCtx.outBuffer, merged.data(), bufBytes);
-    vkCtx.uploadToBuffer(vkCtx.adaptiveBuffer, mergedAd.data(), bufBytes);
 }
 
 template<typename T>
 static frame collectFinalOut(InFlightFrame& pending) {
     if (!pending.pending) return frame();
-    vkCtx.awaitPostSlot(pending.postSlot);
+    vkCtx.awaitSlot(pending.postSlot);
     pending.pending = false;
 
     frame outFrame(pending.width, pending.height, pending.colorformat);
     std::vector<float> colorBuffer(size_t(pending.width) * size_t(pending.height) * 3);
-    void* mappedData;
-    vkMapMemory(vkCtx.device, vkCtx.finalOutMem[pending.postSlot], 0, colorBuffer.size() * sizeof(float), 0, &mappedData);
-    memcpy(colorBuffer.data(), mappedData, colorBuffer.size() * sizeof(float));
-    vkUnmapMemory(vkCtx.device, vkCtx.finalOutMem[pending.postSlot]);
+    const GpuBuffer& finalOut = vkCtx.finalOutBuffer[pending.postSlot];
+    vkCtx.invalidateBuffer(finalOut);
+    memcpy(colorBuffer.data(), finalOut.mapped, colorBuffer.size() * sizeof(float));
 
     outFrame.setData(colorBuffer, frame::colormap::RGB);
     return outFrame;
@@ -325,6 +219,7 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& cam, int heigh
     TIME_FUNCTION;
     updateStreaming(cam);
     vkCtx.init();
+    vkCtx.beginFrame();
     int emissiveCount = 0;
     prepareBrickFrame(cam, emissiveCount);
     // distant bricks trace at coarser levels once a pixel covers two or more voxels
@@ -345,6 +240,7 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& cam, int heigh
     };
     size_t outSize = width * height * 5 * sizeof(float);
     vkCtx.updateCommonBuffers(outSize, camData);
+    vkCtx.updateCameraData(camData);
     vkCtx.updateSkyboxBuffer(skyData);
 
     InFlightFrame pending;
@@ -362,8 +258,8 @@ frame Octree<T>::endFastRenderFrameVulkan(InFlightFrame& pending) {
     TIME_FUNCTION;
     if (!pending.pending) return frame();
 
-    vkCtx.awaitFastFullFrame(pending.slot);
-    vkCtx.recordFastGpuTime(pending.slot);
+    vkCtx.awaitSlot(pending.slot);
+    vkCtx.collectGpuTimers();
     pending.pending = false;
 
     const int width = pending.width;
@@ -484,11 +380,9 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
                 frame::colormap colorformat, int samplesPerPixel, int maxBounces, bool globalIllumination,
                 bool useLod, int minSamplesPerPixel) {
     TIME_FUNCTION;
-    vkCtx.awaitPostPass();
-    vkCtx.awaitAllFastFrames();
+    vkCtx.init();
+    vkCtx.beginFrame();
     updateStreaming(cam);
-    // optimize();
-    gpuFleet.init();
     Vec3 globalMin, globalMax;
     int emissiveCount = 0;
     prepareWavefrontScene(globalMin, globalMax, emissiveCount);
@@ -522,17 +416,14 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
     fastCamData.tileOffsetX = 0;
     fastCamData.tileOffsetY = 0;
     vkCtx.updateCameraData(fastCamData);
-    for (size_t g = 0; g < gpuFleet.count(); ++g)
-        gpuFleet.ctx(g).setBrickLod(2.0f * tanHalfFov / float(height), useLod ? BRICK_LOD_LEVELS : 0u);
+    vkCtx.setBrickLod(2.0f * tanHalfFov / float(height), useLod ? BRICK_LOD_LEVELS : 0u);
     const uint32_t guideSlot = vkCtx.submitFastFullFrame(width, height, fastOutSize);
     const int minS = std::clamp(minSamplesPerPixel, 1, samplesPerPixel);
 
-    // Single GPU: the guide stays on the GPU and the sample plan is computed there.
-    // Several GPUs: the others need the plan too, so it is built on the CPU and uploaded.
-    const bool planOnGpu = gpuFleet.count() <= 1 && vkCtx.keepGuideOnGpu(fastOutSize);
+    const bool planOnGpu = vkCtx.keepGuideOnGpu(fastOutSize);
     std::vector<float> guide, adaptiveSeed, pixelSeed;
     if (!planOnGpu) {
-        vkCtx.awaitFastFullFrame(guideSlot);
+        vkCtx.awaitSlot(guideSlot);
         guide.resize(size_t(width) * size_t(height) * 5);
         const float* raw = vkCtx.readbackSlot(guideSlot);
         if (raw) memcpy(guide.data(), raw, fastOutSize);
@@ -548,8 +439,7 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
         SELL_LUT_WAVELENGTHS, SELL_LUT_SECONDARY
     };
 
-    size_t pixFloats = lowW * lowH * 5;
-    size_t pbrOutSize = pixFloats * sizeof(float);
+    const size_t pbrOutSize = size_t(lowW) * size_t(lowH) * 5 * sizeof(float);
 
     float wcCell = brickWorld_.voxelSize > 0.0f ? brickWorld_.voxelSize : 1.0f;
     pbrCamData.wcEnabled = globalIllumination ? 1 : 0;
@@ -576,35 +466,31 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
     pbrCamData.ddgiDepthRes = DDGI_DEPTH_RES;
     pbrCamData.ddgiDepthSharpness = DDGI_DEPTH_SHARPNESS;
 
-    for (size_t g = 0; g < gpuFleet.count(); ++g) {
-        auto& ctx = gpuFleet.ctx(g);
-        uploadFogVolumes(ctx, pbrCamData, fogVolumes_);
-        ctx.updateCommonBuffers(pbrOutSize, pbrCamData);
-        if (g > 0) ctx.updateSkyboxBuffer(skyData);
-        if (!planOnGpu) {
-            ctx.uploadToBuffer(ctx.adaptiveBuffer, adaptiveSeed.data(), adaptiveSeed.size() * sizeof(float));
-            ctx.uploadToBuffer(ctx.outBuffer, pixelSeed.data(), pixelSeed.size() * sizeof(float));
-        }
-    }
-    if (planOnGpu) vkCtx.planSamplesOnGpu(width, height, lowW, lowH, samplesPerPixel, minS);
+    vkCtx.collectGpuTimers();
+    uploadFogVolumes(vkCtx, pbrCamData, fogVolumes_);
+    vkCtx.updateCommonBuffers(pbrOutSize, pbrCamData);
+    vkCtx.setPathTraceCamera(0, pbrCamData);
 
-    if (globalIllumination) {
-        vkCtx.ensureWorldCache(WC_CAPACITY);
-        vkCtx.ensureReservoirs(WC_CAPACITY);
-        vkCtx.ensureDDGIBuffers(uint32_t(DDGI_PROBES_X * DDGI_PROBES_Y * DDGI_PROBES_Z));
-        vkCtx.writeWavefrontDescriptors();
-        vkCtx.dispatchDDGIUpdate(uint32_t(DDGI_PROBES_X * DDGI_PROBES_Y * DDGI_PROBES_Z));
+    vkCtx.ensureReservoirs(WC_CAPACITY);
+    vkCtx.ensureWorldCache(WC_CAPACITY);
+    vkCtx.ensureDDGIBuffers(uint32_t(DDGI_PROBES_X * DDGI_PROBES_Y * DDGI_PROBES_Z));
+    vkCtx.writeWavefrontDescriptors();
+    if (globalIllumination) vkCtx.dispatchDDGIUpdate(uint32_t(DDGI_PROBES_X * DDGI_PROBES_Y * DDGI_PROBES_Z));
+    if (planOnGpu) {
+        vkCtx.planSamplesOnGpu(width, height, lowW, lowH, samplesPerPixel, minS);
+    } else {
+        vkCtx.uploadToBuffer(vkCtx.adaptiveBuffer, adaptiveSeed.data(), adaptiveSeed.size() * sizeof(float));
+        vkCtx.uploadToBuffer(vkCtx.outBuffer, pixelSeed.data(), pixelSeed.size() * sizeof(float));
     }
 
-    runWavefrontTilesMultiGPU(lowW, lowH, pbrCamData, samplesPerPixel, maxBounces, 1, pixFloats, pbrOutSize, true);
+    runWavefrontTiles(lowW, lowH, pbrCamData, samplesPerPixel, maxBounces, 1);
 
     if (!vkCtx.svgfEnabled || !vkCtx.submitSVGF(lowW, lowH, samplesPerPixel, pbrCamData, false)) {
         vkCtx.dispatchSmoothPasses(lowW, lowH, samplesPerPixel, 2, false);
     }
     vkCtx.ensureLowResBuffer(pbrOutSize);
-    vkCtx.copyBuffer(vkCtx.device, vkCtx.outBuffer, vkCtx.lowResOutBuffer, pbrOutSize);
+    vkCtx.recordCopy(vkCtx.outBuffer, vkCtx.lowResOutBuffer, pbrOutSize);
 
-    vkCtx.updateCommonBuffers(fastOutSize, fastCamData);
     if (planOnGpu) vkCtx.restoreGuideFromGpu(fastOutSize);
     else vkCtx.uploadToBuffer(vkCtx.outBuffer, guide.data(), fastOutSize);
 
@@ -616,7 +502,7 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
     pending.outSize = fastOutSize;
     pending.colorformat = colorformat;
     pending.pending = true;
-    pending.postSlot = vkCtx.lastPostSlot;
+    pending.postSlot = vkCtx.frameSlot;
     return pending;
 }
 
@@ -660,11 +546,7 @@ void Octree<T>::rebuildBricks(float voxelSize) {
     brickGpu_ = brickFlatten(brickWorld_);
     markReusablePalette(brickGpu_);
     vkCtx.init();
-    if (gpuFleet.count() > 0) {
-        for (size_t g = 0; g < gpuFleet.count(); ++g) gpuFleet.ctx(g).uploadBricksFull(brickGpu_);
-    } else {
-        vkCtx.uploadBricksFull(brickGpu_);
-    }
+    vkCtx.uploadBricksFull(brickGpu_);
     for (auto& kv : brickWorld_.objects) {
         for (auto& b : kv.second.bricks) b.dirty = false;
     }
@@ -716,22 +598,8 @@ void Octree<T>::ensureBricksUploaded(Vec3& boundsMin, Vec3& boundsMax) {
     } else {
         brickUploadTouched_ = brickFlattenDirty(brickWorld_, brickGpu_);
         if (!brickUploadTouched_.empty()) {
-            if (gpuFleet.count() > 0) {
-                for (size_t g = 0; g < gpuFleet.count(); ++g) {
-                    gpuFleet.ctx(g).uploadBricksDirty(brickGpu_, brickUploadTouched_);
-                }
-            } else {
-                vkCtx.uploadBricksDirty(brickGpu_, brickUploadTouched_);
-            }
+            vkCtx.uploadBricksDirty(brickGpu_, brickUploadTouched_);
             rebuildBrickLights();
-        }
-    }
-    // A GPU that joined the fleet after the bricks were first uploaded (the fast paths only
-    // touch vkCtx) has no brick world yet; give it the full copy.
-    for (size_t g = 0; g < gpuFleet.count(); ++g) {
-        auto& ctx = gpuFleet.ctx(g);
-        if (ctx.brickCount != brickGpu_.headers.size() || !ctx.brickAsValid) {
-            ctx.uploadBricksFull(brickGpu_);
         }
     }
 
@@ -750,24 +618,7 @@ void Octree<T>::ensureBricksUploaded(Vec3& boundsMin, Vec3& boundsMax) {
 template<typename T>
 void Octree<T>::prepareBrickFrame(const Camera& cam, int& emissiveCount) {
     Vec3 boundsMin, boundsMax;
-    ensureBricksUploaded(boundsMin, boundsMax);
-
-    const std::vector<GPUMaterial>* gpuMaterials = nullptr;
-    const std::vector<float>* sellLUT = nullptr;
-    size_t sellRows = 0;
-    renderMaterials_.retrieveGPUMaterials(buildGPUMaterialCache, gpuMaterials, sellLUT, sellRows);
-    vkCtx.updateMaterialBuffer(*gpuMaterials);
-    vkCtx.updateSellmeierBuffer(*sellLUT, SELL_LUT_WAVELENGTHS, sellRows);
-
-    // the shader indexes these buffers unconditionally, so keep one dummy entry when empty
-    emissiveCount = (int)brickLightIndices_.size();
-    std::vector<GPURenderData> lightPoints = brickLightPoints_;
-    std::vector<uint32_t> lightIndices = brickLightIndices_;
-    if (lightPoints.empty()) lightPoints.push_back(GPURenderData{});
-    if (lightIndices.empty()) lightIndices.push_back(0);
-    vkCtx.updateEmissiveProxyBuffer(lightPoints);
-    vkCtx.updateLightBuffer(lightIndices);
-
+    prepareWavefrontScene(boundsMin, boundsMax, emissiveCount);
     updateBrickRadianceVolume(cam, boundsMin, boundsMax);
 }
 
@@ -781,24 +632,18 @@ bool Octree<T>::prepareWavefrontScene(Vec3& boundsMin, Vec3& boundsMax, int& emi
     const std::vector<float>* sellLUT = nullptr;
     size_t sellRows = 0;
     renderMaterials_.retrieveGPUMaterials(buildGPUMaterialCache, gpuMaterials, sellLUT, sellRows);
+    vkCtx.updateMaterialBuffer(*gpuMaterials);
+    vkCtx.updateSellmeierBuffer(*sellLUT, SELL_LUT_WAVELENGTHS, sellRows);
 
-    // the shaders index these buffers unconditionally, so keep one dummy entry when empty
+    // the shaders index these buffers unconditionally, so keep one dummy entry when empty;
+    // unchanged contents are not uploaded again
     emissiveCount = (int)brickLightIndices_.size();
     std::vector<GPURenderData> lightPoints = brickLightPoints_;
     std::vector<uint32_t> lightIndices = brickLightIndices_;
     if (lightPoints.empty()) lightPoints.push_back(GPURenderData{});
     if (lightIndices.empty()) lightIndices.push_back(0);
-
-    for (size_t g = 0; g < gpuFleet.count(); ++g) {
-        auto& ctx = gpuFleet.ctx(g);
-        ctx.updateMaterialBuffer(*gpuMaterials);
-        ctx.updateSellmeierBuffer(*sellLUT, SELL_LUT_WAVELENGTHS, sellRows);
-        if (sceneChanged || !ctx.pbrPointsResident) {
-            ctx.updateEmissiveProxyBuffer(lightPoints);
-            ctx.updateLightBuffer(lightIndices);
-            ctx.pbrPointsResident = true;
-        }
-    }
+    vkCtx.updateEmissiveProxyBuffer(lightPoints);
+    vkCtx.updateLightBuffer(lightIndices);
     return sceneChanged;
 }
 

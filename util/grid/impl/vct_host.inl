@@ -7,27 +7,17 @@ std::vector<VkImageView> vctMipViews;
 VkSampler      vctSampler    = VK_NULL_HANDLE;
 uint32_t       vctMipLevels  = 1;
 
-VkBuffer       vctParamBuf   = VK_NULL_HANDLE;
-VkDeviceMemory vctParamMem   = VK_NULL_HANDLE;
-VCTParams      vctParams{};
+GpuBuffer vctParamBuf;
+VCTParams vctParams{};
 
-VkShaderModule       vctBrickVoxShader   = VK_NULL_HANDLE;
-VkDescriptorSetLayout vctBrickVoxLayout  = VK_NULL_HANDLE;
-VkPipelineLayout     vctBrickVoxPipeLayout = VK_NULL_HANDLE;
-VkPipeline           vctBrickVoxPipe     = VK_NULL_HANDLE;
-VkDescriptorSet      vctBrickVoxSet      = VK_NULL_HANDLE;
-
-VkShaderModule       vctClearShader   = VK_NULL_HANDLE;
-VkDescriptorSetLayout vctClearLayout  = VK_NULL_HANDLE;
-VkPipelineLayout     vctClearPipeLayout = VK_NULL_HANDLE;
-VkPipeline           vctClearPipe     = VK_NULL_HANDLE;
-VkDescriptorSet      vctClearSet      = VK_NULL_HANDLE;
+ComputeLayout vctBrickVoxLayout;
+VkPipeline vctBrickVoxPipe = VK_NULL_HANDLE;
+ComputeLayout vctClearLayout;
+VkPipeline vctClearPipe = VK_NULL_HANDLE;
 
 ///@brief Bricks to voxelize this build (full build: every brick); one per frame slot so a
 ///       frame still in flight never sees the next frame's list
-VkBuffer       vctBrickListBuf[FRAME_SLOTS] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-VkDeviceMemory vctBrickListMem[FRAME_SLOTS] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-uint32_t       vctBrickListCap[FRAME_SLOTS] = {0, 0};
+GpuBuffer vctBrickListBuf[FRAME_SLOTS];
 
 ///@brief The volume currently on the GPU: valid contents, and the bounds they were built for
 bool vctHasContents = false;
@@ -44,10 +34,9 @@ struct VCTPending {
     std::vector<uint32_t> list;
 } vctPending;
 
-VkShaderModule       vctMipShader   = VK_NULL_HANDLE;
-VkDescriptorSetLayout vctMipLayout  = VK_NULL_HANDLE;
-VkPipelineLayout     vctMipPipeLayout = VK_NULL_HANDLE;
-VkPipeline           vctMipPipe     = VK_NULL_HANDLE;
+ComputeLayout vctMipLayout;
+VkPipeline vctMipPipe = VK_NULL_HANDLE;
+///@brief One set per mip step (level i to i + 1); vctMipLayout.sets[0] is unused
 std::vector<VkDescriptorSet> vctMipSets;
 
 void vctCreateImage() {
@@ -110,186 +99,35 @@ void vctCreateImage() {
 void vctInit() {
     vctCreateImage();
 
-    createBuffer(device, primaryDevice, sizeof(VCTParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                 vctParamBuf, vctParamMem);
+    uploadDeviceLocal(vctParamBuf, &vctParams, sizeof(VCTParams), sizeof(VCTParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
 
-    {
-        VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
-        vkCreateDescriptorSetLayout(device, &li, nullptr, &vctClearLayout);
+    const VkDescriptorType IMAGE = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    vctClearLayout = makeComputeLayout(1, IMAGE, {}, sizeof(VCTRegionPush), false);
+    vctClearPipe = makeComputePipeline(vctClearLayout, "./bin/vct_clear_region.spv");
 
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VCTRegionPush)};
-        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pl.setLayoutCount = 1;
-        pl.pSetLayouts = &vctClearLayout;
-        pl.pushConstantRangeCount = 1;
-        pl.pPushConstantRanges = &pcr;
-        vkCreatePipelineLayout(device, &pl, nullptr, &vctClearPipeLayout);
+    // brick voxelizer: 0 headers, 1 mat words, 2 occupancy, 3 palette, 4 materials,
+    // 5 volume image, 6 VCT params, 7 brick params, 8 brick index list
+    vctBrickVoxLayout = makeComputeLayout(9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                          {{5, IMAGE}, {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
+                                           {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}, sizeof(uint32_t));
+    vctBrickVoxPipe = makeComputePipeline(vctBrickVoxLayout, "./bin/vct_voxelize_brick.spv");
 
-        vctClearShader = createShaderModule(device, "./bin/vct_clear_region.spv");
-        if (vctClearShader) {
-            VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-            ci.stage.pName = "main";
-            ci.stage.module = vctClearShader;
-            ci.layout = vctClearPipeLayout;
-            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &vctClearPipe);
-        }
+    vctMipLayout = makeComputeLayout(2, IMAGE, {}, sizeof(VCTMipPush), false);
+    vctMipPipe = makeComputePipeline(vctMipLayout, "./bin/vct_mip.spv");
 
-        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = descriptorPool;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &vctClearLayout;
-        vkAllocateDescriptorSets(device, &ai, &vctClearSet);
+    vctMipSets.resize(vctMipLevels > 0 ? vctMipLevels - 1 : 0);
+    for (size_t i = 0; i < vctMipSets.size(); ++i) {
+        vctMipSets[i] = allocateDescriptorSet(vctMipLayout.setLayout);
+        writeSet(vctMipLayout, vctMipSets[i], {
+            {0, VkDescriptorImageInfo{VK_NULL_HANDLE, vctMipViews[i], VK_IMAGE_LAYOUT_GENERAL}},
+            {1, VkDescriptorImageInfo{VK_NULL_HANDLE, vctMipViews[i + 1], VK_IMAGE_LAYOUT_GENERAL}}
+        });
     }
-
-    {
-        // brick voxelizer: 0 headers, 1 mat words, 2 occupancy, 3 palette, 4 materials,
-        // 5 volume image, 6 VCT params, 7 brick params, 8 brick index list
-        VkDescriptorSetLayoutBinding b[9]{};
-        for (uint32_t i = 0; i < 5; ++i) {
-            b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        }
-        b[5] = {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[6] = {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[7] = {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[8] = {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 9, b};
-        vkCreateDescriptorSetLayout(device, &li, nullptr, &vctBrickVoxLayout);
-
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t)};
-        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pl.setLayoutCount = 1;
-        pl.pSetLayouts = &vctBrickVoxLayout;
-        pl.pushConstantRangeCount = 1;
-        pl.pPushConstantRanges = &pcr;
-        vkCreatePipelineLayout(device, &pl, nullptr, &vctBrickVoxPipeLayout);
-
-        vctBrickVoxShader = createShaderModule(device, "./bin/vct_voxelize_brick.spv");
-        if (vctBrickVoxShader) {
-            VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-            ci.stage.pName = "main";
-            ci.stage.module = vctBrickVoxShader;
-            ci.layout = vctBrickVoxPipeLayout;
-            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &vctBrickVoxPipe);
-        }
-
-        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = descriptorPool;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &vctBrickVoxLayout;
-        if (vkAllocateDescriptorSets(device, &ai, &vctBrickVoxSet) != VK_SUCCESS) {
-            std::cerr << "[vct] failed to allocate the brick voxelizer descriptor set" << std::endl;
-            vctBrickVoxSet = VK_NULL_HANDLE;
-        }
-    }
-
-    {
-        VkDescriptorSetLayoutBinding b[2]{};
-        b[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b};
-        vkCreateDescriptorSetLayout(device, &li, nullptr, &vctMipLayout);
-
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VCTMipPush)};
-        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pl.setLayoutCount = 1;
-        pl.pSetLayouts = &vctMipLayout;
-        pl.pushConstantRangeCount = 1;
-        pl.pPushConstantRanges = &pcr;
-        vkCreatePipelineLayout(device, &pl, nullptr, &vctMipPipeLayout);
-
-        vctMipShader = createShaderModule(device, "./bin/vct_mip.spv");
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.pName = "main";
-        ci.stage.module = vctMipShader;
-        ci.layout = vctMipPipeLayout;
-        vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &vctMipPipe);
-
-        vctMipSets.resize(vctMipLevels > 0 ? vctMipLevels - 1 : 0);
-        for (size_t i = 0; i < vctMipSets.size(); ++i) {
-            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            ai.descriptorPool = descriptorPool;
-            ai.descriptorSetCount = 1;
-            ai.pSetLayouts = &vctMipLayout;
-            vkAllocateDescriptorSets(device, &ai, &vctMipSets[i]);
-
-            VkDescriptorImageInfo srcI{VK_NULL_HANDLE, vctMipViews[i],   VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo dstI{VK_NULL_HANDLE, vctMipViews[i+1], VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet w[2]{};
-            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w[0].dstSet = vctMipSets[i];
-            w[0].dstBinding = 0;
-            w[0].descriptorCount = 1;
-            w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            w[0].pImageInfo = &srcI;
-            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w[1].dstSet = vctMipSets[i];
-            w[1].dstBinding = 1;
-            w[1].descriptorCount = 1;
-            w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            w[1].pImageInfo = &dstI;
-            vkUpdateDescriptorSets(device, 2, w, 0, nullptr);
-        }
-    }
-
-    {
-        VkDescriptorImageInfo imgI{VK_NULL_HANDLE, vctMipViews[0], VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = vctClearSet;
-        w.dstBinding = 0;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        w.pImageInfo = &imgI;
-        vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
-    }
-
-    {
-        VkDescriptorImageInfo imgI{VK_NULL_HANDLE, vctMipViews[0], VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorBufferInfo uboI{vctParamBuf, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet w[2]{};
-        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w[0].dstSet = vctBrickVoxSet;
-        w[0].dstBinding = 5;
-        w[0].descriptorCount = 1;
-        w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        w[0].pImageInfo = &imgI;
-        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w[1].dstSet = vctBrickVoxSet;
-        w[1].dstBinding = 6;
-        w[1].descriptorCount = 1;
-        w[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        w[1].pBufferInfo = &uboI;
-        vkUpdateDescriptorSets(device, 2, w, 0, nullptr);
-    }
+    const VkDescriptorImageInfo level0{VK_NULL_HANDLE, vctMipViews[0], VK_IMAGE_LAYOUT_GENERAL};
+    writeSet(vctClearLayout, vctClearLayout.sets[0], {{0, level0}});
+    for (VkDescriptorSet set : vctBrickVoxLayout.sets) writeSet(vctBrickVoxLayout, set, {{5, level0}, {6, vctParamBuf}});
 
     vctReady = true;
-}
-
-void vctWriteFastDescriptors() {
-    if (!vctReady) return;
-    VkDescriptorImageInfo si{vctSampler, vctSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorBufferInfo bi{vctParamBuf, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet w[2]{};
-    w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w[0].dstSet = fastDescSet;
-    w[0].dstBinding = 9;
-    w[0].descriptorCount = 1;
-    w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w[0].pImageInfo = &si;
-    w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w[1].dstSet = fastDescSet;
-    w[1].dstBinding = 10;
-    w[1].descriptorCount = 1;
-    w[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    w[1].pBufferInfo = &bi;
-    vkUpdateDescriptorSets(device, 2, w, 0, nullptr);
 }
 
 void vctImageBarrier(VkCommandBuffer cmd, VkImageLayout oldL, VkImageLayout newL,
@@ -318,18 +156,8 @@ void vctCellRange(const Vec3& lo, const Vec3& hi, Eigen::Vector3i& cmin, Eigen::
 
 void vctUploadBrickList(uint32_t slot, const std::vector<uint32_t>& list) {
     const VkDeviceSize bytes = std::max<VkDeviceSize>(list.size() * sizeof(uint32_t), sizeof(uint32_t));
-    if (bytes > vctBrickListCap[slot]) {
-        destroyBuffer(device, vctBrickListBuf[slot], vctBrickListMem[slot]);
-        createBuffer(device, primaryDevice, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                     vctBrickListBuf[slot], vctBrickListMem[slot]);
-        vctBrickListCap[slot] = uint32_t(bytes);
-    }
-    if (list.empty()) return;
-    void* p;
-    vkMapMemory(device, vctBrickListMem[slot], 0, bytes, 0, &p);
-    memcpy(p, list.data(), list.size() * sizeof(uint32_t));
-    vkUnmapMemory(device, vctBrickListMem[slot]);
+    ensureBuffer(vctBrickListBuf[slot], bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, GpuMemory::Host);
+    if (!list.empty()) writeMapped(vctBrickListBuf[slot], list.data(), list.size() * sizeof(uint32_t));
 }
 
 ///@brief Queues a radiance volume update for a cubic region of the world
@@ -342,7 +170,7 @@ void vctUploadBrickList(uint32_t slot, const std::vector<uint32_t>& list) {
 void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
                           const BrickGPUData& bricks, bool bricksRebuilt, const std::vector<uint32_t>& dirtyBricks) {
     if (!vctReady) return;
-    if (!vctBrickVoxPipe || !vctBrickVoxSet || !vctClearPipe || brickCount == 0) enabled = false;
+    if (!vctBrickVoxPipe || !vctBrickVoxLayout.sets[0] || !vctClearPipe || brickCount == 0) enabled = false;
 
     side = std::max(side, 1e-3f);
     const Vec3 vmin = volMin;
@@ -360,10 +188,7 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
     vctParams.lightDir = Vec3(0.0f, 0.0f, 1.0f);
     vctParams.enabled = enabled ? 1.0f : 0.0f;
 
-    void* pdata;
-    vkMapMemory(device, vctParamMem, 0, sizeof(VCTParams), 0, &pdata);
-    memcpy(pdata, &vctParams, sizeof(VCTParams));
-    vkUnmapMemory(device, vctParamMem);
+    uploadDeviceLocal(vctParamBuf, &vctParams, sizeof(VCTParams), sizeof(VCTParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
 
     if (!enabled) return;
 
@@ -419,35 +244,18 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
 }
 
 void vctWriteBrickVoxDescriptors(uint32_t slot) {
-    const VkBuffer buffers[5] = {
-        brickHeaders.buffer, brickMats.buffer, brickOccs.buffer, brickPalette.buffer, materialBuffer,
-    };
-    VkDescriptorBufferInfo infos[7]{};
-    VkWriteDescriptorSet w[7]{};
-    for (uint32_t i = 0; i < 5; ++i) {
-        infos[i] = {buffers[i], 0, VK_WHOLE_SIZE};
-        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w[i].dstSet = vctBrickVoxSet;
-        w[i].dstBinding = i;
-        w[i].descriptorCount = 1;
-        w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        w[i].pBufferInfo = &infos[i];
-    }
-    infos[5] = {brickParamBuffer, 0, VK_WHOLE_SIZE};
-    w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w[5].dstSet = vctBrickVoxSet;
-    w[5].dstBinding = 7;
-    w[5].descriptorCount = 1;
-    w[5].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    w[5].pBufferInfo = &infos[5];
-    infos[6] = {vctBrickListBuf[slot], 0, VK_WHOLE_SIZE};
-    w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w[6].dstSet = vctBrickVoxSet;
-    w[6].dstBinding = 8;
-    w[6].descriptorCount = 1;
-    w[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    w[6].pBufferInfo = &infos[6];
-    vkUpdateDescriptorSets(device, 7, w, 0, nullptr);
+    writeSet(vctBrickVoxLayout, frameSet(vctBrickVoxLayout), {
+        {0, brickHeaders}, {1, brickMats}, {2, brickOccs}, {3, brickPalette}, {4, materialBuffer},
+        {7, brickParamBuffer}, {8, vctBrickListBuf[slot]}
+    });
+}
+
+///@brief Host side of the queued volume update: uploads the slot's brick list and points the
+///       voxelizer at it. Call before recording starts, since growing the list buffer submits.
+void vctPreparePending(uint32_t slot) {
+    if (!vctPending.active) return;
+    vctUploadBrickList(slot, vctPending.list);
+    vctWriteBrickVoxDescriptors(slot);
 }
 
 ///@brief Record the queued volume update into the frame slot's command buffer, before the
@@ -455,8 +263,6 @@ void vctWriteBrickVoxDescriptors(uint32_t slot) {
 void vctRecordPending(VkCommandBuffer cmd, uint32_t slot) {
     if (!vctPending.active) return;
     vctPending.active = false;
-    vctUploadBrickList(slot, vctPending.list);
-    vctWriteBrickVoxDescriptors(slot);
     const uint32_t listCount = uint32_t(vctPending.list.size());
 
     const VkImageLayout from = vctHasContents ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
@@ -477,8 +283,8 @@ void vctRecordPending(VkCommandBuffer cmd, uint32_t slot) {
         VCTRegionPush pc{{regionMin.x(), regionMin.y(), regionMin.z()}, 0,
                          {regionSize.x(), regionSize.y(), regionSize.z()}, 0};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctClearPipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctClearPipeLayout, 0, 1, &vctClearSet, 0, nullptr);
-        vkCmdPushConstants(cmd, vctClearPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctClearLayout.layout, 0, 1, &vctClearLayout.sets[0], 0, nullptr);
+        vkCmdPushConstants(cmd, vctClearLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, (regionSize.x() + 3) / 4, (regionSize.y() + 3) / 4, (regionSize.z() + 3) / 4);
     }
 
@@ -489,8 +295,8 @@ void vctRecordPending(VkCommandBuffer cmd, uint32_t slot) {
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctBrickVoxPipe);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctBrickVoxPipeLayout, 0, 1, &vctBrickVoxSet, 0, nullptr);
-    vkCmdPushConstants(cmd, vctBrickVoxPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t), &listCount);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctBrickVoxLayout.layout, 0, 1, &frameSet(vctBrickVoxLayout), 0, nullptr);
+    vkCmdPushConstants(cmd, vctBrickVoxLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t), &listCount);
     const uint32_t threads = listCount * BRICK_VOXELS;
     vkCmdDispatch(cmd, (threads + 63) / 64, 1, 1);
 
@@ -510,8 +316,8 @@ void vctRecordPending(VkCommandBuffer cmd, uint32_t slot) {
         Eigen::Vector3i size = hi - lo + Eigen::Vector3i::Ones();
         VCTMipPush pc{{int(dstRes), int(dstRes), int(dstRes)}, 0, {lo.x(), lo.y(), lo.z()}, 0};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctMipPipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctMipPipeLayout, 0, 1, &vctMipSets[i], 0, nullptr);
-        vkCmdPushConstants(cmd, vctMipPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VCTMipPush), &pc);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctMipLayout.layout, 0, 1, &vctMipSets[i], 0, nullptr);
+        vkCmdPushConstants(cmd, vctMipLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VCTMipPush), &pc);
         vkCmdDispatch(cmd, (size.x() + 3) / 4, (size.y() + 3) / 4, (size.z() + 3) / 4);
         res = dstRes;
     }

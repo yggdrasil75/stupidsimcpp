@@ -5,57 +5,37 @@ struct alignas(16) GPUBrickParams {
     uint32_t lodMaxLevel = 0;
 };
 
-///@brief A device-local buffer that grows on demand
-struct BrickBuffer {
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    uint32_t capacity = 0;
-};
-
-BrickBuffer brickHeaders;
-BrickBuffer brickMats;
-BrickBuffer brickOccs;
-BrickBuffer brickPalette;
-BrickBuffer brickAabbs;
-VkBuffer brickParamBuffer = VK_NULL_HANDLE;
-VkDeviceMemory brickParamMemory = VK_NULL_HANDLE;
+GpuBuffer brickHeaders;
+GpuBuffer brickMats;
+GpuBuffer brickOccs;
+GpuBuffer brickPalette;
+GpuBuffer brickAabbs;
+GpuBuffer brickParamBuffer;
 uint32_t brickCount = 0;
 
 // acceleration structures, separate from the per-voxel ones so both paths coexist
 VkAccelerationStructureKHR brickBlas = VK_NULL_HANDLE;
 VkAccelerationStructureKHR brickTlas = VK_NULL_HANDLE;
-BrickBuffer brickBlasStorage;
-BrickBuffer brickTlasStorage;
-BrickBuffer brickScratch;
-VkBuffer brickInstanceBuffer = VK_NULL_HANDLE;
-VkDeviceMemory brickInstanceMemory = VK_NULL_HANDLE;
+GpuBuffer brickBlasStorage;
+GpuBuffer brickTlasStorage;
+GpuBuffer brickScratch;
+GpuBuffer brickInstanceBuffer;
 bool brickAsValid = false;
 uint32_t brickAsPrimCount = 0;
 
 bool brickInitialized = false;
 
-void destroyBrickBuffer(BrickBuffer& b) {
-    if (!b.buffer) return;
-    vkDestroyBuffer(device, b.buffer, nullptr);
-    vkFreeMemory(device, b.memory, nullptr);
-    b.buffer = VK_NULL_HANDLE;
-    b.memory = VK_NULL_HANDLE;
-    b.capacity = 0;
-}
-
-///@brief Ensure `b` holds at least `bytes`. Reallocation invalidates the AS and descriptors.
-void ensureBrickBuffer(BrickBuffer& b, VkDeviceSize bytes, VkBufferUsageFlags usage, bool withAddress) {
+///@brief Ensure `b` holds at least `bytes`, growing by half again so a world that grows a little
+///       each frame does not reallocate (and wait) every frame. Reallocation invalidates the AS.
+void ensureBrickBuffer(GpuBuffer& b, VkDeviceSize bytes, VkBufferUsageFlags usage, bool withAddress) {
+    usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (withAddress) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     bytes = std::max<VkDeviceSize>(bytes, 256);
     if (b.buffer && bytes <= b.capacity) return;
-    destroyBrickBuffer(b);
-    usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (withAddress) {
-        createBufferWithAddress(device, bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, b.buffer, b.memory);
-    } else {
-        createBuffer(device, primaryDevice, bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, b.buffer, b.memory);
+    if (ensureBuffer(b, bytes + bytes / 2, usage)) {
+        brickAsValid = false;
+        wfDescStale = true;
     }
-    b.capacity = static_cast<uint32_t>(bytes);
-    brickAsValid = false;
 }
 
 ///@brief One region copy into a device buffer through a temporary staging buffer
@@ -66,46 +46,38 @@ struct BrickCopy {
     VkDeviceSize size;
 };
 
-///@brief Upload several regions in one staging buffer and one submit
+///@brief Records the copy of several regions through one staging buffer, in queue order
+///       (frames still running keep reading the old contents); the staging buffer is freed
+///       once the copy has run
 void uploadBrickRegions(const std::vector<BrickCopy>& copies) {
     VkDeviceSize total = 0;
     for (const BrickCopy& c : copies) total += c.size;
     if (total == 0) return;
 
-    VkBuffer staging;
-    VkDeviceMemory stagingMemory;
-    createBuffer(device, primaryDevice, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                 staging, stagingMemory);
-
-    uint8_t* mapped = nullptr;
-    vkMapMemory(device, stagingMemory, 0, total, 0, reinterpret_cast<void**>(&mapped));
+    VkCommandBuffer cmd = rec();   // before stage(): starting a recording never submits
+    const StagingSlice src = stage(total);
     std::vector<VkBufferCopy> regions(copies.size());
     VkDeviceSize offset = 0;
     for (size_t i = 0; i < copies.size(); ++i) {
-        memcpy(mapped + offset, copies[i].src, copies[i].size);
-        regions[i] = VkBufferCopy{offset, copies[i].dstOffset, copies[i].size};
+        memcpy(src.data + offset, copies[i].src, copies[i].size);
+        regions[i] = VkBufferCopy{src.offset + offset, copies[i].dstOffset, copies[i].size};
         offset += copies[i].size;
     }
-    vkUnmapMemory(device, stagingMemory);
 
-    executeSingleTimeCommands([&](VkCommandBuffer cmd) {
-        for (size_t i = 0; i < copies.size(); ++i) {
-            vkCmdCopyBuffer(cmd, staging, copies[i].dst, 1, &regions[i]);
-        }
-    });
-    vkDestroyBuffer(device, staging, nullptr);
-    vkFreeMemory(device, stagingMemory, nullptr);
+    const int timer = gpuTimerBegin(cmd);
+    passBarrier(cmd);
+    for (size_t i = 0; i < copies.size(); ++i) {
+        vkCmdCopyBuffer(cmd, src.buffer, copies[i].dst, 1, &regions[i]);
+    }
+    gpuTimerEnd(cmd, timer, "brick upload");
 }
 
 GPUBrickParams brickParams;
 
+///@brief Sends brickParams to the GPU in queue order
 void writeBrickParams() {
-    if (!brickParamMemory) return;
-    void* mapped;
-    vkMapMemory(device, brickParamMemory, 0, sizeof(brickParams), 0, &mapped);
-    memcpy(mapped, &brickParams, sizeof(brickParams));
-    vkUnmapMemory(device, brickParamMemory);
+    uploadDeviceLocal(brickParamBuffer, &brickParams, sizeof(brickParams), sizeof(brickParams),
+                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
 }
 
 ///@brief Sets how far away bricks switch to their coarser levels
@@ -121,9 +93,7 @@ void setBrickLod(float pixelAngle, uint32_t maxLevel) {
 
 void initBrickBuffers() {
     if (brickInitialized) return;
-    createBuffer(device, primaryDevice, sizeof(GPUBrickParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                 brickParamBuffer, brickParamMemory);
+    writeBrickParams();
     brickInitialized = true;
 }
 
@@ -184,15 +154,18 @@ void uploadBricksDirty(const BrickGPUData& g, const std::vector<uint32_t>& touch
 }
 
 void createBrickAccelerationStructure(VkAccelerationStructureTypeKHR type, VkDeviceSize size,
-                                      BrickBuffer& storage, VkAccelerationStructureKHR& as) {
+                                      GpuBuffer& storage, VkAccelerationStructureKHR& as) {
+    // an existing structure that is big enough is rebuilt in place, in queue order
+    if (as && size <= storage.capacity) return;
     if (as) {
+        finish();   // recorded or running work may still trace it
         pfn_vkDestroyAccelerationStructureKHR(device, as, nullptr);
         as = VK_NULL_HANDLE;
+        wfDescStale = true;
     }
-    destroyBrickBuffer(storage);
-    createBufferWithAddress(device, size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, storage.buffer, storage.memory);
-    storage.capacity = static_cast<uint32_t>(size);
+    destroyBuffer(storage);
+    size += size / 2;   // room to grow without recreating
+    ensureBuffer(storage, size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
 
     VkAccelerationStructureCreateInfoKHR createInfo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
     createInfo.buffer = storage.buffer;
@@ -235,16 +208,9 @@ void buildBrickAccelerationStructures(uint32_t numPrimitives) {
     instance.mask = 0xFF;
     instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
     instance.accelerationStructureReference = pfn_vkGetAccelerationStructureDeviceAddressKHR(device, &blasAddrInfo);
-    if (!brickInstanceBuffer) {
-        createBufferWithAddress(device, sizeof(instance),
-                                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                brickInstanceBuffer, brickInstanceMemory);
-    }
-    void* mapped;
-    vkMapMemory(device, brickInstanceMemory, 0, sizeof(instance), 0, &mapped);
-    memcpy(mapped, &instance, sizeof(instance));
-    vkUnmapMemory(device, brickInstanceMemory);
+    uploadDeviceLocal(brickInstanceBuffer, &instance, sizeof(instance), sizeof(instance),
+                      VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                      true);
 
     VkAccelerationStructureGeometryKHR tlasGeom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
     tlasGeom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
@@ -270,7 +236,10 @@ void buildBrickAccelerationStructures(uint32_t numPrimitives) {
     ensureBrickBuffer(brickScratch, scratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     VkDeviceAddress scratchAddress = getBufferDeviceAddress(brickScratch.buffer);
 
-    executeSingleTimeCommands([&](VkCommandBuffer cmd) {
+    {
+        VkCommandBuffer cmd = rec();
+        const int timer = gpuTimerBegin(cmd);
+        passBarrier(cmd);   // after the uploads it reads and the frames still tracing the old one
         blasBuild.dstAccelerationStructure = brickBlas;
         blasBuild.scratchData.deviceAddress = scratchAddress;
         VkAccelerationStructureBuildRangeInfoKHR blasRange{};
@@ -291,66 +260,18 @@ void buildBrickAccelerationStructures(uint32_t numPrimitives) {
         tlasRange.primitiveCount = numInstances;
         VkAccelerationStructureBuildRangeInfoKHR* pTlasRange = &tlasRange;
         pfn_vkCmdBuildAccelerationStructuresKHR(cmd, 1, &tlasBuild, &pTlasRange);
-    });
+        gpuTimerEnd(cmd, timer, "accel build");
+    }
 
     brickAsValid = true;
     brickAsPrimCount = numPrimitives;
 }
 
 void writeFastDescriptors() {
-    const VkBuffer buffers[14] = {
-        nodeBuffer, fastPointBuffer, outBuffer, uboBuffer, skyboxBuffer, lightBuffer, adaptiveBuffer, materialBuffer,
-        vctParamBuf, brickHeaders.buffer, brickMats.buffer, brickOccs.buffer, brickPalette.buffer, brickParamBuffer,
-    };
-    const uint32_t bindingIds[14] = {0, 1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 13, 14, 15};
-    const VkDescriptorType bindingTypes[14] = {
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-    };
-
-    VkDescriptorBufferInfo bufferInfos[14] = {};
-    VkWriteDescriptorSet writes[16] = {};
-    for (int i = 0; i < 14; ++i) {
-        bufferInfos[i].buffer = buffers[i];
-        bufferInfos[i].offset = 0;
-        bufferInfos[i].range = VK_WHOLE_SIZE;
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = fastDescSet;
-        writes[i].dstBinding = bindingIds[i];
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = bindingTypes[i];
-        writes[i].pBufferInfo = &bufferInfos[i];
-    }
-
-    VkWriteDescriptorSetAccelerationStructureKHR asInfo{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
-    asInfo.accelerationStructureCount = 1;
-    asInfo.pAccelerationStructures = &brickTlas;
-    writes[14].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[14].pNext = &asInfo;
-    writes[14].dstSet = fastDescSet;
-    writes[14].dstBinding = 6;
-    writes[14].descriptorCount = 1;
-    writes[14].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-
-    VkDescriptorImageInfo vctImageInfo{vctSampler, vctSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    writes[15].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[15].dstSet = fastDescSet;
-    writes[15].dstBinding = 9;
-    writes[15].descriptorCount = 1;
-    writes[15].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    writes[15].pImageInfo = &vctImageInfo;
-
-    vkUpdateDescriptorSets(device, 16, writes, 0, nullptr);
+    writeSet(fastLayout, frameSet(fastLayout), {
+        {0, nodeBuffer}, {1, fastPointBuffer}, {2, outBuffer}, {3, uboBuffer}, {4, skyboxBuffer}, {5, lightBuffer},
+        {6, &brickTlas}, {7, adaptiveBuffer}, {8, materialBuffer},
+        {9, VkDescriptorImageInfo{vctSampler, vctSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+        {10, vctParamBuf}, {11, brickHeaders}, {12, brickMats}, {13, brickOccs}, {14, brickPalette},
+        {15, brickParamBuffer}});
 }

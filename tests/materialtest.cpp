@@ -558,7 +558,7 @@ int main() {
             cam.up = view.up;
 
             Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(cam, height, width, 1.0f, frame::colormap::RGB,
-                                                                                 samples, bounces, false, true, samples);
+                                                                                 samples, bounces, true, true, samples);
             if (havePending) {
                 frame prev = octree.endSuperBlendedRenderFrameVulkan(inflight);
                 writer.enqueue(std::move(prev), "output/reference_vulkanrender_" + pendingName + ".bmp");
@@ -717,8 +717,7 @@ int main() {
                 }
             }
 
-            Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(
-                dripCam, height * 2, width * 2, blendedfactor, frame::colormap::RGB, videosamples, bounces, true);
+            Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(dripCam, height * 2, width * 2, blendedfactor, frame::colormap::RGB, videosamples, bounces, true);
 
             if (dripHavePending) {
                 frame prev = octree.endSuperBlendedRenderFrameVulkan(dripInflight);

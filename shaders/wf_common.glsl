@@ -9,6 +9,7 @@ const float DIST_EPSILON = 1e-4;
 
 const int MAX_TRANSPARENT_BOUNCES = 12;
 const int MAX_VOLUMETRIC_BOUNCES  = 8;
+const int MEDIUM_WALK_MAX = 256;
 #define DDGI_RAYS 1024
 const float DDGI_HYSTERESIS = 0.80;
 
@@ -911,25 +912,34 @@ int voxelTraverse(vec3 ro, vec3 rd, vec3 invD, float maxDist,
     return 0;
 }
 
+void mediumSegment(int voxIdx, float dist, inout vec3 throughput, inout vec3 radiance) {
+    if (voxIdx < 0 || dist <= 0.0) return;
+    GPURenderData medData = brickPoint(voxIdx);
+    GPUMaterial mData = materials[medData.materialIdx];
+    vec3 sigmaA = unpackRGB9E5(mData.absorption);
+    vec3 segTrans = exp(-sigmaA * dist);
+    if (mData.chromaticity != 0u) {
+        vec3 emission = unpackRGBA8(medData.color).rgb * unpackRGB9E5(mData.chromaticity);
+        vec3 pathLen = mix(vec3(dist), (vec3(1.0) - segTrans) / max(sigmaA, vec3(1e-5)), greaterThan(sigmaA, vec3(1e-5)));
+        radiance += throughput * emission * pathLen;
+    }
+    throughput *= segTrans;
+}
+
 int getMediumVoxelAt(vec3 hitPoint, vec3 normal, int targetObjectId, int ignoreIdx) {
     if (targetObjectId == -1) return -1;
-    vec3 ro = hitPoint - normal * DIST_EPSILON;
-    vec3 invD = safe_invDir(normal);
+    vec3 q = hitPoint + normal * (0.5 * bp.voxelSize);
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ro, 0.0, normal, GAP_EPSILON);
+    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, q, 0.0, normal, DIST_EPSILON);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
         uint b = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
         if (int(bricks[b].objectId) != targetObjectId) continue;
-        float tIn, tOut;
-        if (!brickBounds(b, ro, invD, tIn, tOut)) continue;
-        BrickDDA dda;
-        brickDDAStart(b, ro, normal, invD, max(tIn, 0.0), dda);
-        BrickHit h;
-        while (brickDDANext(b, dda, min(tOut, GAP_EPSILON), h)) {
-            int id = brickVoxelId(h.brick, h.cell, h.level);
-            if (id != ignoreIdx) return id;
-        }
+        ivec3 c = ivec3(floor((q - brickMinWorld(b)) / bp.voxelSize));
+        if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(BRICK_DIM)))) continue;
+        if (!brickOccupiedLod(b, c, 0)) continue;
+        int id = brickVoxelId(b, c, 0);
+        if (id != ignoreIdx) return id;
     }
     return -1;
 }

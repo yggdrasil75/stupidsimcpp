@@ -392,13 +392,6 @@ private:
         ImGui::RadioButton("Super Blended (Vulkan)", &m, (int)RenderMode::SUPERBLENDED_VK);
         rs.mode = (RenderMode)m;
 
-        bool multi = Grid::gpuFleet.multiEnabled;
-        if (ImGui::Checkbox("Multi-GPU (saved, applies next launch)", &multi)) {
-            Grid::gpuFleet.multiEnabled = multi;   // only mirrors the checkbox; the fleet is already set up
-            grid.setMultiGpu(multi, true);
-        }
-        ImGui::TextDisabled("GPUs in use: %zu", grid.activeGpuCount());
-
         ImGui::Separator();
         numI("Width", &rs.width, 8);
         numI("Height", &rs.height, 8);

@@ -56,31 +56,44 @@ void main() {
     vec3 offsetNorm = (entering == 1) ? normal : -normal;
     bool isTransmissionInteraction = false;
 
-    if (mediumObjId != -1) {
-        vec3 segAbs = unpackRGB9E5(materials[hitData.materialIdx].absorption);
-        throughput *= exp(-segAbs * t);
-    }
-
-    bool skipSurface = false;
     if (mediumObjId != -1 && hitData.objectId == mediumObjId) {
+        int curIdx = hitIndex;
+        vec3 exitPoint = hitPoint;
+        vec3 exitNormal = normal;
+        float walked = 0.0;
         if (entering == 1) {
-            skipSurface = true;
-            mediumVoxelIdx = hitIndex;
-        } else {
-            int nextVoxelIdx = getMediumVoxelAt(hitPoint, normal, mediumObjId, hitIndex);
-            if (nextVoxelIdx != -1) {
-                skipSurface = true;
-                mediumVoxelIdx = nextVoxelIdx;
-            }
+            float tIn2, tOut2;
+            vec3 n2, p2;
+            rayCubeIntersect(hitPoint + dir * DIST_EPSILON, dir, invD, hitData, tIn2, n2, p2, tOut2);
+            walked += tIn2;
+            exitPoint = p2;
+            exitNormal = n2;
         }
+        for (int w = 0; w < MEDIUM_WALK_MAX; ++w) {
+            int nextIdx = getMediumVoxelAt(exitPoint, exitNormal, mediumObjId, curIdx);
+            if (nextIdx == -1) break;
+            curIdx = nextIdx;
+            float tIn2, tOut2;
+            vec3 n2, p2;
+            rayCubeIntersect(exitPoint + dir * DIST_EPSILON, dir, invD, brickPoint(curIdx), tIn2, n2, p2, tOut2);
+            walked += tIn2;
+            exitPoint = p2;
+            exitNormal = n2;
+        }
+        mediumSegment(curIdx, walked, throughput, radiance);
+        remainingMaxDist -= walked;
+        hitIndex = curIdx;
+        hitData = brickPoint(curIdx);
+        hitPoint = exitPoint;
+        normal = exitNormal;
+        entering = 0;
+        offsetNorm = -normal;
+        mediumVoxelIdx = curIdx;
     }
 
     bool continuePath = true;
 
-    if (skipSurface) {
-        origin = hitPoint + dir * (DIST_EPSILON * 4.0);
-        outMisc = -1.0;
-    } else {
+    {
         GPUMaterial surfaceMat = materials[hitData.materialIdx];
         vec4 albedo = unpackRGBA8(hitData.color);
         float opacity = albedo.a;
@@ -404,7 +417,7 @@ void main() {
                 if (dot(E, E) <= 0.0) {
                     terminateIntoProbes = false;
                 } else {
-                    radiance += throughput * albedo.rgb * (vec3(1.0) - F) * E / PI;
+                    radiance += throughput * albedo.rgb * (vec3(1.0) - F) * opacity * E / (PI * pdiff);
                     p.rad.xyz = radiance;
                     p.u0.y = rng;
                     p.u0.z = grng;
@@ -420,7 +433,7 @@ void main() {
             vec3 L_local = vec3(rD * cos(Phid), rD * sin(Phid), sqrt(max(0.0, 1.0 - r4)));
             newDir = normalize(tangent * L_local.x + bitangent * L_local.y + offsetNorm * L_local.z);
             newOrigin = hitPoint + offsetNorm * DIST_EPSILON;
-            weight = albedo.rgb * (vec3(1.0) - F) / pdiff;
+            weight = albedo.rgb * (vec3(1.0) - F) * opacity / pdiff;
             lastBounceSpecular = false;
         } else {
             isTransmissionInteraction = true;
@@ -446,7 +459,7 @@ void main() {
                 newOrigin = hitPoint + offsetNorm * DIST_EPSILON;
                 float NDotL = dot(offsetNorm, newDir);
                 if (NDotL > 0.0) {
-                    weight = dispersionMask * (smith(NDotL, alpha2) / pTrans);
+                    weight = dispersionMask * transmission * (smith(NDotL, alpha2) / pTrans);
                 }
             } else {
                 vec3 L = refract(-V, H, eta);
@@ -458,7 +471,7 @@ void main() {
                     newOrigin = hitPoint - offsetNorm * DIST_EPSILON;
                     float NdotL = abs(dot(offsetNorm, newDir));
                     if (NdotL > 1e-4) {
-                        weight = (vec3(1.0) - F) * dispersionMask
+                        weight = (vec3(1.0) - F) * dispersionMask * transmission
                                * (smith(NdotL, alpha2) / pTrans);
                     }
                     if (entering == 1) {
@@ -498,7 +511,7 @@ void main() {
         }
         origin = newOrigin;
         dir = newDir;
-        if (isTransmissionInteraction) {
+        if (isTransmissionInteraction || entering == 0) {
             transp++;
             if (transp % 4 == 0) bounce++;
         }

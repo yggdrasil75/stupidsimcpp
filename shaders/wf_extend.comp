@@ -64,42 +64,7 @@ void main() {
 
     bool scattered = false;
     if (mediumVoxelIdx != -1) {
-        GPURenderData medData = brickPoint(mediumVoxelIdx);
-        GPUMaterial mData = materials[medData.materialIdx];
-        float r, m;
-        uint sellRow;
-        unpackMaterial(mData.materialProps, r, m, sellRow);
-        vec3 medAbsorption = unpackRGB9E5(mData.absorption);
-        vec4 medAlbedo = unpackRGBA8(medData.color);
-        float medOpacity = medAlbedo.a;
-
-        vec3 sigma_a = medAbsorption * 5.0;
-        vec3 sigma_s = (medAlbedo * medOpacity * 15.0).rgb;
-        vec3 sigma_t_vec = sigma_a + sigma_s;
-        float max_sigma_t = max(sigma_t_vec.x, max(sigma_t_vec.y, sigma_t_vec.z));
-        vec3 emission = (mData.chromaticity != 0u) ? medAlbedo.rgb * unpackRGB9E5(mData.chromaticity) : vec3(0.0);
-
-        if (max_sigma_t > 1e-5) {
-            float t_scatter = -log(max(1e-7, 1.0 - nextFloat(rng))) / max_sigma_t;
-            if (t_scatter < t) {
-                scattered = true;
-                vec3 scatterPos = origin + dir * t_scatter;
-                if (any(greaterThan(emission, vec3(0.0))))
-                    radiance += throughput * emission * (vec3(1.0) - exp(-sigma_t_vec * t_scatter)) / max(sigma_t_vec, vec3(1e-5));
-                float z = 1.0 - 2.0 * nextFloat(rng);
-                float radius = sqrt(max(0.0, 1.0 - z * z));
-                float phi = 2.0 * PI * nextFloat(rng);
-                dir = vec3(radius * cos(phi), radius * sin(phi), z);
-                origin = scatterPos;
-                throughput *= (sigma_s / max_sigma_t) * exp((vec3(max_sigma_t) - sigma_t_vec) * t_scatter);
-                volum++;
-            }
-        }
-        if (!scattered) {
-            if (any(greaterThan(emission, vec3(0.0))))
-                radiance += throughput * emission * (vec3(1.0) - exp(-sigma_t_vec * t)) / max(sigma_t_vec, vec3(1e-5));
-            throughput *= exp((vec3(max_sigma_t) - sigma_t_vec) * t);
-        }
+        mediumSegment(mediumVoxelIdx, t, throughput, radiance);
         if (max(max(throughput.x, throughput.y), throughput.z) < 0.01) {
             p.rad.xyz = radiance;
             p.i1.w &= ~FLAG_ALIVE;
@@ -184,6 +149,19 @@ void main() {
     }
 
     if (hitResult == 0) {
+        if (isPrimary) {
+            uint gi = p.u0.x * uint(GBUF_STRIDE);
+            if (gi + uint(GBUF_STRIDE) <= uint(gbuf.length())) {
+                gbuf[gi + 0u] = 1.0;
+                gbuf[gi + 1u] = 1.0;
+                gbuf[gi + 2u] = 1.0;
+                gbuf[gi + 3u] = -dir.x;
+                gbuf[gi + 4u] = -dir.y;
+                gbuf[gi + 5u] = -dir.z;
+                gbuf[gi + 6u] = 1.0;
+                gbuf[gi + 7u] = 0.0;
+            }
+        }
         vec3 skyCol = sampleSkybox(dir);
         if (bounce > 0) {
             float skyLum = dot(skyCol, vec3(0.2126, 0.7152, 0.0722));

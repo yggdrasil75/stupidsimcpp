@@ -508,12 +508,12 @@ void main() {
     float objIdOut = -1.0;
     
     vec3 accum = vec3(0.0);
-    float accumAlpha = 0.0;
+    vec3 trans = vec3(1.0);
     int prevOid = 0;
     bool hasPrev = false;
 
     for (int i = 0; i < hitCount; i++) {
-        if (accumAlpha >= 0.99) break;
+        if (max(max(trans.r, trans.g), trans.b) < 0.01) break;
         
         GPURenderData hitData = hits[i].pt;
         
@@ -522,6 +522,11 @@ void main() {
         GPUMaterial mat = materials[hitData.materialIdx];
 
         bool isInternalVoxel = (hasPrev && hitData.objectId == prevOid);
+        if (isInternalVoxel && mat.chromaticity == 0u) {
+            float thickness = max(0.0, hits[i].tExit - hits[i].t);
+            trans *= exp(-unpackRGB9E5(mat.absorption) * thickness);
+            continue;
+        }
 
         vec3 surfaceColor;
         bool isEmitter = (mat.chromaticity != 0u);
@@ -574,10 +579,6 @@ void main() {
         float coverage;
         if (isEmitter) {
             coverage = 1.0;
-        } else if (isInternalVoxel) {
-            float thickness = max(0.0, hits[i].tExit - hits[i].t);
-            float trPerUnit = clamp(1.0 - alpha, 0.0, 1.0);
-            coverage = 1.0 - pow(trPerUnit, thickness);
         } else {
             vec3 vdir = ray.dir;
             float cosT = clamp(dot(-vdir, hits[i].normal), 0.0, 1.0);
@@ -585,8 +586,8 @@ void main() {
             coverage = clamp(mix(alpha, 1.0, fres) + 0.10 * (1.0 - alpha), 0.0, 1.0);
         }
         
-        accum += surfaceColor * coverage * (1.0 - accumAlpha);
-        accumAlpha += coverage * (1.0 - accumAlpha);
+        accum += trans * surfaceColor * coverage;
+        trans *= 1.0 - coverage;
         prevOid = hitData.objectId;
         hasPrev = true;
 
@@ -596,11 +597,7 @@ void main() {
         }
     }
     
-    vec3 finalRGB = accum;
-    if (accumAlpha < 1.0) {
-        vec3 skyColor = sampleSkybox(rayDir);
-        finalRGB += skyColor * (1.0 - accumAlpha);
-    }
+    vec3 finalRGB = accum + trans * sampleSkybox(rayDir);
     
     finalRGB = clamp(finalRGB, 0.0, 1.0);
 

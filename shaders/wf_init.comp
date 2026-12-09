@@ -31,15 +31,18 @@ void main() {
     if (adaptiveOn && (done || globalS >= int(reqSamples))) return;
 
     uint globalSample = uint(cam.currentSampleOffset) + uint(globalS);
-    uint sampleHash = pcg_hash(globalSample);
+    uint sampleHash = pcg_hash(globalSample ^ pcg_hash(cam.frameCount * 0x9E3779B9u));
     uint rng = pcg_hash(pixelIndex ^ sampleHash);
     uint grng = pcg_hash((pixelIndex * 9781u) ^ (sampleHash + 2654435761u));
 
-    float px = (2.0 * (float(coord.x) + nextFloat(rng)) / float(cam.width)  - 1.0) * cam.tanfovx;
-    float py = (1.0 - 2.0 * (float(coord.y) + nextFloat(rng)) / float(cam.height)) * cam.tanfovy;
+    uint jitterHash = pcg_hash(pixelIndex ^ pcg_hash(cam.frameCount + 0x68E31DA4u));
+    float jx = float(jitterHash & 0xFFFFu) / 65536.0;
+    float jy = float(jitterHash >> 16) / 65536.0;
+    float px = (2.0 * (float(coord.x) + jx) / float(cam.width)  - 1.0) * cam.tanfovx;
+    float py = (1.0 - 2.0 * (float(coord.y) + jy) / float(cam.height)) * cam.tanfovy;
     vec3 rayDir = normalize(cam.dir + cam.right * px + cam.up * py);
 
-    int hero = int((globalSample + pixelIndex) % 3u) + 1;
+    int hero = int((globalSample + pixelIndex + cam.frameCount) % 3u) + 1;
 
     PathHot p;
     p.o_tmax = vec4(cam.origin, cam.maxDist);
