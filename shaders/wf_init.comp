@@ -42,12 +42,14 @@ void main() {
     float py = (1.0 - 2.0 * (float(coord.y) + jy) / float(cam.height)) * cam.tanfovy;
     vec3 rayDir = normalize(cam.dir + cam.right * px + cam.up * py);
 
-    int hero = int((globalSample + pixelIndex + cam.frameCount) % 3u) + 1;
+    // Paths carry all three channels until a refraction picks one wavelength (wf_shade), so
+    // only dispersive paths pay the colour noise of hero sampling
+    const int hero = 0;
 
     PathHot p;
     p.o_tmax = vec4(cam.origin, cam.maxDist);
     p.dir_rough = vec4(rayDir, 0.0);
-    p.thp = vec4(heroMask(hero) * 3.0, 0.0);
+    p.thp = vec4(1.0, 1.0, 1.0, 0.0);
     p.rad = vec4(0.0, 0.0, 0.0, LARGE);
     p.u0 = uvec4(pixelIndex, rng, grng, PC_PACK(0, 0, 0));
     p.i1 = ivec4(-1, -1, -1, SET_HERO(FLAG_SPECULAR | FLAG_ALIVE, hero));

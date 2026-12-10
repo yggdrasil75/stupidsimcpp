@@ -159,7 +159,7 @@ static void uploadFogVolumes(GpuContext& vkCtx, GPUCameraData& camData,
         g.minB = fv.minB;
         g.density = fv.density;
         g.maxB = fv.maxB;
-        g.scatter = fv.scatterColor;
+        g.scatter = srgbToLinear(fv.scatterColor);
         g.absorb = fv.absorption;
         gpuFog.push_back(g);
     }
@@ -197,20 +197,22 @@ static void runWavefrontTiles(int width, int height, const GPUCameraData& camTem
     }
 }
 
+///@brief Builds a frame from presented 8-bit sRGB RGB bytes, adopting them when the frame is RGB
+static frame frameFromPresented(const uint8_t* rgb, int width, int height, frame::colormap format) {
+    frame outFrame(width, height, format);
+    if (!rgb) return frame();
+    std::vector<uint8_t> bytes(rgb, rgb + size_t(width) * size_t(height) * 3);
+    if (format == frame::colormap::RGB) outFrame.setData(std::move(bytes));
+    else outFrame.setData(bytes, frame::colormap::RGB);
+    return outFrame;
+}
+
 template<typename T>
 static frame collectFinalOut(InFlightFrame& pending) {
     if (!pending.pending) return frame();
     vkCtx.awaitSlot(pending.postSlot);
     pending.pending = false;
-
-    frame outFrame(pending.width, pending.height, pending.colorformat);
-    std::vector<float> colorBuffer(size_t(pending.width) * size_t(pending.height) * 3);
-    const GpuBuffer& finalOut = vkCtx.finalOutBuffer[pending.postSlot];
-    vkCtx.invalidateBuffer(finalOut);
-    memcpy(colorBuffer.data(), finalOut.mapped, colorBuffer.size() * sizeof(float));
-
-    outFrame.setData(colorBuffer, frame::colormap::RGB);
-    return outFrame;
+    return frameFromPresented(vkCtx.presentedSlot(pending.postSlot), pending.width, pending.height, pending.colorformat);
 }
 
 
@@ -234,7 +236,7 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& cam, int heigh
     cam.orthonormalBasis(camBasisRight_, camBasisUp_, camBasisFwd_);
     GPUCameraData camData = {
         cam.origin, lodMinDistance_, camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, maxDistance_,
-        skylight_, tanHalfFov * aspect, backgroundColor_, tanHalfFov,
+        srgbToLinear(skylight_), tanHalfFov * aspect, srgbToLinear(backgroundColor_), tanHalfFov,
         width, height, 1, 1, invFogRange, frameCounter_++, (int)skyW, (int)skyH, 0, 1, 0,
         0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, 1
     };
@@ -249,7 +251,7 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& cam, int heigh
     pending.outSize = outSize;
     pending.colorformat = colorformat;
     pending.pending = true;
-    pending.slot = vkCtx.submitFastFullFrame(width, height, outSize);
+    pending.slot = vkCtx.submitFastFullFrame(width, height);
     return pending;
 }
 
@@ -262,24 +264,7 @@ frame Octree<T>::endFastRenderFrameVulkan(InFlightFrame& pending) {
     vkCtx.collectGpuTimers();
     pending.pending = false;
 
-    const int width = pending.width;
-    const int height = pending.height;
-    frame outFrame(width, height, pending.colorformat);
-    std::vector<float> colorBuffer(width * height * 3);
-
-    const float* raw = vkCtx.readbackSlot(pending.slot);
-    if (!raw) return frame();
-    const int pixelCount = width * height;
-    for (int i = 0; i < pixelCount; ++i) {
-        int outIdx = i * 3;
-        int inIdx = i * 5;
-        colorBuffer[outIdx] = std::clamp(raw[inIdx], 0.0f, 1.0f);
-        colorBuffer[outIdx + 1] = std::clamp(raw[inIdx + 1], 0.0f, 1.0f);
-        colorBuffer[outIdx + 2] = std::clamp(raw[inIdx + 2], 0.0f, 1.0f);
-    }
-
-    outFrame.setData(colorBuffer, frame::colormap::RGB);
-    return outFrame;
+    return frameFromPresented(vkCtx.readbackSlot(pending.slot), pending.width, pending.height, pending.colorformat);
 }
 
 template<typename T>
@@ -313,66 +298,9 @@ static void sortLightsByPower(const std::vector<GPURenderData>& points,
     for (size_t k = 0; k < lightRefs.size(); ++k) lights[k] = lightRefs[k].idx;
 }
 
-///@brief CPU version of sample_plan.comp, used when path tracing is split across GPUs
-///@param guide Guide frame, width * height * 5 floats (rgb, depth, object id)
-///@param width Guide width in pixels
-///@param height Guide height in pixels
-///@param lowW Path tracing width in pixels
-///@param lowH Path tracing height in pixels
-///@param samplesPerPixel Maximum samples per path traced pixel
-///@param minS Minimum samples per path traced pixel
-///@param adaptiveSeed Output adaptive buffer contents, lowW * lowH * 5 floats
-///@param pixelSeed Output path-trace seed contents, lowW * lowH * 5 floats
-static void planSamplesOnCpu(const std::vector<float>& guide, int width, int height, int lowW, int lowH,
-                             int samplesPerPixel, int minS,
-                             std::vector<float>& adaptiveSeed, std::vector<float>& pixelSeed) {
-    adaptiveSeed.assign(size_t(lowW) * size_t(lowH) * 5, 0.0f);
-    pixelSeed.assign(size_t(lowW) * size_t(lowH) * 5, 0.0f);
-    const float invScaleX = float(width)  / float(lowW);
-    const float invScaleY = float(height) / float(lowH);
-
-    #pragma omp parallel for schedule(static)
-    for (int ly = 0; ly < lowH; ++ly) {
-        int y0 = (int)(ly * invScaleY);
-        int y1 = std::min(height, std::max(y0 + 1, (int)((ly + 1) * invScaleY)));
-        for (int lx = 0; lx < lowW; ++lx) {
-            int x0 = (int)(lx * invScaleX);
-            int x1 = std::min(width, std::max(x0 + 1, (int)((lx + 1) * invScaleX)));
-
-            float lumMin = 1e30f, lumMax = -1e30f;
-            float depthMin = 1e30f, depthMax = -1e30f;
-            float firstObj = guide[(size_t(y0) * width + x0) * 5 + 4];
-            bool objEdge = false;
-            for (int y = y0; y < y1; ++y) {
-                for (int x = x0; x < x1; ++x) {
-                    size_t gi = (size_t(y) * width + x) * 5;
-                    float lum = 0.2126f * guide[gi] + 0.7152f * guide[gi + 1] + 0.0722f * guide[gi + 2];
-                    lumMin = std::min(lumMin, lum);
-                    lumMax = std::max(lumMax, lum);
-                    float d = guide[gi + 3];
-                    if (d < 1e29f) {
-                        depthMin = std::min(depthMin, d);
-                        depthMax = std::max(depthMax, d);
-                    }
-                    if (guide[gi + 4] != firstObj) objEdge = true;
-                }
-            }
-
-            float contrast = std::max(0.0f, lumMax - lumMin);
-            float depthEdge = 0.0f;
-            if (depthMax > depthMin && depthMin < 1e29f)
-                depthEdge = std::min(1.0f, (depthMax - depthMin) / std::max(depthMin, 0.1f));
-            float importance = std::clamp(0.15f + 1.5f * contrast + 0.4f * (objEdge ? 1.0f : 0.0f) + 0.4f * depthEdge,
-                                          0.0f, 1.0f);
-            int req = std::clamp((int)std::floor(samplesPerPixel * importance + 0.5f), minS, samplesPerPixel);
-
-            size_t ai = (size_t(ly) * lowW + lx) * 5;
-            adaptiveSeed[ai + 2] = (float)req;
-            int cx = std::min(width - 1,  (int)((lx + 0.5f) * invScaleX));
-            int cy = std::min(height - 1, (int)((ly + 0.5f) * invScaleY));
-            pixelSeed[ai + 4] = guide[(size_t(cy) * width + cx) * 5 + 4];
-        }
-    }
+template<typename T>
+void Octree<T>::resetTemporalHistory() {
+    vkCtx.resetSVGF();
 }
 
 template<typename T>
@@ -401,38 +329,20 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
 
     Vec3 camBasisRight_, camBasisUp_, camBasisFwd_;
     cam.orthonormalBasis(camBasisRight_, camBasisUp_, camBasisFwd_);
-    GPUCameraData fastCamData = {
+    GPUCameraData guideCamData = {
         cam.origin, lodMinDistance_, camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, maxDistance_,
-        skylight_, tanHalfFov * aspect, backgroundColor_, tanHalfFov,
+        srgbToLinear(skylight_), tanHalfFov * aspect, srgbToLinear(backgroundColor_), tanHalfFov,
         width, height, 1, useLod ? 1 : 0, invFogRange, frameCounter_, (int)skyW, (int)skyH, 0, 1, 2,
         0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, 1
     };
 
-    size_t fastOutSize = size_t(width) * size_t(height) * 5 * sizeof(float);
-    vkCtx.updateCommonBuffers(fastOutSize, fastCamData);
-
-    updateBrickRadianceVolume(cam, globalMin, globalMax);
-
-    fastCamData.tileOffsetX = 0;
-    fastCamData.tileOffsetY = 0;
-    vkCtx.updateCameraData(fastCamData);
+    vkCtx.updateCameraData(guideCamData);
     vkCtx.setBrickLod(2.0f * tanHalfFov / float(height), useLod ? BRICK_LOD_LEVELS : 0u);
-    const uint32_t guideSlot = vkCtx.submitFastFullFrame(width, height, fastOutSize);
     const int minS = std::clamp(minSamplesPerPixel, 1, samplesPerPixel);
-
-    const bool planOnGpu = vkCtx.keepGuideOnGpu(fastOutSize);
-    std::vector<float> guide, adaptiveSeed, pixelSeed;
-    if (!planOnGpu) {
-        vkCtx.awaitSlot(guideSlot);
-        guide.resize(size_t(width) * size_t(height) * 5);
-        const float* raw = vkCtx.readbackSlot(guideSlot);
-        if (raw) memcpy(guide.data(), raw, fastOutSize);
-        planSamplesOnCpu(guide, width, height, lowW, lowH, samplesPerPixel, minS, adaptiveSeed, pixelSeed);
-    }
 
     GPUCameraData pbrCamData = {
         cam.origin, lodMinDistance_, camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, maxDistance_,
-        skylight_, tanHalfFov * aspect, backgroundColor_, tanHalfFov,
+        srgbToLinear(skylight_), tanHalfFov * aspect, srgbToLinear(backgroundColor_), tanHalfFov,
         lowW, lowH, maxBounces, useLod ? 1 : 0, invFogRange, frameCounter_++,
         (int)skyW, (int)skyH, 0, 0, globalIllumination ? 1 : 0,
         0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, samplesPerPixel,
@@ -475,13 +385,9 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
     vkCtx.ensureWorldCache(WC_CAPACITY);
     vkCtx.ensureDDGIBuffers(uint32_t(DDGI_PROBES_X * DDGI_PROBES_Y * DDGI_PROBES_Z));
     vkCtx.writeWavefrontDescriptors();
+    vkCtx.recordGuide(width, height);
     if (globalIllumination) vkCtx.dispatchDDGIUpdate(uint32_t(DDGI_PROBES_X * DDGI_PROBES_Y * DDGI_PROBES_Z));
-    if (planOnGpu) {
-        vkCtx.planSamplesOnGpu(width, height, lowW, lowH, samplesPerPixel, minS);
-    } else {
-        vkCtx.uploadToBuffer(vkCtx.adaptiveBuffer, adaptiveSeed.data(), adaptiveSeed.size() * sizeof(float));
-        vkCtx.uploadToBuffer(vkCtx.outBuffer, pixelSeed.data(), pixelSeed.size() * sizeof(float));
-    }
+    vkCtx.planSamplesOnGpu(width, height, lowW, lowH, samplesPerPixel, minS);
 
     runWavefrontTiles(lowW, lowH, pbrCamData, samplesPerPixel, maxBounces, 1);
 
@@ -491,15 +397,11 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
     vkCtx.ensureLowResBuffer(pbrOutSize);
     vkCtx.recordCopy(vkCtx.outBuffer, vkCtx.lowResOutBuffer, pbrOutSize);
 
-    if (planOnGpu) vkCtx.restoreGuideFromGpu(fastOutSize);
-    else vkCtx.uploadToBuffer(vkCtx.outBuffer, guide.data(), fastOutSize);
-
     vkCtx.dispatchBlend(width, height, lowW, lowH, ptScale, 1, true);
 
     InFlightFrame pending;
     pending.width = width;
     pending.height = height;
-    pending.outSize = fastOutSize;
     pending.colorformat = colorformat;
     pending.pending = true;
     pending.postSlot = vkCtx.frameSlot;

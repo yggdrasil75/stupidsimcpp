@@ -33,7 +33,7 @@ struct RenderSettings {
     int height = 640;
     float ptScale = 0.25f;
     int samplesPerPixel = 2;
-    int minSamplesPerPixel = 4;
+    int minSamplesPerPixel = 1;
     int maxBounces = 4;
     bool globalIllumination = false;
     bool useLod = true;

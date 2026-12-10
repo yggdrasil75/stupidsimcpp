@@ -95,7 +95,7 @@ void main() {
 
     {
         GPUMaterial surfaceMat = materials[hitData.materialIdx];
-        vec4 albedo = unpackRGBA8(hitData.color);
+        vec4 albedo = unpackAlbedo(hitData.color);
         float opacity = albedo.a;
         float transmission = 1.0 - opacity;
         float roughness, metallic;
@@ -348,7 +348,7 @@ void main() {
                 float shadowMaxDist = distToLight - DIST_EPSILON * 2.0;
 
                 if (NdotL > 0.0 && cosAtLight > 0.0 && shadowMaxDist > 0.0) {
-                    vec4 lightAlbedo = unpackRGBA8(lightPt.color);
+                    vec4 lightAlbedo = unpackAlbedo(lightPt.color);
                     vec3 lightEmission = lightAlbedo.rgb * unpackRGB9E5(lightMat.chromaticity);
                     vec3 H_nee = normalize(V + L);
                     float NdotH_nee = max(0.0, dot(offsetNorm, H_nee));

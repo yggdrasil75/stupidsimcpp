@@ -273,5 +273,6 @@ void writeFastDescriptors() {
         {6, &brickTlas}, {7, adaptiveBuffer}, {8, materialBuffer},
         {9, VkDescriptorImageInfo{vctSampler, vctSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
         {10, vctParamBuf}, {11, brickHeaders}, {12, brickMats}, {13, brickOccs}, {14, brickPalette},
-        {15, brickParamBuffer}});
+        {15, brickParamBuffer}, {16, guideBuffer}
+    });
 }

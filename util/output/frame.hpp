@@ -30,11 +30,13 @@
 
 class frame {
 private:
-    std::vector<uint8_t> _data;
-    std::vector<uint16_t> _compressedData;
-    std::unordered_map<uint16_t, std::vector<uint8_t>> overheadmap;
+    // Storage is mutable: compression is a representation of the same pixels, so reading pixels
+    // from a const frame may decompress it in place (see ensureRaw)
+    mutable std::vector<uint8_t> _data;
+    mutable std::vector<uint8_t> _compressedData;
+    mutable std::unordered_map<uint16_t, std::vector<uint8_t>> overheadmap;
     size_t ratio = 1;
-    size_t sourceSize = 0;
+    mutable size_t sourceSize = 0;
     size_t width = 0;
     size_t height = 0;
 public:
@@ -75,6 +77,12 @@ private:
         }
     }
 
+    ///@brief Decompresses in place if needed. Const because the pixels themselves do not change;
+    ///       only the codec members (all mutable) do. Not safe to call on one frame from two threads
+    void ensureRaw() const {
+        if (cformat != compresstype::RAW) const_cast<frame*>(this)->decompress();
+    }
+
     void resetState(size_t newSize) {
         cformat = compresstype::RAW;
         _compressedData.clear();
@@ -88,7 +96,7 @@ private:
     }
 public:
     colormap colorFormat = colormap::RGB;
-    compresstype cformat = compresstype::RAW;
+    mutable compresstype cformat = compresstype::RAW;
 
     const size_t& getWidth() const {
         return width;
@@ -106,6 +114,12 @@ public:
     void setData(const std::vector<uint8_t>& data) {
         _data = data;
         resetState(data.size());
+    }
+
+    ///@brief Takes ownership of data already in the frame's own colour format, without copying
+    void setData(std::vector<uint8_t>&& data) {
+        _data = std::move(data);
+        resetState(_data.size());
     }
 
     void setData(const std::vector<uint8_t>& inputData, colormap inputFormat) {
@@ -293,14 +307,22 @@ public:
         resetState(_data.size());
     }
 
+    ///@brief The frame's pixels, decompressing the frame first if it is compressed
+    ///@return Raw pixel bytes in colorFormat
     const std::vector<uint8_t>& getData() const {
+        ensureRaw();
         return _data;
     }
-    
+
+    ///@brief The compressed stream as it is stored, without decompressing
+    ///@return The codec's bytes (the transformed pixels for DIFF), or the raw pixels when uncompressed
+    const std::vector<uint8_t>& getCompressedData() const {
+        return (cformat == compresstype::RAW || cformat == compresstype::DIFF) ? _data : _compressedData;
+    }
+
+    ///@brief One pixel's channels, decompressing the frame first if it is compressed
     std::vector<uint8_t> getPixel(size_t x, size_t y) const {
-        if (cformat != compresstype::RAW) {
-            throw std::runtime_error("Cannot get pixel data from a compressed frame. Decompress first.");
-        }
+        ensureRaw();
         if (x >= width || y >= height) {
             throw std::out_of_range("Pixel coordinates out of bounds.");
         }
@@ -317,10 +339,9 @@ public:
         return pixel;
     }
 
+    ///@brief Sets one pixel, decompressing the frame first if it is compressed
     void setPixel(size_t x, size_t y, const std::vector<uint8_t>& values) {
-        if (cformat != compresstype::RAW) {
-            throw std::runtime_error("Cannot set pixel data on a compressed frame. Decompress first.");
-        }
+        ensureRaw();
         if (x >= width || y >= height) {
             throw std::out_of_range("Pixel coordinates out of bounds.");
         }
@@ -339,7 +360,10 @@ public:
         resetState(_data.size());
     }
 
-    // Run-Length Encoding (RLE) compression
+    ///@brief Run-length encoding, PackBits style: a control byte c < 128 is followed by c + 1
+    ///       literal bytes; c >= 128 is followed by one byte repeated c - 125 times (3..130).
+    ///       Never grows the data by more than 1 byte in 128. Applied after DIFF it gives DIFFRLE
+    ///@return This frame
     frame& compressFrameRLE() {
         TIME_FUNCTION;
         if (_data.empty()) {
@@ -354,28 +378,37 @@ public:
         } else {
             throw std::runtime_error("compressFrameRLE: frame is already compressed with an incompatible codec; decompress first");
         }
-        
-        std::vector<uint16_t> compressedData;
-        compressedData.reserve(_data.size() * 2);
-        
-        size_t width = 1;
-        for (size_t i = 0; i < _data.size(); i++) {
-            if (i + 1 < _data.size() && _data[i] == _data[i+1] && width < 65535) {
-                width++;
+
+        const size_t n = _data.size();
+        std::vector<uint8_t> out;
+        out.reserve(n + n / 128 + 16);
+        size_t i = 0;
+        size_t litStart = 0;
+        while (i < n) {
+            size_t run = 1;
+            while (i + run < n && run < 130 && _data[i + run] == _data[i]) ++run;
+            if (run >= 3) {
+                rleWriteLiterals(_data, litStart, i, out);
+                out.push_back(static_cast<uint8_t>(125 + run));
+                out.push_back(_data[i]);
+                i += run;
+                litStart = i;
             } else {
-                compressedData.push_back(width);
-                compressedData.push_back(_data[i]);
-                width = 1;
+                i += run;
             }
         }
-        sourceSize = _data.size();
-        _compressedData = std::move(compressedData);
+        rleWriteLiterals(_data, litStart, n, out);
+
+        sourceSize = n;
+        _compressedData = std::move(out);
         _data.clear();
         _data.shrink_to_fit();
         return *this;
     }
 
-    // LZ78 compression
+    ///@brief LZ78: each output entry is a 16-bit dictionary index plus one byte (3 bytes). The
+    ///       dictionary restarts when it reaches 65535 entries
+    ///@return This frame
     frame& compressFrameLZ78() {
         TIME_FUNCTION;
         if (_data.empty()) {
@@ -384,45 +417,50 @@ public:
         if (cformat != compresstype::RAW) {
             throw std::runtime_error("LZ78 compression can only be applied to raw data");
         }
-        
-        std::unordered_map<uint32_t, uint16_t> dict;
-        dict.reserve(65536);
 
+        // open-addressing table of (prefix index << 8 | byte) -> index, cleared with the dictionary
+        constexpr size_t TABLE = size_t(1) << 17;
+        std::vector<uint32_t> keys(TABLE);
+        std::vector<uint16_t> vals(TABLE);
+        std::vector<uint8_t> used(TABLE, 0);
+
+        _compressedData.clear();
+        _compressedData.reserve(_data.size() / 2);
         uint16_t nextDict = 1;
         uint16_t cpos = 0;
-        
         for (uint8_t byte : _data) {
-            uint32_t newval = (static_cast<uint32_t>(cpos) << 8) | byte;
-            auto it = dict.find(newval);
-            if (it != dict.end()) {
-                cpos = it->second;
-            } else {
-                _compressedData.push_back(cpos);
-                _compressedData.push_back(byte);
-                if (nextDict < 65535) {
-                    dict[newval] = nextDict++;
-                } else {
-                    dict.clear();
-                    nextDict = 1;
-                }
-                cpos = 0;
+            uint32_t key = (static_cast<uint32_t>(cpos) << 8) | byte;
+            size_t h = (key * 2654435761u) & (TABLE - 1);
+            while (used[h] && keys[h] != key) h = (h + 1) & (TABLE - 1);
+            if (used[h]) {
+                cpos = vals[h];
+                continue;
             }
+            lz78WriteEntry(cpos, byte, _compressedData);
+            if (nextDict < 65535) {
+                used[h] = 1;
+                keys[h] = key;
+                vals[h] = nextDict++;
+            } else {
+                std::fill(used.begin(), used.end(), 0);
+                nextDict = 1;
+            }
+            cpos = 0;
         }
         if (cpos != 0) {
-            _compressedData.push_back(cpos);
-            _compressedData.push_back(0);
+            lz78WriteEntry(cpos, 0, _compressedData);   // the decoder drops this trailing byte
         }
 
         sourceSize = _data.size();
         _data.clear();
         _data.shrink_to_fit();
-        
         cformat = compresstype::LZ78;
-
         return *this;
     }
 
-    // Differential compression
+    ///@brief Differential transform: each byte minus the same channel of the previous pixel.
+    ///       Keeps the size; it makes runs and skewed histograms for RLE or Huffman to use
+    ///@return This frame
     frame& compressFrameDiff() {
         TIME_FUNCTION;
         if (_data.empty()) return *this;
@@ -440,7 +478,9 @@ public:
         return *this;
     }
 
-    // Huffman compression
+    ///@brief Canonical Huffman over bytes, codes limited to HUFFMAN_MAX_BITS. Stream: 128 bytes of
+    ///       4-bit code lengths (symbol 2k in the low nibble), then the code bits, most significant first
+    ///@return This frame
     frame& compressFrameHuffman() {
         TIME_FUNCTION;
         if (_data.empty()) return *this;
@@ -448,83 +488,38 @@ public:
             throw std::runtime_error("compressFrameHuffman: frame is already compressed; decompress first");
         }
 
-        std::array<uint64_t, 256> hfreq{};
-        for (uint8_t b : _data) ++hfreq[b];
-
-        struct HNode {
-            uint64_t f;
-            int sym;
-            int left, right;
-        };
-        std::vector<HNode> hnodes;
-        auto hcmp = [&hnodes](int a, int b) { return hnodes[a].f > hnodes[b].f; };
-        std::priority_queue<int, std::vector<int>, decltype(hcmp)> hpq(hcmp);
-        for (int s = 0; s < 256; ++s) {
-            if (hfreq[s] > 0) {
-                hnodes.push_back({hfreq[s], s, -1, -1});
-                hpq.push(static_cast<int>(hnodes.size()) - 1);
-            }
-        }
-        if (hpq.size() == 1) {
-            hnodes.push_back({0, -1, -1, -1});
-            hpq.push(static_cast<int>(hnodes.size()) - 1);
-        }
-        while (hpq.size() > 1) {
-            int a = hpq.top();
-            hpq.pop();
-            int b = hpq.top();
-            hpq.pop();
-            hnodes.push_back({hnodes[a].f + hnodes[b].f, -1, a, b});
-            hpq.push(static_cast<int>(hnodes.size()) - 1);
-        }
-        std::array<uint8_t, 256> codeLen{};
-        std::function<void(int, int)> walk = [&](int n, int depth) {
-            if (hnodes[n].sym >= 0) {
-                codeLen[hnodes[n].sym] = static_cast<uint8_t>(std::max(depth, 1));
-                return;
-            }
-            if (hnodes[n].left < 0) return;
-            walk(hnodes[n].left, depth + 1);
-            walk(hnodes[n].right, depth + 1);
-        };
-        walk(hpq.top(), 0);
-
+        std::array<uint64_t, 256> freq{};
+        for (uint8_t b : _data) ++freq[b];
+        std::array<uint8_t, 256> codeLen = huffmanLengths(freq);
         std::array<uint32_t, 256> code{};
         huffmanCanonicalCodes(codeLen, code);
 
-        _compressedData.clear();
-        _compressedData.reserve(257 + _data.size() / 3);
-        for (int s = 0; s < 256; ++s) _compressedData.push_back(codeLen[s]);
-        _compressedData.push_back(0);
-
-        uint32_t acc = 0;
+        std::vector<uint8_t> out;
+        out.reserve(128 + _data.size());
+        for (int s = 0; s < 256; s += 2) {
+            out.push_back(static_cast<uint8_t>(codeLen[s] | (codeLen[s + 1] << 4)));
+        }
+        uint64_t acc = 0;
         int accBits = 0;
         for (uint8_t b : _data) {
             acc = (acc << codeLen[b]) | code[b];
             accBits += codeLen[b];
-            while (accBits >= 16) {
-                _compressedData.push_back(static_cast<uint16_t>(acc >> (accBits - 16)));
-                accBits -= 16;
-                acc &= (1u << accBits) - 1;
+            while (accBits >= 8) {
+                accBits -= 8;
+                out.push_back(static_cast<uint8_t>(acc >> accBits));
             }
+            acc &= (uint64_t(1) << accBits) - 1;
         }
-        uint16_t lastBits = 16;
         if (accBits > 0) {
-            _compressedData.push_back(static_cast<uint16_t>(acc << (16 - accBits)));
-            lastBits = static_cast<uint16_t>(accBits);
+            out.push_back(static_cast<uint8_t>(acc << (8 - accBits)));
         }
-        _compressedData[256] = lastBits;
 
         sourceSize = _data.size();
+        _compressedData = std::move(out);
         _data.clear();
         _data.shrink_to_fit();
         cformat = compresstype::HUFFMAN;
         return *this;
-    }
-
-    frame& compressFrameZigZagRLE() {
-        // TODO
-        throw std::logic_error("Function not yet implemented");
     }
 
     frame& compressFrameDiffRLE() {
@@ -577,7 +572,9 @@ public:
     }
 
     double getCompressionRatio() const {
-        if (_compressedData.empty() || sourceSize == 0) return 0.0;
+        if (sourceSize == 0) return 0.0;
+        if (cformat == compresstype::DIFF) return 1.0;   // a transform: same size
+        if (_compressedData.empty()) return 0.0;
         return static_cast<double>(sourceSize) / getTotalCompressedSize();
     }
 
@@ -585,8 +582,9 @@ public:
         return sourceSize;
     }
 
+    ///@brief Size of the compressed stream in bytes (the frame's own data for DIFF)
     size_t getCompressedDataSize() const {
-        return _compressedData.size() * 2;
+        return cformat == compresstype::DIFF ? _data.size() : _compressedData.size();
     }
 
     void printCompressionInfo() const {
@@ -617,8 +615,7 @@ public:
         std::cout << std::endl;
         
         std::cout << "Source Size: " << getSourceSize() << " bytes" << std::endl;
-        std::cout << "Compressed data Size: " << getCompressedDataSize() << " 16-bit words" << std::endl;
-        std::cout << "Compressed Size: " << getCompressedDataSize() * 2 << " bytes" << std::endl;
+        std::cout << "Compressed Size: " << getCompressedDataSize() << " bytes" << std::endl;
         
         if (cformat == compresstype::LZ78) {
             std::cout << "Dictionary Size: " << getDictionarySize() << " bytes" << std::endl;
@@ -673,11 +670,10 @@ public:
         _data.shrink_to_fit();
     }
 
+    ///@brief Resamples the frame, decompressing it first if it is compressed
     void resize(size_t newWidth, size_t newHeight, interpolation method = interpolation::NEAREST) {
         TIME_FUNCTION;
-        if (cformat != compresstype::RAW) {
-            throw std::runtime_error("Cannot resize a compressed frame. Decompress first.");
-        }
+        ensureRaw();
         if (newWidth == 0 || newHeight == 0) {
             throw std::invalid_argument("Target dimensions must be non-zero.");
         }
@@ -713,31 +709,39 @@ private:
         if (cformat != compresstype::LZ78) {
             throw std::runtime_error("Data is not LZ78 compressed");
         }
-
-        if (_compressedData.size() % 2 != 0) {
-            throw std::runtime_error("decompressFrameLZ78: corrupt stream (odd word count)");
+        if (_compressedData.size() % 3 != 0) {
+            throw std::runtime_error("decompressFrameLZ78: corrupt stream (not whole entries)");
         }
 
-        std::vector<std::vector<uint8_t>> dict;
-        dict.reserve(65536);
-        dict.emplace_back();
-        uint16_t nextdict = 1;
+        // each dictionary entry is its prefix entry plus one byte: sequences are rebuilt by
+        // walking the prefix links backwards straight into the output
+        std::vector<uint16_t> parent(65536, 0);
+        std::vector<uint8_t> last(65536, 0);
+        std::vector<uint32_t> length(65536, 0);
+        uint16_t nextDict = 1;
 
-        for (size_t i = 0; i < _compressedData.size(); i+=2) {
-            uint16_t cpos = _compressedData[i];
-            uint8_t byte = static_cast<uint8_t>(_compressedData[i+1]);
-            if (cpos >= dict.size()) {
+        _data.clear();
+        _data.reserve(sourceSize + 1);
+        for (size_t i = 0; i < _compressedData.size(); i += 3) {
+            uint16_t cpos = static_cast<uint16_t>(_compressedData[i] | (_compressedData[i + 1] << 8));
+            uint8_t byte = _compressedData[i + 2];
+            if (cpos >= nextDict) {
                 throw std::runtime_error("decompressFrameLZ78: invalid dictionary reference");
             }
-            std::vector<uint8_t> seq = dict[cpos];
-            seq.push_back(byte);
-            _data.insert(_data.end(), seq.begin(), seq.end());
-            if (nextdict < 65535) {
-                dict.push_back(std::move(seq));
-                nextdict++;
+            const uint32_t len = length[cpos] + 1;
+            const size_t start = _data.size();
+            _data.resize(start + len);
+            _data[start + len - 1] = byte;
+            for (size_t k = start + len - 1, e = cpos; e != 0; e = parent[e]) {
+                _data[--k] = last[e];
+            }
+            if (nextDict < 65535) {
+                parent[nextDict] = cpos;
+                last[nextDict] = byte;
+                length[nextDict] = len;
+                ++nextDict;
             } else {
-                dict.resize(1);
-                nextdict = 1;
+                nextDict = 1;
             }
         }
 
@@ -747,33 +751,37 @@ private:
                 throw std::runtime_error("decompressFrameLZ78: output size mismatch");
             }
         }
-
         _compressedData.clear();
         _compressedData.shrink_to_fit();
         cformat = compresstype::RAW;
-
         return *this;
     }
 
     frame& decompressFrameRLE() {
         TIME_FUNCTION;
-        std::vector<uint8_t> decompressed;
-        decompressed.reserve(sourceSize);
-        
-        if (_compressedData.size() % 2 != 0) {
-            throw std::runtime_error("something broke (decompressFrameRLE)");
+        std::vector<uint8_t> out;
+        out.reserve(sourceSize);
+        const size_t n = _compressedData.size();
+        size_t i = 0;
+        while (i < n) {
+            uint8_t c = _compressedData[i++];
+            if (c < 128) {
+                size_t count = size_t(c) + 1;
+                if (i + count > n) throw std::runtime_error("decompressFrameRLE: literal run past the end");
+                out.insert(out.end(), _compressedData.begin() + i, _compressedData.begin() + i + count);
+                i += count;
+            } else {
+                if (i >= n) throw std::runtime_error("decompressFrameRLE: repeat run past the end");
+                out.insert(out.end(), size_t(c) - 125, _compressedData[i++]);
+            }
         }
-        
-        for (size_t i = 0; i < _compressedData.size(); i += 2) {
-            uint16_t width = _compressedData[i];
-            uint8_t value = static_cast<uint8_t>(_compressedData[i+1]);
-            decompressed.insert(decompressed.end(), width, value);
+        if (sourceSize != 0 && out.size() != sourceSize) {
+            throw std::runtime_error("decompressFrameRLE: output size mismatch");
         }
-        
-        _data = std::move(decompressed);
+        _data = std::move(out);
         _compressedData.clear();
+        _compressedData.shrink_to_fit();
         cformat = compresstype::RAW;
-        
         return *this;
     }
 
@@ -917,16 +925,100 @@ private:
         return *this;
     }
 
+    ///@brief Appends src[from, to) to out as PackBits literal runs of at most 128 bytes
+    static void rleWriteLiterals(const std::vector<uint8_t>& src, size_t from, size_t to, std::vector<uint8_t>& out) {
+        while (from < to) {
+            size_t count = std::min<size_t>(128, to - from);
+            out.push_back(static_cast<uint8_t>(count - 1));
+            out.insert(out.end(), src.begin() + from, src.begin() + from + count);
+            from += count;
+        }
+    }
+
+    ///@brief Appends one LZ78 entry: 16-bit dictionary index (little endian) then the byte
+    static void lz78WriteEntry(uint16_t index, uint8_t byte, std::vector<uint8_t>& out) {
+        out.push_back(static_cast<uint8_t>(index & 0xFF));
+        out.push_back(static_cast<uint8_t>(index >> 8));
+        out.push_back(byte);
+    }
+
+    static constexpr int HUFFMAN_MAX_BITS = 15;
+
+    ///@brief A Huffman tree node: a leaf has sym >= 0 and no children
+    struct HuffmanNode {
+        uint64_t f;
+        int sym;
+        int left, right;
+    };
+
+    ///@brief Orders node indices so the priority queue pops the least frequent first
+    struct HuffmanNodeOrder {
+        const std::vector<HuffmanNode>* nodes;
+        bool operator()(int a, int b) const { return (*nodes)[a].f > (*nodes)[b].f; }
+    };
+
+    ///@brief Orders symbols by (code length, value), the canonical code order
+    struct HuffmanSymbolOrder {
+        const std::array<uint8_t, 256>* len;
+        bool operator()(int a, int b) const {
+            if ((*len)[a] != (*len)[b]) return (*len)[a] < (*len)[b];
+            return a < b;
+        }
+    };
+
+    ///@brief Huffman code lengths for a byte histogram, at most HUFFMAN_MAX_BITS. When the tree
+    ///       is too deep the counts are flattened (halved, kept nonzero) and it is rebuilt
+    ///@param freq Count of each byte value
+    ///@return Code length per byte value, 0 for values that never occur
+    static std::array<uint8_t, 256> huffmanLengths(std::array<uint64_t, 256> freq) {
+        while (true) {
+            std::vector<HuffmanNode> nodes;
+            nodes.reserve(512);
+            std::priority_queue<int, std::vector<int>, HuffmanNodeOrder> pq(HuffmanNodeOrder{&nodes});
+            for (int s = 0; s < 256; ++s) {
+                if (freq[s] > 0) {
+                    nodes.push_back({freq[s], s, -1, -1});
+                    pq.push(static_cast<int>(nodes.size()) - 1);
+                }
+            }
+            if (pq.size() == 1) {   // one symbol still needs a 1-bit code
+                nodes.push_back({0, -1, -1, -1});
+                pq.push(static_cast<int>(nodes.size()) - 1);
+            }
+            while (pq.size() > 1) {
+                int a = pq.top(); pq.pop();
+                int b = pq.top(); pq.pop();
+                nodes.push_back({nodes[a].f + nodes[b].f, -1, a, b});
+                pq.push(static_cast<int>(nodes.size()) - 1);
+            }
+            std::array<uint8_t, 256> len{};
+            int deepest = 0;
+            std::vector<std::pair<int, int>> stack{{pq.top(), 0}};
+            while (!stack.empty()) {
+                auto [n, depth] = stack.back();
+                stack.pop_back();
+                if (nodes[n].left < 0) {
+                    if (nodes[n].sym >= 0) {
+                        len[nodes[n].sym] = static_cast<uint8_t>(std::max(depth, 1));
+                        deepest = std::max(deepest, depth);
+                    }
+                    continue;
+                }
+                stack.push_back({nodes[n].left, depth + 1});
+                stack.push_back({nodes[n].right, depth + 1});
+            }
+            if (deepest <= HUFFMAN_MAX_BITS) return len;
+            for (auto& f : freq) if (f > 0) f = (f >> 1) | 1;
+        }
+    }
+
     static void huffmanCanonicalCodes(const std::array<uint8_t, 256>& codeLen,
                                       std::array<uint32_t, 256>& code) {
         // symbols sorted by (length, value) get consecutive codes
         std::vector<int> syms;
         for (int s = 0; s < 256; ++s)
             if (codeLen[s] > 0) syms.push_back(s);
-        std::sort(syms.begin(), syms.end(), [&](int a, int b) {
-            if (codeLen[a] != codeLen[b]) return codeLen[a] < codeLen[b];
-            return a < b;
-        });
+        std::sort(syms.begin(), syms.end(), HuffmanSymbolOrder{&codeLen});
         uint32_t c = 0;
         uint8_t prevLen = 0;
         for (int s : syms) {
@@ -941,61 +1033,49 @@ private:
         if (cformat != compresstype::HUFFMAN) {
             throw std::runtime_error("Data is not Huffman compressed");
         }
-        if (_compressedData.size() < 257) {
+        if (_compressedData.size() < 128) {
             throw std::runtime_error("decompressFrameHuffman: stream too short");
         }
 
         std::array<uint8_t, 256> codeLen{};
-        uint8_t maxLen = 0;
-        for (int s = 0; s < 256; ++s) {
-            codeLen[s] = static_cast<uint8_t>(_compressedData[s]);
-            maxLen = std::max(maxLen, codeLen[s]);
+        for (int s = 0; s < 256; s += 2) {
+            codeLen[s] = _compressedData[s / 2] & 0x0F;
+            codeLen[s + 1] = _compressedData[s / 2] >> 4;
         }
-        if (maxLen == 0 || maxLen > 32) {
-            throw std::runtime_error("decompressFrameHuffman: corrupt length table");
-        }
-
         std::array<uint32_t, 256> code{};
         huffmanCanonicalCodes(codeLen, code);
 
-        // (code, length) -> symbol
-        std::unordered_map<uint64_t, uint8_t> decode;
+        // every HUFFMAN_MAX_BITS-bit window maps straight to (symbol, length)
+        constexpr int B = HUFFMAN_MAX_BITS;
+        std::vector<uint16_t> table(size_t(1) << B, 0);   // symbol | length << 8, length 0 = invalid
         for (int s = 0; s < 256; ++s) {
-            if (codeLen[s] > 0) {
-                decode[(static_cast<uint64_t>(codeLen[s]) << 32) | code[s]] = static_cast<uint8_t>(s);
-            }
+            if (codeLen[s] == 0) continue;
+            uint32_t first = code[s] << (B - codeLen[s]);
+            uint32_t count = uint32_t(1) << (B - codeLen[s]);
+            for (uint32_t k = 0; k < count; ++k) table[first + k] = static_cast<uint16_t>(s | (codeLen[s] << 8));
         }
 
-        uint16_t lastBits = _compressedData[256];
         _data.clear();
-        _data.reserve(sourceSize);
-
+        _data.resize(sourceSize);
+        const uint8_t* in = _compressedData.data() + 128;
+        const size_t inLen = _compressedData.size() - 128;
+        size_t inPos = 0;
         uint64_t acc = 0;
-        int accLen = 0;
-        for (size_t w = 257; w < _compressedData.size() && _data.size() < sourceSize; ++w) {
-            int wordBits = (w + 1 == _compressedData.size()) ? lastBits : 16;
-            acc = (acc << wordBits) | (_compressedData[w] >> (16 - wordBits));
-            accLen += wordBits;
-
-            bool progressed = true;
-            while (progressed && _data.size() < sourceSize) {
-                progressed = false;
-                for (int len = 1; len <= maxLen && len <= accLen; ++len) {
-                    uint32_t candidate = static_cast<uint32_t>(acc >> (accLen - len));
-                    auto it = decode.find((static_cast<uint64_t>(len) << 32) | candidate);
-                    if (it != decode.end()) {
-                        _data.push_back(it->second);
-                        accLen -= len;
-                        acc &= (accLen > 0) ? ((1ull << accLen) - 1) : 0;
-                        progressed = true;
-                        break;
-                    }
-                }
+        int accBits = 0;
+        for (size_t o = 0; o < sourceSize; ++o) {
+            while (accBits <= 56) {   // refill; past the end the stream reads as zero bits
+                acc |= uint64_t(inPos < inLen ? in[inPos] : 0) << (56 - accBits);
+                ++inPos;
+                accBits += 8;
             }
-        }
-
-        if (sourceSize != 0 && _data.size() != sourceSize) {
-            throw std::runtime_error("decompressFrameHuffman: output size mismatch");
+            uint16_t e = table[acc >> (64 - B)];
+            int len = e >> 8;
+            if (len == 0 || inPos > inLen + 8) {
+                throw std::runtime_error("decompressFrameHuffman: corrupt stream");
+            }
+            _data[o] = static_cast<uint8_t>(e & 0xFF);
+            acc <<= len;
+            accBits -= len;
         }
 
         _compressedData.clear();
@@ -1106,15 +1186,15 @@ inline std::ostream& operator<<(std::ostream& os, frame& f) {
         os << " | " << f.getSourceSize() << "B -> " << f.getTotalCompressedSize() 
         << "B (ratio: " << std::fixed << std::setprecision(2) << f.getCompressionRatio() << ":1)";
     } else {
-        os << " | Size: " << f.getData().size() << "B";
+        os << " | Size: " << f.getCompressedData().size() << "B";
     }
     
-    // Data status
+    // Data status, without decompressing
     os << " | Data: ";
-    if (!f.getData().empty()) {
-        os << "raw(" << f.getData().size() << " bytes)";
-    } else if (f.getCompressedDataSize() > 0) {
-        os << "compressed(" << f.getCompressedDataSize() << " words)";
+    if (f.isCompressed()) {
+        os << "compressed(" << f.getCompressedDataSize() << " bytes)";
+    } else if (!f.getCompressedData().empty()) {
+        os << "raw(" << f.getCompressedData().size() << " bytes)";
     } else {
         os << "empty";
     }

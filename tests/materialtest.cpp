@@ -416,7 +416,7 @@ int main() {
                         // Insert the glowing voxel
                         octree.insert(1, pos, true, flagColor, lightStep, true, 10, 2.0f, 0.8f, 0.0f, 1.0f, 1.45f, Eigen::Vector3f::Zero(), Grid::BodyType::STATIC, 1.0f);
                         // Add explicit chromaticity for colored glowing 
-                        octree.setEmittance(pos, flagColor, 0.01f);
+                        octree.setEmittance(pos, flagColor * 2.0f, 0.01f);
                     } else {
                         // Fill backing layers with dark static voxels so it has a ceiling body above the light
                         octree.insert(1, pos, true, cBlack, lightStep, true, 100, 0.0f, 0.8f, 0.2f, 1.0f, 1.45f, Eigen::Vector3f::Zero(), Grid::BodyType::STATIC, 1.0f);
@@ -452,9 +452,9 @@ int main() {
     createTexturedBox(octree, Eigen::Vector3f( sp,  0,  0.0f), size, cPurple, 0.1f, 6, initType, mass);
 
     // LAYER 3: Glass
-    createGem(octree, Eigen::Vector3f(-sp,  sp, 0.0f), 0.45f, GemCut::OCTAHEDRON, cRuby, 0.1f, 7, initType, mass, 0.95f, 1.757f, Eigen::Vector3f(0.05f, 0.8f, 0.8f), Eigen::Vector3f(1.4360479f, 0.64583146f, 3.4556846f), Eigen::Vector3f(0.0052998009f, 0.014262926f, 210.80888f), true); 
+    createGem(octree, Eigen::Vector3f(-sp,  sp, 0.0f), 0.45f, GemCut::OCTAHEDRON, cRuby, 0.1f, 7, initType, mass, 0.95f, 1.757f, Eigen::Vector3f(0.3f, 4.8f, 4.8f), Eigen::Vector3f(1.4360479f, 0.64583146f, 3.4556846f), Eigen::Vector3f(0.0052998009f, 0.014262926f, 210.80888f), true); 
     createBox(octree, Eigen::Vector3f(  0,  sp, 0.0f), size * 0.5, cBlue,   0.0f, 0.01f, 0.0f, 0.89f, 1.309f, Eigen::Vector3f(0.08f, 0.02f, 0.01f), 8, initType, mass, 0.5, Eigen::Vector3f(0.54727636f, 0.15459328f, 0.13445437f), Eigen::Vector3f(0.0053423668f, 0.019974298f, 10.596549f), true); 
-    createGem(octree, Eigen::Vector3f( sp,  sp, 0.0f), 0.45f, GemCut::HEXAGONAL_BIPYRAMID, cAmethyst, 0.1f, 9, initType, mass, 0.97f, 1.534f, Eigen::Vector3f(0.8f, 0.6f, 0.05f), Eigen::Vector3f(0.696,0.407,0.897), Eigen::Vector3f(0.0046,0.013, 97.934), true);
+    createGem(octree, Eigen::Vector3f( sp,  sp, 0.0f), 0.45f, GemCut::HEXAGONAL_BIPYRAMID, cAmethyst, 0.1f, 9, initType, mass, 0.97f, 1.534f, Eigen::Vector3f(4.8f, 3.6f, 0.3f), Eigen::Vector3f(0.696,0.407,0.897), Eigen::Vector3f(0.0046,0.013, 97.934), true);
 
     std::cout << "Optimizing and Generating LODs..." << std::endl;
     // octree.generateLODs();

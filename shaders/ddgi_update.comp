@@ -64,7 +64,7 @@ void main() {
         } else {
             dist = t;
             GPURenderData hp = brickPoint(hitIndex);
-            vec4 albedo = unpackRGBA8(hp.color);
+            vec4 albedo = unpackAlbedo(hp.color);
             GPUMaterial hm = materials[hp.materialIdx];
 
             float tHit, tExit;
@@ -96,7 +96,7 @@ void main() {
                         float sT;
                         int occl = voxelTraverse(hitPoint + nrm * 1e-3, L, sInvD, dL - 1e-2, sIdx, sT);
                         if (occl != 1 || sIdx == int(lightIdx)) {
-                            vec4 la = unpackRGBA8(lp.color);
+                            vec4 la = unpackAlbedo(lp.color);
                             GPUMaterial lm = materials[lp.materialIdx];
                             vec3 Le = la.rgb * unpackRGB9E5(lm.chromaticity);
                             float G = geometryTerm(ndl, cosAtLight, d2);

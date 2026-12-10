@@ -195,6 +195,8 @@ static PFN_vkCmdBuildAccelerationStructuresKHR pfn_vkCmdBuildAccelerationStructu
 static PFN_vkDestroyAccelerationStructureKHR pfn_vkDestroyAccelerationStructureKHR = nullptr;
 static PFN_vkGetAccelerationStructureDeviceAddressKHR pfn_vkGetAccelerationStructureDeviceAddressKHR = nullptr;
 static constexpr uint32_t VCT_RES = 128;
+///@brief Floats per guide pixel: r, g, b, depth, object id, normal xyz (guide_gbuffer.comp)
+static constexpr uint32_t GUIDE_STRIDE = 8;
 static constexpr uint32_t WF_PATH_STRIDE = 6 * 4 * sizeof(float);
 static constexpr uint32_t WF_PATHHIT_STRIDE= 2 * 4 * sizeof(float);
 static constexpr uint32_t WF_SHADOW_STRIDE = 4 * 4 * sizeof(float);
@@ -412,6 +414,7 @@ struct GpuContext {
     ComputeLayout fastLayout;
     ComputeLayout smoothLayout;
     ComputeLayout blendLayout;
+    ComputeLayout presentLayout;
     ComputeLayout guidedCoeffLayout;
     ComputeLayout samplePlanLayout;
     ComputeLayout wfLayout;
@@ -419,8 +422,10 @@ struct GpuContext {
     ComputeLayout svgfMomentsLayout;
 
     VkPipeline fastPipeline = VK_NULL_HANDLE;
+    VkPipeline guidePipeline = VK_NULL_HANDLE;
     VkPipeline smoothPipeline = VK_NULL_HANDLE;
     VkPipeline blendPipeline = VK_NULL_HANDLE;
+    VkPipeline presentPipeline = VK_NULL_HANDLE;
     VkPipeline guidedCoeffPipeline = VK_NULL_HANDLE;
     VkPipeline samplePlanPipeline = VK_NULL_HANDLE;
     VkPipeline wfInitPipe = VK_NULL_HANDLE;
@@ -451,6 +456,7 @@ struct GpuContext {
     GpuBuffer lightBuffer;
     GpuBuffer fogBuffer;
     GpuBuffer finalOutBuffer[FRAME_SLOTS];
+    GpuBuffer presentBuffer[FRAME_SLOTS];   ///< superblended output as 8-bit sRGB RGB, read by the host
     GpuBuffer finalScratchBuffer;
     GpuBuffer lowResOutBuffer;
     GpuBuffer adaptiveBuffer;
@@ -864,10 +870,38 @@ struct GpuContext {
         return pipeline;
     }
 
-    void ensureFrameSlot(uint32_t slot, VkDeviceSize outSize) {
-        ensureBuffer(frameStaging[slot], outSize,
-                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                     GpuMemory::HostCached);
+    ///@brief Bytes of a presented frame: 3 per pixel, written 4 pixels (3 words) at a time
+    static VkDeviceSize presentBytes(uint32_t pixels) {
+        return VkDeviceSize((pixels + 3u) / 4u) * 12u;
+    }
+
+    ///@brief Makes sure a host-readable buffer can hold a presented frame of this many pixels
+    void ensurePresentTarget(GpuBuffer& dst, uint32_t pixels) {
+        ensureBuffer(dst, presentBytes(pixels), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, GpuMemory::HostCached);
+    }
+
+    ///@brief Records the present pass: linear float colour (rgb first, stride floats per pixel)
+    ///       to 8-bit sRGB RGB bytes in dst, then makes dst visible to the host. dst must already
+    ///       be sized with ensurePresentTarget
+    void recordPresent(VkCommandBuffer cmd, VkBuffer src, uint32_t stride, uint32_t pixels, GpuBuffer& dst) {
+        writeSet(presentLayout, frameSet(presentLayout), {{0, src}, {1, dst}});
+        passBarrier(cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentLayout.layout, 0, 1, &frameSet(presentLayout), 0, nullptr);
+        uint32_t pc[2] = {pixels, stride};
+        vkCmdPushConstants(cmd, presentLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        vkCmdDispatch(cmd, ((pixels + 3u) / 4u + 63u) / 64u, 1, 1);
+
+        VkBufferMemoryBarrier toHost{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        toHost.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toHost.buffer = dst;
+        toHost.offset = 0;
+        toHost.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                             0, nullptr, 1, &toHost, 0, nullptr);
     }
 
     VkShaderModule createShaderModule(VkDevice& device, const std::string& path) {
@@ -1034,21 +1068,25 @@ struct GpuContext {
 
         const VkDescriptorType UBO = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         const VkDescriptorType SSBO = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        // fast frame: 0-5 scene, 6 TLAS, 7 adaptive, 8 materials, 9-10 radiance volume, 11-15 brick world
-        fastLayout = makeComputeLayout(16, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+        // fast frame and guide: 0-5 scene, 6 TLAS, 7 adaptive, 8 materials, 9-10 radiance volume,
+        // 11-15 brick world, 16 guide output
+        fastLayout = makeComputeLayout(17, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
                                                   {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, {10, UBO}, {15, UBO}}, 0);
         smoothLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 8);
-        blendLayout = makeComputeLayout(5, SSBO, {}, sizeof(int) * 5 + sizeof(float));
-        // guided-filter coefficients: guide (full), PT (low), coeff out, gbuffer
-        guidedCoeffLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 5);
-        samplePlanLayout = makeComputeLayout(3, SSBO, {}, sizeof(int) * 6);
+        blendLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 5 + sizeof(float));
+        presentLayout = makeComputeLayout(2, SSBO, {}, sizeof(uint32_t) * 2);
+        // guided-filter coefficients: guide (full), PT (low), coeff out
+        guidedCoeffLayout = makeComputeLayout(3, SSBO, {}, sizeof(int) * 5);
+        samplePlanLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 7);
         // SVGF reproject: 7 storage buffers and the current camera at binding 7
         svgfReprojectLayout = makeComputeLayout(8, SSBO, {{7, UBO}}, sizeof(float) * 16 + sizeof(int) * 5);
         svgfMomentsLayout = makeComputeLayout(6, SSBO, {}, sizeof(int) * 2 + sizeof(float) * 3);
 
         fastPipeline = makeComputePipeline(fastLayout, "./bin/fast_raytrace_hw.spv");
+        guidePipeline = makeComputePipeline(fastLayout, "./bin/guide_gbuffer.spv");
         smoothPipeline = makeComputePipeline(smoothLayout, "./bin/smooth.spv");
         blendPipeline = makeComputePipeline(blendLayout, "./bin/blend.spv");
+        presentPipeline = makeComputePipeline(presentLayout, "./bin/present.spv");
         guidedCoeffPipeline = makeComputePipeline(guidedCoeffLayout, "./bin/guided_coeff.spv");
         samplePlanPipeline = makeComputePipeline(samplePlanLayout, "./bin/sample_plan.spv");
         svgfReprojectPipe = makeComputePipeline(svgfReprojectLayout, "./bin/svgf_reproject.spv");
@@ -1220,14 +1258,15 @@ struct GpuContext {
 
     ///@brief Records and submits the fast pipeline over the whole frame, no wait.
     ///@return The slot index this frame was submitted on; pass it to awaitFastFullFrame.
-    uint32_t submitFastFullFrame(int width, int height, VkDeviceSize outSize) {
+    uint32_t submitFastFullFrame(int width, int height) {
         const uint32_t slot = frameSlot;   // beginFrame waited for its previous use
-        ensureFrameSlot(slot, outSize);
+        const uint32_t pixels = uint32_t(width) * uint32_t(height);
+        ensurePresentTarget(frameStaging[slot], pixels);
         writeFastDescriptors();
         vctPreparePending(slot);
 
         VkCommandBuffer cmd = rec();
-        passBarrier(cmd);   // after the previous frame's copy out of outBuffer
+        passBarrier(cmd);   // after the previous frame's present out of outBuffer
         const int vctTimer = gpuTimerBegin(cmd);
         vctRecordPending(cmd, slot);
         gpuTimerEnd(cmd, vctTimer, "radiance volume");
@@ -1238,33 +1277,9 @@ struct GpuContext {
         vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
         gpuTimerEnd(cmd, fastTimer, "fast frame");
 
-        VkBufferMemoryBarrier toXfer{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        toXfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        toXfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        toXfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toXfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toXfer.buffer = outBuffer;
-        toXfer.offset = 0;
-        toXfer.size = VK_WHOLE_SIZE;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                             0, nullptr, 1, &toXfer, 0, nullptr);
-
-        VkBufferCopy copyRegion{};
-        copyRegion.size = outSize;
-        vkCmdCopyBuffer(cmd, outBuffer, frameStaging[slot], 1, &copyRegion);
-
-        VkBufferMemoryBarrier toHost{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        toHost.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toHost.buffer = frameStaging[slot];
-        toHost.offset = 0;
-        toHost.size = VK_WHOLE_SIZE;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_HOST_BIT, 0,
-                             0, nullptr, 1, &toHost, 0, nullptr);
+        const int presentTimer = gpuTimerBegin(cmd);
+        recordPresent(cmd, outBuffer, 5, pixels, frameStaging[slot]);
+        gpuTimerEnd(cmd, presentTimer, "present");
 
         submitFrame();
         return slot;
@@ -1274,10 +1289,18 @@ struct GpuContext {
     ///       camera uniform buffer, the descriptor set and outBuffer, so the next frame may
     ///       only write them once the previous one has finished.
 
-    const float* readbackSlot(uint32_t slot) {
+    ///@brief The fast frame presented on slot, as 8-bit sRGB RGB bytes
+    const uint8_t* readbackSlot(uint32_t slot) {
         if (slot >= FRAME_SLOTS || !frameStaging[slot].mapped) return nullptr;
         invalidateBuffer(frameStaging[slot]);
-        return static_cast<const float*>(frameStaging[slot].mapped);
+        return static_cast<const uint8_t*>(frameStaging[slot].mapped);
+    }
+
+    ///@brief The superblended frame presented on slot, as 8-bit sRGB RGB bytes
+    const uint8_t* presentedSlot(uint32_t slot) {
+        if (slot >= FRAME_SLOTS || !presentBuffer[slot].mapped) return nullptr;
+        invalidateBuffer(presentBuffer[slot]);
+        return static_cast<const uint8_t*>(presentBuffer[slot].mapped);
     }
 
     void updateFogBuffer(const std::vector<GPUFogVolume>& vols) { uploadVector(fogBuffer, vols); }
@@ -1313,15 +1336,23 @@ struct GpuContext {
     void updateEmissiveProxyBuffer(const std::vector<GPURenderData>& points) { uploadVector(fastPointBuffer, points); }
 
 
-    ///@brief Copies the fast frame just submitted (in outBuffer) into guideBuffer, on the GPU
-    ///@param size Bytes of guide data (width * height * 5 floats)
-    ///@return False if the sample planning pipeline is unavailable
-    bool keepGuideOnGpu(VkDeviceSize size) {
-        if (!samplePlanPipeline) return false;
-        ensureBuffer(guideBuffer, size,
-                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        recordCopy(outBuffer, guideBuffer, size, "guide copy");
-        return true;
+    ///@brief Records the superblended guide pass into guideBuffer: what every full-resolution
+    ///       pixel sees (albedo composited through transparency, depth, object id, normal),
+    ///       without lighting and without a readback
+    ///@param width Guide width in pixels
+    ///@param height Guide height in pixels
+    void recordGuide(int width, int height) {
+        ensureBuffer(guideBuffer, VkDeviceSize(width) * VkDeviceSize(height) * GUIDE_STRIDE * sizeof(float),
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        writeFastDescriptors();
+        VkCommandBuffer cmd = rec();
+        const int timer = gpuTimerBegin(cmd);
+        passBarrier(cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, guidePipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fastLayout.layout,
+                                0, 1, &frameSet(fastLayout), 0, nullptr);
+        vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
+        gpuTimerEnd(cmd, timer, "guide");
     }
 
     ///@brief Plans per-pixel sample counts from guideBuffer: writes adaptiveBuffer and seeds outBuffer
@@ -1332,8 +1363,11 @@ struct GpuContext {
     ///@param samplesPerPixel Maximum samples per path traced pixel
     ///@param minSamples Minimum samples per path traced pixel
     void planSamplesOnGpu(int width, int height, int lowW, int lowH, int samplesPerPixel, int minSamples) {
-        writeSet(samplePlanLayout, frameSet(samplePlanLayout), {{0, guideBuffer}, {1, adaptiveBuffer}, {2, outBuffer}});
-        int pc[6] = {width, height, lowW, lowH, samplesPerPixel, minSamples};
+        // the history SVGF wrote last frame, if it describes this resolution
+        const bool history = svgfEnabled && svgfHistValid && svgfWidth == uint32_t(lowW) && svgfHeight == uint32_t(lowH);
+        writeSet(samplePlanLayout, frameSet(samplePlanLayout), {{0, guideBuffer}, {1, adaptiveBuffer}, {2, outBuffer},
+                                                                {3, history ? svgfHistBuffer[1 - svgfHistSlot].buffer : VK_NULL_HANDLE}});
+        int pc[7] = {width, height, lowW, lowH, samplesPerPixel, minSamples, history ? 1 : 0};
         VkCommandBuffer cmd = rec();
         const int timer = gpuTimerBegin(cmd);
         passBarrier(cmd);
@@ -1345,18 +1379,12 @@ struct GpuContext {
         gpuTimerEnd(cmd, timer, "sample plan");
     }
 
-    ///@brief Puts the kept guide frame back into outBuffer for the blend pass
-    ///@param size Bytes of guide data
-    void restoreGuideFromGpu(VkDeviceSize size) {
-        recordCopy(guideBuffer, outBuffer, size);
-    }
-
     void ensureLowResBuffer(uint32_t size) {
         ensureBuffer(lowResOutBuffer, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     }
 
     void ensureFinalOutSlot(uint32_t slot, uint32_t finalSize) {
-        ensureBuffer(finalOutBuffer[slot], finalSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, GpuMemory::HostCached);
+        ensureBuffer(finalOutBuffer[slot], finalSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     }
 
     void dispatchSmoothPasses(int width, int height, int samples, int iters, bool toFinal, bool deferFinalWait = false, int useAlbedo = 1,
@@ -1369,6 +1397,7 @@ struct GpuContext {
             finalTarget = finalScratchBuffer;
         } else {
             ensureFinalOutSlot(postSlot, finalSize);
+            ensurePresentTarget(presentBuffer[postSlot], uint32_t(width) * uint32_t(height));
             finalTarget = finalOutBuffer[postSlot];
         }
 
@@ -1408,6 +1437,7 @@ struct GpuContext {
             gpuTimerEnd(cmd, timer, "denoise filter");
 
             if (finalPass && !intermediate) {
+                recordPresent(cmd, finalTarget, 3, uint32_t(width) * uint32_t(height), presentBuffer[postSlot]);
                 if (deferFinalWait) submitFrame();
                 else finish();
             }
@@ -1543,13 +1573,13 @@ struct GpuContext {
         uint32_t finalSize = width * height * 3 * sizeof(float);
         const uint32_t postSlot = frameSlot;
         ensureFinalOutSlot(postSlot, finalSize);
+        ensurePresentTarget(presentBuffer[postSlot], uint32_t(width) * uint32_t(height));
 
         ensureBuffer(guidedCoeffBuffer, VkDeviceSize(lowW) * lowH * 24 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 
-        VkBuffer gbuf = gbufferBuffer ? gbufferBuffer : adaptiveBuffer;
-        writeSet(guidedCoeffLayout, frameSet(guidedCoeffLayout), {{0, outBuffer}, {1, lowResOutBuffer}, {2, guidedCoeffBuffer}, {3, gbuf}});
+        writeSet(guidedCoeffLayout, frameSet(guidedCoeffLayout), {{0, guideBuffer}, {1, lowResOutBuffer}, {2, guidedCoeffBuffer}});
         writeSet(blendLayout, frameSet(blendLayout), {
-            {0, outBuffer}, {1, lowResOutBuffer}, {2, finalOutBuffer[postSlot]}, {3, guidedCoeffBuffer}, {4, gbuf}});
+            {0, guideBuffer}, {1, lowResOutBuffer}, {2, finalOutBuffer[postSlot]}, {3, guidedCoeffBuffer}});
 
         VkCommandBuffer cmd = rec();
         const int blendTimer = gpuTimerBegin(cmd);
@@ -1576,12 +1606,15 @@ struct GpuContext {
         vkCmdPushConstants(cmd, blendLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
         gpuTimerEnd(cmd, blendTimer, "blend");
+        const int presentTimer = gpuTimerBegin(cmd);
+        recordPresent(cmd, finalOutBuffer[postSlot], 3, uint32_t(width) * uint32_t(height), presentBuffer[postSlot]);
+        gpuTimerEnd(cmd, presentTimer, "present");
         if (deferWait) submitFrame();
         else finish();
     }
 
 ///@brief Extra extend/shade rounds per sample for refraction and internal reflection
-static constexpr int WF_TRANSPARENT_ROUNDS = 8;
+static constexpr int WF_TRANSPARENT_ROUNDS = 12;
 
 struct WFPushConstants {
     int parity;

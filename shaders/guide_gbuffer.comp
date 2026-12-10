@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "fast_common.glsl"
+
+const int GUIDE_STRIDE = 8;
+layout(std430, binding = 16) writeonly buffer GuideBuffer { float guide[]; };
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= cam.width || coord.y >= cam.height) return;
+
+    float px = (2.0 * (float(coord.x) + 0.5) / float(cam.width) - 1.0) * cam.tanfovx;
+    float py = (1.0 - 2.0 * (float(coord.y) + 0.5) / float(cam.height)) * cam.tanfovy;
+    vec3 rayDir = normalize(cam.dir + cam.right * px + cam.up * py);
+    Ray ray = makeRay(cam.origin, rayDir);
+
+    HitData hits[MAX_HITS];
+    int hitCount = voxelTraverse(ray, hits);
+
+    vec3 accum = vec3(0.0);
+    vec3 trans = vec3(1.0);
+    int prevOid = 0;
+    bool hasPrev = false;
+
+    for (int i = 0; i < hitCount; i++) {
+        if (max(max(trans.r, trans.g), trans.b) < 0.01) break;
+        GPURenderData hp = hits[i].pt;
+        vec4 albedo = unpackAlbedo(hp.color);
+        GPUMaterial mat = materials[hp.materialIdx];
+        bool emitter = mat.chromaticity != 0u;
+
+        if (hasPrev && hp.objectId == prevOid && !emitter) {
+            float thickness = max(0.0, hits[i].tExit - hits[i].t);
+            trans *= exp(-unpackRGB9E5(mat.absorption) * thickness);
+            continue;
+        }
+
+        vec3 colour = albedo.rgb;
+        float coverage = 1.0;
+        if (emitter) {
+            vec3 e = unpackRGB9E5(mat.chromaticity);
+            colour = max(e, albedo.rgb * e);
+        } else {
+            float cosT = clamp(dot(-ray.dir, hits[i].normal), 0.0, 1.0);
+            float fres = 0.04 + 0.96 * pow(1.0 - cosT, 5.0);
+            coverage = clamp(mix(albedo.a, 1.0, fres) + 0.10 * (1.0 - albedo.a), 0.0, 1.0);
+        }
+        accum += trans * colour * coverage;
+        trans *= 1.0 - coverage;
+        prevOid = hp.objectId;
+        hasPrev = true;
+    }
+    accum = clamp(accum + trans * sampleSkybox(rayDir), 0.0, 1.0);
+
+    uint o = uint(coord.y * cam.width + coord.x) * uint(GUIDE_STRIDE);
+    vec3 n = hitCount > 0 ? hits[0].normal : vec3(0.0);
+    guide[o + 0u] = accum.r;
+    guide[o + 1u] = accum.g;
+    guide[o + 2u] = accum.b;
+    guide[o + 3u] = hitCount > 0 ? hits[0].t : 1e30;
+    guide[o + 4u] = hitCount > 0 ? float(hits[0].pt.objectId) : -1.0;
+    guide[o + 5u] = n.x;
+    guide[o + 6u] = n.y;
+    guide[o + 7u] = n.z;
+}

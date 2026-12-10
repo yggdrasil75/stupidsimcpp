@@ -10,7 +10,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 #endif
 
 const int COEFF_STRIDE = 24;
-const int GBUF_STRIDE  = 8;
+const int GUIDE_STRIDE = 8;
 
 layout(push_constant) uniform Push {
     int width;
@@ -21,15 +21,20 @@ layout(push_constant) uniform Push {
     int samples;
 } pc;
 
-layout(std430, binding = 0) readonly buffer FastBuf { float fastData[]; };
+layout(std430, binding = 0) readonly buffer GuideBuf { float fastData[]; };
 layout(std430, binding = 1) readonly buffer PBRBuf  { float pbrData[]; };
 layout(std430, binding = 2) writeonly buffer OutBuf { float outData[]; };
 layout(std430, binding = 3) readonly buffer CoeffBuf { float coeff[]; };
-layout(std430, binding = 4) readonly buffer GBuf { float gbuf[]; };
 
-vec3 gbufNormalFull(int px, int py) {
-    int gi = (py * pc.width + px) * GBUF_STRIDE;
-    return vec3(gbuf[gi + 3], gbuf[gi + 4], gbuf[gi + 5]);
+vec3 albedoFloor(vec3 g) { return max(g, vec3(0.02)); }
+
+vec3 tapIrradiance(int lx, int ly, int pIdx, float invSamples) {
+    int gx = clamp(int((float(lx) + 0.5) * float(pc.width) / float(pc.lowW)), 0, pc.width - 1);
+    int gy = clamp(int((float(ly) + 0.5) * float(pc.height) / float(pc.lowH)), 0, pc.height - 1);
+    int gi = (gy * pc.width + gx) * GUIDE_STRIDE;
+    vec3 g = vec3(fastData[gi], fastData[gi + 1], fastData[gi + 2]);
+    vec3 p = vec3(pbrData[pIdx], pbrData[pIdx + 1], pbrData[pIdx + 2]) * invSamples;
+    return max(p, vec3(0.0)) / albedoFloor(g);
 }
 
 void buildFeatures(vec3 g, vec3 n, out float phi[BMFR_K]) {
@@ -56,7 +61,7 @@ void main() {
     int y = int(gl_GlobalInvocationID.y);
     if (x >= pc.width || y >= pc.height) return;
 
-    int fastIdx = (y * pc.width + x) * 5;
+    int fastIdx = (y * pc.width + x) * GUIDE_STRIDE;
     vec3  guideC    = vec3(fastData[fastIdx], fastData[fastIdx + 1], fastData[fastIdx + 2]);
     float fastDepth = fastData[fastIdx + 3];
     int   fastObj   = int(fastData[fastIdx + 4]);
@@ -69,6 +74,9 @@ void main() {
     int ly0 = int(floor(fly));
     float fx = flx - float(lx0);
     float fy = fly - float(ly0);
+
+    vec3 irrMin = vec3(1e30);
+    vec3 irrMax = vec3(0.0);
 
     float sumW = 0.0;
     float sumT[BMFR_K][3];
@@ -91,6 +99,9 @@ void main() {
         float wZ = exp(-(dz * dz) / (2.0 * 0.05 * 0.05));
         float wB = (i == 0 ? 1.0 - fx : fx) * (j == 0 ? 1.0 - fy : fy);
         float w = max(wB, 1e-4) * wZ;
+        vec3 irr = tapIrradiance(nx, ny, pIdx, invSamples);
+        irrMin = min(irrMin, irr);
+        irrMax = max(irrMax, irr);
 
         int ci = (ny * pc.lowW + nx) * COEFF_STRIDE;
         for (int k = 0; k < BMFR_K; ++k) {
@@ -111,6 +122,9 @@ void main() {
             int pIdx = (ny * pc.lowW + nx) * 5;
             if (int(pbrData[pIdx + 4]) != fastObj) continue;
             float w = exp(-float(dx * dx + dy * dy) / (2.0 * 1.5 * 1.5));
+            vec3 irr = tapIrradiance(nx, ny, pIdx, invSamples);
+            irrMin = min(irrMin, irr);
+            irrMax = max(irrMax, irr);
             int ci = (ny * pc.lowW + nx) * COEFF_STRIDE;
             for (int k = 0; k < BMFR_K; ++k) {
                 sumT[k][0] += coeff[ci + k * 3 + 0] * w;
@@ -126,14 +140,15 @@ void main() {
     if (sumW > 0.0) {
         float invW = 1.0 / sumW;
         float phi[BMFR_K];
-        buildFeatures(guideC, gbufNormalFull(x, y), phi);
+        buildFeatures(guideC, vec3(fastData[fastIdx + 5], fastData[fastIdx + 6], fastData[fastIdx + 7]), phi);
         result = vec3(0.0);
         for (int k = 0; k < BMFR_K; ++k) {
             result.r += sumT[k][0] * invW * phi[k];
             result.g += sumT[k][1] * invW * phi[k];
             result.b += sumT[k][2] * invW * phi[k];
         }
-        result = max(result, vec3(0.0));
+        vec3 a = albedoFloor(guideC);
+        result = clamp(result / a, irrMin * 0.9, irrMax * 1.1) * a;
     } else {
         result = guideC;
     }

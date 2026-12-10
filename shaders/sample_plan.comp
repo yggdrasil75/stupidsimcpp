@@ -9,11 +9,34 @@ layout(push_constant) uniform Push {
     int lowH;
     int samplesPerPixel;
     int minSamples;
+    int useHistory;
 } pc;
 
-layout(std430, binding = 0) readonly buffer GuideBuf { float guide[]; };       // width*height*5
+const int GUIDE_STRIDE = 8;
+layout(std430, binding = 0) readonly buffer GuideBuf { float guide[]; };       // width*height*GUIDE_STRIDE
 layout(std430, binding = 1) writeonly buffer AdaptiveBuf { float adaptive[]; }; // lowW*lowH*5
 layout(std430, binding = 2) writeonly buffer SeedBuf { float seed[]; };         // lowW*lowH*5
+layout(std430, binding = 3) readonly buffer HistBuf { float hist[]; };          // last frame's SVGF history
+
+const int HIST_STRIDE = 12;
+// A pixel whose temporal history is this short (a disocclusion, a silhouette the camera moved
+// across, the first frames) has little to average with, so it gets FRESH_SAMPLES samples
+const float FRESH_HISTORY = 4.0;
+const int FRESH_SAMPLES = 4;
+
+///@brief Shortest SVGF history around a path traced pixel in the previous frame; the 3x3
+///       window covers the camera moving by about a pixel between frames
+float shortestHistory(int lx, int ly) {
+    if (pc.useHistory == 0) return 0.0;
+    float h = 1e30;
+    for (int dy = -1; dy <= 1; ++dy)
+    for (int dx = -1; dx <= 1; ++dx) {
+        int nx = clamp(lx + dx, 0, pc.lowW - 1);
+        int ny = clamp(ly + dy, 0, pc.lowH - 1);
+        h = min(h, hist[(ny * pc.lowW + nx) * HIST_STRIDE + 5]);
+    }
+    return h;
+}
 
 void main() {
     int lx = int(gl_GlobalInvocationID.x);
@@ -31,12 +54,12 @@ void main() {
     float lumMax = -1e30;
     float depthMin = 1e30;
     float depthMax = -1e30;
-    float firstObj = guide[(y0 * pc.width + x0) * 5 + 4];
+    float firstObj = guide[(y0 * pc.width + x0) * GUIDE_STRIDE + 4];
     bool objEdge = false;
 
     for (int y = y0; y < y1; ++y) {
         for (int x = x0; x < x1; ++x) {
-            int gi = (y * pc.width + x) * 5;
+            int gi = (y * pc.width + x) * GUIDE_STRIDE;
             float lum = 0.2126 * guide[gi] + 0.7152 * guide[gi + 1] + 0.0722 * guide[gi + 2];
             lumMin = min(lumMin, lum);
             lumMax = max(lumMax, lum);
@@ -57,6 +80,7 @@ void main() {
     float importance = 0.15 + 1.5 * contrast + 0.4 * (objEdge ? 1.0 : 0.0) + 0.4 * depthEdge;
     importance = clamp(importance, 0.0, 1.0);
     int req = clamp(int(floor(float(pc.samplesPerPixel) * importance + 0.5)), pc.minSamples, pc.samplesPerPixel);
+    if (shortestHistory(lx, ly) < FRESH_HISTORY) req = max(req, min(FRESH_SAMPLES, pc.samplesPerPixel));
 
     int ai = (ly * pc.lowW + lx) * 5;
     adaptive[ai]     = 0.0;
@@ -71,5 +95,5 @@ void main() {
     seed[ai + 1] = 0.0;
     seed[ai + 2] = 0.0;
     seed[ai + 3] = 0.0;
-    seed[ai + 4] = guide[(cy * pc.width + cx) * 5 + 4];
+    seed[ai + 4] = guide[(cy * pc.width + cx) * GUIDE_STRIDE + 4];
 }

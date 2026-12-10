@@ -364,6 +364,10 @@ struct LightingPass {
 };
 
 static void applyLighting(Grid::Octree<int>& octree, const LightingPass& p) {
+    // bodies first: removing a baked body restores the sky pixels it covered, which would paint
+    // the previous pass's sky over the new background
+    octree.removeSkyBody(cfg::SKY_SUN);
+    octree.removeSkyBody(cfg::SKY_MOON);
     octree.setBackgroundColor(p.sky);
     octree.setSkylight(p.skylight);
     auto to255 = [](float v) { return static_cast<uint8_t>(std::clamp(v * 255.0f, 0.0f, 255.0f)); };

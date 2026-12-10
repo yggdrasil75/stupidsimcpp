@@ -386,6 +386,15 @@ vec4 unpackRGBA8(uint c) {
     return vec4(float(c & 0xFF) / 255.0, float((c >> 8) & 0xFF) / 255.0, float((c >> 16) & 0xFF) / 255.0, float((c >> 24) & 0xFF) / 255.0);
 }
 
+vec3 srgbToLinear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+
+vec4 unpackAlbedo(uint c) {
+    vec4 v = unpackRGBA8(c);
+    return vec4(srgbToLinear(v.rgb), v.a);
+}
+
 vec3 unpackRGB9E5(uint c) {
     if (c == 0u) return vec3(0.0);
     int e = int(c >> 27) - 15;
@@ -728,7 +737,7 @@ float reservoirTargetAt(SurfCtx s, uint lightIdx) {
     float G = geometryTerm(ndl, cosAtLight, d2);
     if (G <= 0.0) return 0.0;
 
-    vec4 la = unpackRGBA8(lp.color);
+    vec4 la = unpackAlbedo(lp.color);
     vec3 Le = la.rgb * unpackRGB9E5(lm.chromaticity);
 
     float NdotV = max(1e-4, dot(s.n, s.V));
@@ -919,7 +928,7 @@ void mediumSegment(int voxIdx, float dist, inout vec3 throughput, inout vec3 rad
     vec3 sigmaA = unpackRGB9E5(mData.absorption);
     vec3 segTrans = exp(-sigmaA * dist);
     if (mData.chromaticity != 0u) {
-        vec3 emission = unpackRGBA8(medData.color).rgb * unpackRGB9E5(mData.chromaticity);
+        vec3 emission = unpackAlbedo(medData.color).rgb * unpackRGB9E5(mData.chromaticity);
         vec3 pathLen = mix(vec3(dist), (vec3(1.0) - segTrans) / max(sigmaA, vec3(1e-5)), greaterThan(sigmaA, vec3(1e-5)));
         radiance += throughput * emission * pathLen;
     }

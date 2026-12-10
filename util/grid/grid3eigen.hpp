@@ -797,7 +797,8 @@ public:
                         float u = (static_cast<float>(x) + 0.5f) / skyW;
                         Vec3 skyDir = skybox_.uvToDir(u, v);
                         Vec3 color = skybox_.sampleVector(skyDir);
-                        skyDataCache_[y * skyW + x] = Eigen::Vector4f(color.x(), color.y(), color.z(), 1.0f);
+                        Vec3 linear = srgbToLinear(color);   // the sky is authored in display colours
+                        skyDataCache_[y * skyW + x] = Eigen::Vector4f(linear.x(), linear.y(), linear.z(), 1.0f);
                     }
                 }
             }
@@ -1839,6 +1840,7 @@ public:
     void setBackgroundColor(const Vec3& color) { 
         backgroundColor_ = color; 
         skybox_.setBackground(color.x(), color.y(), color.z(), 1.0f);
+        skyboxVersion_++;
     }
 
     ///@brief Gets current base skybox base coloring output fallback values
@@ -2568,13 +2570,13 @@ public:
     ///@param tolerance Permissive distance allowance bounding precise location
     ///@return Valid material mapping index array offset or -1 on invalid block
     int getRenderMaterialIndex(const Vec3& pos, float tolerance = 0.0001f) {
-        auto pt = find(pos, tolerance);
+        auto pt = find(pos, -2, tolerance);
         if (!pt) return -1;
         return pt->renderMatIdx;
     }
 
     int getPhysicsMaterialIndex(const Vec3& pos, float tolerance = 0.0001f) {
-        auto pt = find(pos, tolerance);
+        auto pt = find(pos, -2, tolerance);
         if (!pt) return -1;
         return pt->physMatIdx;
     }
@@ -2744,7 +2746,7 @@ public:
             };
             
             for (const auto& dir : dirs) {
-                auto neighbor = find(n->position + (dir * step), step * 0.25f);
+                auto neighbor = find(n->position + (dir * step), objectId, step * 0.25f);
                 if (!neighbor || !neighbor->isActive() || neighbor->objectId != objectId) {
                     exposedFaces++;
                 }
@@ -3040,7 +3042,7 @@ public:
                 int newObjectId = -2, float newEmittance = -1.0f, float newRoughness = -1.0f, 
                 float newMetallic = -1.0f, float newTransmission = -1.0f, float newIor = -1.0f, float tolerance = EPSILON) {
 
-        auto pointData = find(oldPos, tolerance);
+        auto pointData = find(oldPos, -2, tolerance);
         if (!pointData) return false;
 
         int targetObjId = (newObjectId != -2) ? newObjectId : pointData->objectId;
@@ -3129,7 +3131,7 @@ public:
     }
 
     bool setObjectId(const Vec3& pos, int objectId, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->objectId = objectId;
         invalidateLODForPoint(pointData);
@@ -3137,7 +3139,7 @@ public:
     }
 
     bool updateData(const Vec3& pos, const T& newData, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->data = newData;
         invalidateLODForPoint(pointData);
@@ -3145,7 +3147,7 @@ public:
     }
 
     bool setActive(const Vec3& pos, bool active, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->setActive(active);
         invalidateLODForPoint(pointData);
@@ -3153,7 +3155,7 @@ public:
     }
 
     bool setVisible(const Vec3& pos, bool visible, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->setVisible(visible);
         invalidateLODForPoint(pointData);
@@ -3161,7 +3163,7 @@ public:
     }
 
     bool setColor(const Vec3& pos, Vec3 color, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->color.template head<3>() = color;
         invalidateLODForPoint(pointData);
@@ -3187,7 +3189,7 @@ public:
     }
 
     bool setEmittance(const Vec3& pos, const Vec3& chromaticity, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         mat.chromaticity = packRGB9E5(chromaticity);
@@ -3197,7 +3199,7 @@ public:
     }
 
     bool setIor(const Vec3& pos, float ior, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         sellmeierFromConstant(ior, mat.sellB, mat.sellC);
@@ -3207,7 +3209,7 @@ public:
     }
 
     bool setSellmeier(const Vec3& pos, const v3half& B, const v3half& C, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         mat.sellB = B;
@@ -3218,7 +3220,7 @@ public:
     }
 
     bool setRoughness(const Vec3& pos, float roughness, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         mat.roughness = roughness;
@@ -3228,7 +3230,7 @@ public:
     }
 
     bool setMetallic(const Vec3& pos, float metallic, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         mat.metallic = metallic;
@@ -3238,7 +3240,7 @@ public:
     }
 
     bool setTransmission(const Vec3& pos, float transmission, float tolerance = EPSILON) {
-        auto pointData = find(pos, tolerance);
+        auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->color.w() = std::clamp(1.0f - transmission, 0.0f, 1.0f);
         invalidateLODForPoint(pointData);
@@ -3474,15 +3476,20 @@ public:
     frame superBlendedRenderFrameVulkan(const Camera& cam, int height, int width, float ptScale = 0.25f,
                 frame::colormap colorformat = frame::colormap::RGB, int samplesPerPixel = 100,
                 int maxBounces = 4, bool globalIllumination = true, bool useLod = false,
-                int minSamplesPerPixel = 4);
+                int minSamplesPerPixel = 1);
 
     ///@brief Records and submits a superblended frame, returning without waiting
     InFlightFrame beginSuperBlendedRenderFrameVulkan(const Camera& cam, int height, int width, float ptScale = 0.25f,
                 frame::colormap colorformat = frame::colormap::RGB, int samplesPerPixel = 100,
                 int maxBounces = 4, bool globalIllumination = true, bool useLod = false,
-                int minSamplesPerPixel = 4);
+                int minSamplesPerPixel = 1);
     ///@brief Waits on a submitted superblended frame and reads its pixels back
     frame endSuperBlendedRenderFrameVulkan(InFlightFrame& pending);
+
+    ///@brief Drops the renderer's temporal history, so the next frame does not blend with older ones.
+    ///       Call it on a camera cut or a lighting change: sky pixels always pass the reprojection
+    ///       tests, so without it the previous sky fades out over several frames.
+    void resetTemporalHistory();
 
     ///@brief Preview render: one primary ray per pixel with headlight shading, for checking what is in the scene
     ///@param cam Camera to render from

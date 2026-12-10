@@ -201,6 +201,14 @@ static inline uint32_t packMaterialProps(float roughness, float metallic, uint32
     return r8 | (m8 << 8) | (row16 << 16);
 }
 
+inline float srgbToLinear(float c) {
+    return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+inline Eigen::Vector3f srgbToLinear(const Eigen::Vector3f& c) {
+    return Eigen::Vector3f(srgbToLinear(c.x()), srgbToLinear(c.y()), srgbToLinear(c.z()));
+}
+
 template<typename V>
 static void writeVal(std::ofstream& out, const V& val) {
     out.write(reinterpret_cast<const char*>(&val), sizeof(V));

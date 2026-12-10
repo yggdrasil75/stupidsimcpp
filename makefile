@@ -65,7 +65,7 @@ CHARACTER_EXE := $(BIN_DIR)/charactertest
 
 GLSLC := glslc --target-env=vulkan1.3
 
-SHADER_SRCS := $(SHADER_DIR)/fast_raytrace_hw.comp $(SHADER_DIR)/smooth.comp $(SHADER_DIR)/blend.comp
+SHADER_SRCS := $(SHADER_DIR)/fast_raytrace_hw.comp $(SHADER_DIR)/guide_gbuffer.comp $(SHADER_DIR)/smooth.comp $(SHADER_DIR)/blend.comp $(SHADER_DIR)/present.comp
 SHADER_SRCS += $(SHADER_DIR)/wf_init.comp $(SHADER_DIR)/wf_args.comp $(SHADER_DIR)/wf_extend.comp $(SHADER_DIR)/wf_shade.comp $(SHADER_DIR)/wf_shadow.comp $(SHADER_DIR)/wf_finalize.comp
 SHADER_SRCS += $(SHADER_DIR)/vct_mip.comp $(SHADER_DIR)/guided_coeff.comp $(SHADER_DIR)/aabb_build.comp
 SHADER_SRCS += $(SHADER_DIR)/ddgi_update.comp $(SHADER_DIR)/sample_plan.comp
@@ -93,7 +93,7 @@ $(OBJ_DIR)/%.o: $(STB_DIR)/%.cpp
 $(OBJ_DIR)/%.o: $(GRID_DIR)/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-PRIMARY_TESTS := materialtestv2 physicsroom naturetest
+PRIMARY_TESTS := materialtestv2 physicsroom naturetest naturetestv2
 PRIMARY_EXES := $(addprefix $(BIN_DIR)/,$(PRIMARY_TESTS))
 
 all: $(EXE) $(PRIMARY_EXES) $(EDITOR_EXE) $(CHARACTER_EXE) $(SHADER_SPVS)
