@@ -76,9 +76,6 @@ namespace cfg {
     constexpr int   OID_HORSE       = 40;
 }
 
-// ---------------------------------------------------------------------------
-// Cameras
-// ---------------------------------------------------------------------------
 struct View {
     std::string name;
     Vec3 origin, target;
@@ -110,9 +107,6 @@ static Camera orbitCamera(const Vec3& target, float radius, float height, float 
     return makeCamera(target + Vec3(radius * std::cos(a), radius * std::sin(a), height), target, fov);
 }
 
-// ---------------------------------------------------------------------------
-// Rain
-// ---------------------------------------------------------------------------
 ///@brief A round water drop of FLUID voxels, like materialtest's drip
 ///@return Number of voxels placed
 static size_t spawnWaterDrop(Octree& octree, const Vec3& center, float radius, int oid, float totalMass) {
@@ -141,9 +135,6 @@ static Vec3 dropCentre(const Vec3& pondCentre, int d) {
     return pondCentre + Vec3(std::cos(a), std::sin(a), 0.0f) * (1.0f + 0.6f * d) + Vec3(0, 0, 3.5f + 0.4f * d);
 }
 
-// ---------------------------------------------------------------------------
-// Progress
-// ---------------------------------------------------------------------------
 static void startSection(const std::string& name) {
     std::cout << "\n" << name << "..." << std::endl;
 }
@@ -154,9 +145,6 @@ static void finishSection(Grid::FrameWriter& writer) {
     FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);
 }
 
-// ---------------------------------------------------------------------------
-// Horse
-// ---------------------------------------------------------------------------
 ///@brief Point at t (0 south end, 1 north end) on the dirt path (naturescene.hpp's pathDistance)
 static Eigen::Vector2f pathPoint(float t) {
     return Eigen::Vector2f(-1.0f + 4.5f * t + 2.0f * std::sin(t * 3.0f), -17.0f + 23.0f * t);

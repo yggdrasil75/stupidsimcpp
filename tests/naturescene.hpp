@@ -74,9 +74,6 @@ namespace cfg {
     constexpr int SKY_MOON = 2;
 }
 
-// ---------------------------------------------------------------------------
-// Placement landmarks
-// ---------------------------------------------------------------------------
 namespace site {
     const Vec3 pond(5.0f, -4.0f, 0.0f);       constexpr float pondRadius = 8.0f;
     const Vec3 outcrop(-7.0f, 6.0f, 0.0f);    constexpr float outcropRadius = 3.6f;  constexpr float outcropHeight = 3.2f;
@@ -128,13 +125,6 @@ namespace mat {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Terrain
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Streams: polylines (Chaikin-smoothed meanders) with a width and a water surface level per point
-// ---------------------------------------------------------------------------
 struct StreamPoint { Eigen::Vector2f p; float width; float surface; };
 
 ///@brief A meandering stream through the given waypoints: rounded corners, a width and water level
@@ -508,9 +498,6 @@ static size_t buildTerrain(Octree& octree, float half = cfg::groundHalf) {
     return count;
 }
 
-// ---------------------------------------------------------------------------
-// Stone
-// ---------------------------------------------------------------------------
 
 ///@brief Rock surface height at (x, y) relative to the outcrop's centre, or -1e9 outside it
 static float outcropTop(float x, float y) {
@@ -616,9 +603,6 @@ static void buildObsidian(Octree& octree) {
             }
 }
 
-// ---------------------------------------------------------------------------
-// Plants
-// ---------------------------------------------------------------------------
 
 static VoxelMat leafMat(const Vec3& albedo) {
     // chlorophyll passes green: backlit leaves glow. Absorption is per metre: through one 5 cm leaf
@@ -855,9 +839,6 @@ static void buildLilyPads(Octree& octree) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Campfire, log, mushrooms
-// ---------------------------------------------------------------------------
 
 ///@brief One glowing voxel of the fire
 static void addFireVoxel(Octree& octree, VoxelMat& glow, const Vec3& p, float size, const Vec3& hue, float radiance) {
@@ -957,9 +938,6 @@ static void buildLogAndMushrooms(Octree& octree) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Lighting
-// ---------------------------------------------------------------------------
 struct LightingPass {
     std::string name;
     Vec3 sunDir;

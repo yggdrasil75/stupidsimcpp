@@ -431,7 +431,6 @@ int main() {
         { "top",      Vec3( 6.5f,   6.5f, 12.5f), Vec3(0.0f, 0.0f, 3.5f), 50.0f }, // canopy from above
     };
 
-    // ---- fast preview of every view (day lighting) -------------------------
     applyLighting(octree, passes[0]);
     for (const auto& v : views) {
         ScopedFunctionTimer meh("Fast pass");
@@ -446,7 +445,6 @@ int main() {
     }
     FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);
 
-    // ---- quality passes: day / sunset / night ------------------------------
     for (const auto& pass : passes) {
         applyLighting(octree, pass);
         for (const auto& v : views) {
@@ -467,7 +465,6 @@ int main() {
         FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);
     }
 
-    // ---- Animation Sequence ------------------------------------------------
     if (cfg::renderAnimation && views.size() > 1) {
         std::cout << "\nRendering Animation Sequence (Catmull-Rom Spline Interpolation)..." << std::endl;
         

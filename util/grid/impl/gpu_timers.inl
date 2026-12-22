@@ -150,7 +150,7 @@ GpuStageRun* gpuStageBegin(VkCommandBuffer cmd, uint32_t maxMarks) {
     if (count > GPU_STAGE_QUERIES / 8) return nullptr;
     uint32_t first = gpuStageNext;
     if (first + count > GPU_STAGE_QUERIES) first = 0;
-    if (gpuStageBusy(first, count)) return nullptr;   // skip timing this run rather than wait
+    if (gpuStageBusy(first, count)) return nullptr;
     gpuStageNext = first + count;
 
     GpuStageRun* r;
