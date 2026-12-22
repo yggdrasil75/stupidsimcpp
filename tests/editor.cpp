@@ -4,11 +4,6 @@
 #include <cstring>
 #include <cmath>
 
-#include <GLFW/glfw3.h>
-#include "imgui.h"
-#include "imgui_impl_glfw.h"
-#include "imgui_impl_opengl3.h"
-
 #include "../eigen/Eigen/Dense"
 #include "../util/grid/camera.hpp"
 #include "../util/grid/grid3eigen.hpp"
@@ -16,13 +11,15 @@
 #include "../util/grid/grid3physics.cpp"
 #include "../util/grid/grid3edit.cpp"
 #include "../util/timing_decorator.cpp"
-#include "../util/character.hpp"
+#include "../util/human.hpp"
+#include "../util/vkwindow.hpp"
 
 using Vec3 = Eigen::Vector3f;
 using Grid3 = Grid::Octree<int>;
 using Grid::VoxelMat;
 
 static const int ANCHOR_OBJ = 1000000;
+static const int SKY_SUN = 1;
 
 enum class RenderMode { FAST_VK, SUPERBLENDED_VK };
 enum class PrimType { CUBE, SPHERE, PYRAMID, CYLINDER };
@@ -31,12 +28,20 @@ struct RenderSettings {
     RenderMode mode = RenderMode::FAST_VK;
     int width = 640;
     int height = 640;
-    float ptScale = 0.25f;
+    float ptScale = 0.5f;
     int samplesPerPixel = 2;
     int minSamplesPerPixel = 1;
     int maxBounces = 4;
-    bool globalIllumination = false;
+    bool globalIllumination = true;
     bool useLod = true;
+};
+
+struct LightSettings {
+    bool sun = true;
+    float sunDirection[3] = {-0.45f, 0.75f, 0.65f};
+    float sunColor[3] = {1.0f, 0.96f, 0.89f};
+    float sunStrength = 2.2f;
+    float sky[3] = {0.53f, 0.81f, 0.92f};
 };
 
 struct PrimSettings {
@@ -74,8 +79,7 @@ private:
     PrimSettings ps;
     MatUI mat;
 
-    GLuint textu = 0;
-    frame previewFrame;
+    LightSettings light;
     ImVec2 lastImageMin{0, 0};
     ImVec2 lastImageSize{0, 0};
 
@@ -90,8 +94,13 @@ private:
     float moveSpeed = 4.0f;
     float orbitSpeed = 1.5f;
 
-    float charHeight = 2.0f;
-    float charDetail = 0.02f;
+    CreatureDNA charDNA = Anatomy::humanDNA("average");
+    int charKind = 0;
+    int charLayer = int(Anatomy::Layer::DRESSED);
+    bool charSolid = false;
+    float charMutation = 0.3f;
+    std::mt19937 charRandom{1};
+    float charDetail = 0.004f;
     float charCenter[3] = {0.0f, 0.0f, 0.0f};
     int   lastCharCount = 0;
 
@@ -111,13 +120,10 @@ public:
         cam.fov = 60.0f;
         cam.direction = (Vec3(0, 0, 0) - cam.origin).normalized();
         cam.up = Vec3(0, 1, 0);
+        applyLight();
     }
 
-    ~EditorUI() {
-        if (textu != 0) glDeleteTextures(1, &textu);
-    }
-
-    void renderUI(GLFWwindow* window) {
+    void renderUI(VulkanWindow& window) {
         handleKeyboardCamera();
         drawToolPanel();
         drawViewport(window);
@@ -125,6 +131,16 @@ public:
 
 private:
     using RayHit = Grid3::RayHit;
+
+    void applyLight() {
+        grid.removeSkyBody(SKY_SUN);
+        grid.setBackgroundColor(Vec3(light.sky[0], light.sky[1], light.sky[2]));
+        const Vec3 toSun(light.sunDirection[0], light.sunDirection[1], light.sunDirection[2]);
+        if (!light.sun || toSun.norm() < 1e-4f) return;
+        grid.addSkyBody(SKY_SUN, toSun.normalized(), 0.05f, uint8_t(255.0f * light.sunColor[0]), uint8_t(255.0f * light.sunColor[1]),
+                        uint8_t(255.0f * light.sunColor[2]), 255, light.sunStrength);
+        grid.bakeSkyBody(SKY_SUN);
+    }
 
     VoxelMat buildMat() const {
         VoxelMat m;
@@ -282,79 +298,47 @@ private:
         if (id >= 0) editObjectId = id;
     }
 
-    void clearCharacterLayer(int oid) {
-        // remove any existing voxels for this layer so regenerating is clean
-        grid.removeObject(oid);
-    }
-
-    void generateCharacter(int layer) {
-        // layer: 0 = all, 1 = skeleton, 2 = muscle, 3 = flesh
-        Vec3 c(charCenter[0], charCenter[1], charCenter[2]);
-        size_t n = 0;
-        switch (layer) {
-            case 1:
-                clearCharacterLayer(Character::OID_SKELETON);
-                n = Character::buildSkeleton(grid, charHeight, charDetail, c);
-                editObjectId = Character::OID_SKELETON;
-                break;
-            case 2:
-                clearCharacterLayer(Character::OID_MUSCLE);
-                n = Character::buildMuscle(grid, charHeight, charDetail, c);
-                editObjectId = Character::OID_MUSCLE;
-                break;
-            case 3:
-                clearCharacterLayer(Character::OID_FLESH);
-                n = Character::buildFlesh(grid, charHeight, charDetail, c);
-                editObjectId = Character::OID_FLESH;
-                break;
-            default:
-                clearCharacterLayer(Character::OID_SKELETON);
-                clearCharacterLayer(Character::OID_MUSCLE);
-                clearCharacterLayer(Character::OID_FLESH);
-                n = Character::buildCharacter(grid, charHeight, charDetail, c);
-                editObjectId = Character::OID_FLESH;
-                break;
-        }
-        lastCharCount = (int)n;
+    void generateCharacter() {
+        Anatomy::removeCreature(grid);
+        Anatomy::CreatureBuild how;
+        how.layer = Anatomy::Layer(charLayer);
+        how.solid = charSolid;
+        const Vec3 base(charCenter[0], charCenter[1], charCenter[2]);
+        lastCharCount = int(Anatomy::buildCreature(grid, Anatomy::Human(charDNA), base, charDetail, how));
+        editObjectId = Anatomy::OID_CREATURE + int(charLayer == int(Anatomy::Layer::SKELETON) ? Anatomy::Tissue::BONE : Anatomy::Tissue::SKIN);
     }
 
     void drawCharacterTab() {
-        ImGui::TextWrapped("Generate a voxel humanoid in place so you can view it "
-                           "without exporting. Each layer can be built on its own.");
-        ImGui::Separator();
-        numF("Height", &charHeight, 0.1f);
-        numF("Detail (voxel size)", &charDetail, 0.0005f);
-        if (charDetail < 0.0005f) charDetail = 0.0005f;
-        ImGui::InputFloat3("Center", charCenter, "%.3f");
+        const std::vector<std::string>& kinds = Anatomy::humanKinds();
+        if (ImGui::BeginCombo("Start from", kinds[charKind].c_str())) {
+            for (int i = 0; i < int(kinds.size()); ++i) {
+                if (!ImGui::Selectable(kinds[i].c_str(), i == charKind)) continue;
+                charKind = i;
+                charDNA = Anatomy::humanDNA(kinds[i]);
+            }
+            ImGui::EndCombo();
+        }
+        if (Anatomy::isChild(kinds[charKind])) charLayer = int(Anatomy::Layer::DRESSED);
+        else ImGui::Combo("Build up to", &charLayer, "Bones\0Muscles\0Fat\0Skin\0Clothes\0");
+        ImGui::Checkbox("Solid (filled with its tissues)", &charSolid);
+        numF("Voxel size", &charDetail, 0.0005f);
+        charDetail = std::max(charDetail, 0.0005f);
+        ImGui::InputFloat3("Stands at", charCenter, "%.3f");
 
-        // rough cost hint so a user doesn't accidentally build millions of voxels
-        float span = charHeight * 0.9f;
-        double approx = std::pow(span / std::max(charDetail, 0.001f), 3.0) * 0.12;
-        ImGui::TextDisabled("~%.0fk voxel candidates at this detail", approx / 1000.0);
-
-        ImGui::SeparatorText("Generate");
-        if (ImGui::Button("Skeleton")) generateCharacter(1);
-        ImGui::SameLine();
-        if (ImGui::Button("Muscle")) generateCharacter(2);
-        ImGui::SameLine();
-        if (ImGui::Button("Flesh")) generateCharacter(3);
-
-        if (ImGui::Button("Build All Layers")) generateCharacter(0);
+        if (ImGui::Button("Build")) generateCharacter();
         ImGui::SameLine();
         if (ImGui::Button("Clear Character")) {
-            clearCharacterLayer(Character::OID_SKELETON);
-            clearCharacterLayer(Character::OID_MUSCLE);
-            clearCharacterLayer(Character::OID_FLESH);
+            Anatomy::removeCreature(grid);
             lastCharCount = 0;
         }
+        if (lastCharCount > 0) ImGui::Text("Inserted %d voxels (active id %d).", lastCharCount, editObjectId);
 
-        if (lastCharCount > 0)
-            ImGui::Text("Inserted %d voxels (active id %d).", lastCharCount, editObjectId);
-
-        ImGui::SeparatorText("View tips");
-        ImGui::TextWrapped("Build Skeleton alone to inspect bones. Build Muscle to "
-                           "see the layer wrap the skeleton. Flesh is the outer skin. "
-                           "Use the Camera tab / orbit controls to look around.");
+        ImGui::SeparatorText("DNA");
+        ImGui::SliderFloat("Mutation rate", &charMutation, 0.0f, 1.0f);
+        if (ImGui::Button("Mutate")) charDNA.mutate(charMutation, charRandom);
+        ImGui::SameLine();
+        ImGui::Text("generation %d", charDNA.generation);
+        for (const TraitRef& t : charDNA.traits()) ImGui::SliderFloat(t.name, t.value, t.low, t.high);
     }
 
     void drawToolsTab() {
@@ -408,6 +392,14 @@ private:
                 ImGui::Checkbox("Use LOD", &rs.useLod);
                 break;
         }
+
+        ImGui::SeparatorText("Light");
+        bool changed = ImGui::Checkbox("Sun", &light.sun);
+        changed |= ImGui::SliderFloat3("Direction to sun", light.sunDirection, -1.0f, 1.0f);
+        changed |= ImGui::SliderFloat("Sun strength", &light.sunStrength, 0.0f, 10.0f);
+        changed |= ImGui::ColorEdit3("Sun color", light.sunColor);
+        changed |= ImGui::ColorEdit3("Sky color", light.sky);
+        if (changed) applyLight();
     }
 
     void drawCameraTab() {
@@ -462,30 +454,26 @@ private:
         ImGui::End();
     }
 
-    frame renderCurrent() {
+    void renderCurrent() {
         if (rs.mode == RenderMode::SUPERBLENDED_VK)
-            return grid.superBlendedRenderFrameVulkan(cam, rs.height, rs.width, rs.ptScale,
+            grid.superBlendedRenderFrameVulkan(cam, rs.height, rs.width, rs.ptScale,
                 frame::colormap::RGB, rs.samplesPerPixel, rs.maxBounces, rs.globalIllumination, rs.useLod, rs.minSamplesPerPixel);
-        return grid.fastRenderFrameVulkan(cam, rs.height, rs.width);
+        else
+            grid.fastRenderFrameVulkan(cam, rs.height, rs.width);
     }
 
-    void drawViewport(GLFWwindow* window) {
+    void drawViewport(VulkanWindow& window) {
         ImGui::Begin("Viewport");
-        previewFrame = renderCurrent();
+        renderCurrent();
 
-        if (textu == 0) glGenTextures(1, &textu);
-        glBindTexture(GL_TEXTURE_2D, textu);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, previewFrame.getWidth(), previewFrame.getHeight(),
-                     0, GL_RGB, GL_UNSIGNED_BYTE, previewFrame.getData().data());
-
-        float aspect = (float)previewFrame.getWidth() / (float)previewFrame.getHeight();
+        float aspect = (float)rs.width / (float)rs.height;
         float availW = ImGui::GetContentRegionAvail().x;
         ImVec2 imgSize(availW, availW / aspect);
         lastImageMin = ImGui::GetCursorScreenPos();
         lastImageSize = imgSize;
-        ImGui::Image((void*)(intptr_t)textu, imgSize);
+        const ImTextureID shown = window.displayTexture();
+        if (shown) ImGui::Image(shown, imgSize);
+        else ImGui::Dummy(imgSize);
 
         handleViewportInput();
         ImGui::End();
@@ -558,49 +546,42 @@ static void glfw_error_callback(int error, const char* description) {
 
 int main() {
     glfwSetErrorCallback(glfw_error_callback);
-    if (!glfwInit()) return -1;
-    const char* glsl_version = "#version 450";
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
-
+    if (!glfwInit()) return 1;
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     GLFWwindow* window = glfwCreateWindow(1600, 900, "StupidSim Editor", nullptr, nullptr);
-    if (window == nullptr) { glfwTerminate(); return 1; }
-    glfwMakeContextCurrent(window);
-    glfwSwapInterval(1);
+    if (window == nullptr) {
+        glfwTerminate();
+        return 1;
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    (void)io;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui::StyleColorsDark();
-    ImGui_ImplGlfw_InitForOpenGL(window, true);
-    ImGui_ImplOpenGL3_Init(glsl_version);
-
-    EditorUI editor;
-
-    while (!glfwWindowShouldClose(window)) {
-        glfwPollEvents();
-        glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplGlfw_NewFrame();
-        ImGui::NewFrame();
-
-        editor.renderUI(window);
-
-        ImGui::Render();
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        glfwSwapBuffers(window);
+    VulkanWindow vkWindow;
+    if (!vkWindow.init(window)) {
+        ImGui::DestroyContext();
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
     }
 
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplGlfw_Shutdown();
+    {
+        EditorUI editor;
+        while (!glfwWindowShouldClose(window)) {
+            glfwPollEvents();
+            ImGui_ImplVulkan_NewFrame();
+            ImGui_ImplGlfw_NewFrame();
+            ImGui::NewFrame();
+            editor.renderUI(vkWindow);
+            ImGui::Render();
+            vkWindow.drawFrame(ImGui::GetDrawData());
+        }
+        vkWindow.shutdown();
+    }
     ImGui::DestroyContext();
     glfwDestroyWindow(window);
     glfwTerminate();
-
     FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);
     return 0;
 }

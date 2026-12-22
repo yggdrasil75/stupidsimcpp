@@ -20,6 +20,7 @@ layout(push_constant) uniform Push {
     float pbrScale;
     int samples;
     int detail;
+    int fog;
 } pc;
 
 layout(std430, binding = 0) readonly buffer GuideBuf { float fastData[]; };
@@ -114,6 +115,15 @@ void main() {
     int fastObj = int(fastData[fastIdx + 4]);
     vec3 fastN = vec3(fastData[fastIdx + 5], fastData[fastIdx + 6], fastData[fastIdx + 7]);
 
+    if (fastObj < 0 && pc.fog == 0) {
+        int o = (y * pc.width + x) * 3;
+        outData[o] = guideC.r;
+        outData[o + 1] = guideC.g;
+        outData[o + 2] = guideC.b;
+        found[y * pc.width + x] = 1u;
+        return;
+    }
+
     float invSamples = 1.0 / max(1.0, float(pc.samples));
 
     float flx = (float(x) + 0.5) * pc.pbrScale - 0.5;
@@ -162,7 +172,7 @@ void main() {
     }
 
     found[y * pc.width + x] = sumW > 0.0 ? 1u : 0u;
-    if (sumW == 0.0 && fastObj != -1) {
+    if (sumW == 0.0) {
         int clx = int(round(float(x) * pc.pbrScale));
         int cly = int(round(float(y) * pc.pbrScale));
         for (int dy = -3; dy <= 3; ++dy)
@@ -211,11 +221,14 @@ void main() {
                 int nx = clamp(lx0 + i, 0, pc.lowW - 1);
                 int ny = clamp(ly0 + j, 0, pc.lowH - 1);
                 float wB = max((i == 0 ? 1.0 - fx : fx) * (j == 0 ? 1.0 - fy : fy), 1e-4);
-                anyIrr += tapIrradiance(nx, ny, (ny * pc.lowW + nx) * 5, invSamples) * wB;
+                int pIdx = (ny * pc.lowW + nx) * 5;
+                bool sky = int(pbrData[pIdx + 4]) < 0;
+                vec3 skyLight = vec3(pbrData[pIdx], pbrData[pIdx + 1], pbrData[pIdx + 2]) * invSamples;
+                anyIrr += (sky ? skyLight : tapIrradiance(nx, ny, pIdx, invSamples)) * wB;
                 anyW += wB;
             }
         }
-        vec3 base = anyIrr / anyW * albedoFloor(guideC);
+        vec3 base = fastObj < 0 ? guideC : anyIrr / anyW * albedoFloor(guideC);
         vec3 detailIrr;
         float wD = detailWeight(x, y, fastObj, detailIrr);
         result = wD > 0.0 ? mix(base, detailIrr * albedoFloor(guideC), wD) : base;

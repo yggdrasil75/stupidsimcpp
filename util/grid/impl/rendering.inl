@@ -2002,7 +2002,7 @@ struct GpuContext {
         fastLayout = makeComputeLayout(19, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
                                                   {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, {10, UBO}, {15, UBO}}, sizeof(float));
         smoothLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 8);
-        blendLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 6 + sizeof(float));
+        blendLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 7 + sizeof(float));
         outputTemporalLayout = makeComputeLayout(8, SSBO, {}, sizeof(float) * 32);
         wcResolveLayout = makeComputeLayout(3, SSBO, {}, 0);
         presentLayout = makeComputeLayout(2, SSBO, {}, sizeof(uint32_t) * 2);
@@ -2720,7 +2720,7 @@ struct GpuContext {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blendPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blendLayout.layout, 0, 1, &frameSet(blendLayout), 0, nullptr);
         
-        struct { int w, h, lw, lh; float ps; int s; int detail; } pc = {width, height, lowW, lowH, pbrScale, samples, detailActive ? 1 : 0};
+        struct { int w, h, lw, lh; float ps; int s; int detail; int fog; } pc = {width, height, lowW, lowH, pbrScale, samples, detailActive ? 1 : 0, camData.fogVolumeCount > 0 ? 1 : 0};
         vkCmdPushConstants(cmd, blendLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
 

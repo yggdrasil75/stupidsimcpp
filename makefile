@@ -39,9 +39,6 @@ endif
 DEPFLAGS = -MMD -MP
 CXXFLAGS = $(BASE_CXXFLAGS) $(SIMD_CXXFLAGS) $(DEPFLAGS)
 
-CHAR_CXXFLAGS = -std=c++23 -O3 -fopenmp -march=native -g $(SIMD_CXXFLAGS) $(DEPFLAGS)
-CHAR_LDFLAGS = -ltbb
-
 # Source files
 # SRC := $(SRC_DIR)/ptest.cpp
 # SRC := $(SRC_DIR)/naturetest.cpp
@@ -56,9 +53,9 @@ SUPPORT_SRC += $(GRID_DIR)/grid3edit.cpp
 SRC += $(SUPPORT_SRC)
 SUPPORT_OBJS = $(addprefix $(OBJ_DIR)/, $(addsuffix .o, $(basename $(notdir $(SUPPORT_SRC)))))
 OBJS = $(addprefix $(OBJ_DIR)/, $(addsuffix .o, $(basename $(notdir $(SRC)))))
-EDITOR_OBJS = $(OBJ_DIR)/editor.o $(SUPPORT_OBJS)
+EDITOR_OBJS = $(OBJ_DIR)/editor.o $(OBJ_DIR)/imgui_impl_vulkan.o $(SUPPORT_OBJS)
 NATUREWALK_OBJS = $(OBJ_DIR)/naturewalk.o $(OBJ_DIR)/imgui_impl_vulkan.o $(SUPPORT_OBJS)
-CHARACTER_OBJS = $(OBJ_DIR)/charactertest.o
+CHARACTER_OBJS = $(OBJ_DIR)/charactertest.o $(SUPPORT_OBJS)
 UNAME_S := $(shell uname -s)
 EXE := $(BIN_DIR)/g2gradc
 EDITOR_EXE := $(BIN_DIR)/editor
@@ -129,12 +126,9 @@ $(NATUREWALK_EXE): $(NATUREWALK_OBJS)
 	$(CXX) -o $@ $^ $(CXXFLAGS) $(LIBS)
 
 $(CHARACTER_EXE): $(CHARACTER_OBJS)
-	$(CXX) -o $@ $^ $(CHAR_CXXFLAGS) $(CHAR_LDFLAGS)
+	$(CXX) -o $@ $^ $(CXXFLAGS) $(LIBS)
 
-$(OBJ_DIR)/charactertest.o: $(SRC_DIR)/charactertest.cpp
-	$(CXX) $(CHAR_CXXFLAGS) -c -o $@ $<
-
-charactertest: $(CHARACTER_EXE)
+charactertest: $(CHARACTER_EXE) $(SHADER_SPVS)
 	@echo "Character generator build complete for $(UNAME_S)"
 
 -include $(wildcard $(OBJ_DIR)/*.d)
