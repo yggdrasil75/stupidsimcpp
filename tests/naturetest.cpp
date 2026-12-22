@@ -49,15 +49,13 @@
 #include "../util/grid/grid3physics.cpp"
 #include "../util/output/frame.hpp"
 #include "../util/output/bmpwriter.hpp"
+#include "../util/output/aviwriter.hpp"
 #include "../util/noise/pnoise2.hpp"
 #include "../util/timing_decorator.hpp"
 #include "../util/timing_decorator.cpp"
 
 using Vec3 = Eigen::Vector3f;
 
-// ---------------------------------------------------------------------------
-// Tunables
-// ---------------------------------------------------------------------------
 namespace cfg {
     // world
     constexpr float worldHalf   = 16.0f;   // octree bounds +/- this
@@ -104,9 +102,6 @@ static float frand(float a, float b) {
     return d(rng);
 }
 
-// ---------------------------------------------------------------------------
-// View & Spline Utilities
-// ---------------------------------------------------------------------------
 struct View {
     std::string name;
     Vec3 origin;
@@ -151,9 +146,6 @@ View getVirtualView(const std::vector<View>& views, int idx) {
 }
 
 
-// ---------------------------------------------------------------------------
-// Terrain: noisy dirt heightfield
-// ---------------------------------------------------------------------------
 static PNoise2 noise(1337);
 
 // ground surface height at (x, y). z-up, roughly around z = 0.
@@ -224,9 +216,6 @@ static void buildDirtFloor(Grid::Octree<int>& octree) {
     std::cout << "  dirt voxels: ~" << count << std::endl;
 }
 
-// ---------------------------------------------------------------------------
-// Tree: recursive branches (bark) + leaf clusters at the tips
-// ---------------------------------------------------------------------------
 static void placeLeafCluster(Grid::Octree<int>& octree, const Vec3& center, float radius) {
     const Vec3 leafA(0.13f, 0.42f, 0.08f); // deep green
     const Vec3 leafB(0.35f, 0.60f, 0.12f); // sunlit yellow-green
@@ -314,9 +303,6 @@ static void buildTree(Grid::Octree<int>& octree) {
     growBranch(octree, base, trunkDir, /*length*/4.2f, /*radius*/0.55f, /*depth*/0);
 }
 
-// ---------------------------------------------------------------------------
-// Dust (see file header for the trick)
-// ---------------------------------------------------------------------------
 static void buildDust(Grid::Octree<int>& octree, const Vec3& sunDir) {
     // Opaque motes only. Half scattered everywhere, half seeded inside the
     // cone of the sun shaft through the canopy so they catch the light.
@@ -345,9 +331,6 @@ static void buildDust(Grid::Octree<int>& octree, const Vec3& sunDir) {
     std::cout << "  dust motes: " << placed << " (haze = GPU fog volumes, 0 voxels)" << std::endl;
 }
 
-// ---------------------------------------------------------------------------
-// Lighting passes
-// ---------------------------------------------------------------------------
 struct LightingPass {
     std::string name;
     Vec3 sunDir;        // unit, +z = up. z < 0 means below the horizon
@@ -395,7 +378,6 @@ static void applyLighting(Grid::Octree<int>& octree, const LightingPass& p) {
                             p.shaftDensity, p.fogTint);
 }
 
-// ---------------------------------------------------------------------------
 int main() {
     std::cout << "Building nature test scene (test scene 2)..." << std::endl;
 
@@ -495,6 +477,8 @@ int main() {
         int framesPerSegment = static_cast<int>(cfg::animFps * cfg::animTimePerSegment);
         int totalFrames = totalSegments * framesPerSegment + 1;
         int frameCount = 0;
+        AVIWriter video;
+        video.open("output/nature/anim.avi", cfg::width, cfg::height, cfg::animFps);
         
         for (int seg = 0; seg < totalSegments; ++seg) {
             View v0 = getVirtualView(views, seg - 1);
@@ -516,14 +500,11 @@ int main() {
                 cam.up = Vec3(0, 0, 1);
                 cam.fov = interpFov;
                 
-                std::stringstream ss;
-                ss << "output/nature/anim_frame_" << std::setw(4) << std::setfill('0') << frameCount << ".bmp";
-                
                 std::cout << "\rRendering animation frame " << frameCount << " / " << (totalFrames - 1) << std::flush;
                 
                 // Falling back to fast preview for animation sequence (quality passes would take an eternity)
                 frame out = octree.fastRenderFrameVulkan(cam, cfg::height, cfg::width, frame::colormap::RGB);
-                BMPWriter::saveBMP(ss.str(), out);
+                video.addFrame(out);
                 
                 frameCount++;
             }
@@ -537,11 +518,10 @@ int main() {
         camFinal.up = Vec3(0, 0, 1);
         camFinal.fov = vFinal.fov;
         
-        std::stringstream ss;
-        ss << "output/nature/anim_frame_" << std::setw(4) << std::setfill('0') << frameCount << ".bmp";
         std::cout << "\rRendering animation frame " << frameCount << " / " << (totalFrames - 1) << std::flush;
         frame out = octree.fastRenderFrameVulkan(camFinal, cfg::height, cfg::width, frame::colormap::RGB);
-        BMPWriter::saveBMP(ss.str(), out);
+        video.addFrame(out);
+        video.close();
         
         std::cout << "\nAnimation rendering complete." << std::endl;
     }

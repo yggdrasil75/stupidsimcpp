@@ -1,0 +1,116 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#include "wf_common.glsl"
+
+layout(local_size_x = 64) in;
+
+const float FOG_SKY_LUM_CLAMP = 5.0;
+
+void main() {
+    uint cell = gl_GlobalInvocationID.x;
+    if (cell >= uint(cam.fogGridCells)) return;
+
+    int vi = -1;
+    for (int i = 0; i < cam.fogVolumeCount; ++i) {
+        ivec4 g = fogVolumes[i].grid;
+        if (int(cell) >= g.w && int(cell) < g.w + g.x * g.y * g.z) { vi = i; break; }
+    }
+    if (vi < 0) return;
+    FogVolume fv = fogVolumes[vi];
+
+    const uint cur = cam.frameCount & 1u;
+    const uint prev = cur ^ 1u;
+    const uint cells = uint(cam.fogGridCells);
+    const uint wb = (cur * cells + cell) * uint(FOG_GRID_VEC4S);
+    const uint rb = (prev * cells + cell) * uint(FOG_GRID_VEC4S);
+    const bool fresh = pc.parity != 0;
+    vec4 p0 = fresh ? vec4(0.0) : fogLight[rb];
+    vec4 p1 = fresh ? vec4(0.0) : fogLight[rb + 1u];
+    vec4 pa = fresh ? vec4(0.0) : fogLight[rb + 2u];
+    vec4 pv = fresh ? vec4(0.0) : fogLight[rb + 3u];
+
+    ivec3 d = fv.grid.xyz;
+    int local = int(cell) - fv.grid.w;
+    ivec3 c = ivec3(local % d.x, (local / d.x) % d.y, local / (d.x * d.y));
+    vec3 cellSize = (fv.maxB.xyz - fv.minB.xyz) / vec3(d);
+    uint rng = pcg_hash(cell * 9781u + cam.frameCount * 6271u + 1u);
+    vec3 x = fv.minB.xyz + (vec3(c) + vec3(nextFloat(rng), nextFloat(rng), nextFloat(rng))) * cellSize;
+
+    float uz = 1.0 - 2.0 * nextFloat(rng);
+    float ur = sqrt(max(0.0, 1.0 - uz * uz));
+    float uphi = 2.0 * PI * nextFloat(rng);
+    vec3 ad = vec3(ur * cos(uphi), ur * sin(uphi), uz);
+    vec3 aInv = safe_invDir(ad);
+    int ai;
+    float at;
+    float aEnd = cam.maxDist;
+    vec3 La;
+    if (voxelTraverse(x, ad, aInv, cam.maxDist, ai, at) != 1 || ai < 0) {
+        La = sampleSkybox(ad);
+        float lum = dot(La, vec3(0.2126, 0.7152, 0.0722));
+        if (lum > FOG_SKY_LUM_CLAMP) La *= FOG_SKY_LUM_CLAMP / lum;
+    } else {
+        GPURenderData hp = brickPoint(ai);
+        float tHit, tExit;
+        vec3 nrm, hitPt;
+        rayCubeIntersect(x, ad, aInv, hp, tHit, nrm, hitPt, tExit);
+        if (at < 1e-4 || dot(ad, nrm) > 0.0) {
+            fogLight[wb] = p0;
+            fogLight[wb + 1u] = p1;
+            fogLight[wb + 2u] = pa;
+            fogLight[wb + 3u] = pv;
+            return;
+        }
+        aEnd = at;
+        vec4 alb = unpackAlbedo(hp.color);
+        La = vec3(0.0);
+        if (cam.ddgiEnabled != 0.0) La += alb.rgb * ddgiIrradianceAt(hitPt, nrm, ad) * (1.0 / PI);
+    }
+    vec3 Ta;
+    vec3 Lf = fogMarch(x, ad, aInv, aEnd, pcg_hash(rng), 16, prev, !fresh, Ta);
+    La = (fresh ? vec3(0.0) : Lf) + Ta * La;
+
+    vec3 T0 = vec3(0.0);
+    vec3 T1 = vec3(0.0);
+    for (int l = 0; l < min(cam.skyLightCount, 2); ++l) {
+        vec3 L;
+        sampleSkyLight(l, nextFloat(rng), nextFloat(rng), L);
+        int si;
+        float st;
+        if (voxelTraverse(x, L, safe_invDir(L), cam.maxDist, si, st) == 1 && si >= 0) continue;
+        vec3 T = fogTransmittance(x, L, safe_invDir(L), cam.maxDist, pcg_hash(rng ^ uint(l + 1)));
+        if (l == 0) T0 = T; else T1 = T;
+    }
+
+    vec4 vis = vec4(0.0);
+    uvec2 lcell = lightCellAt(x);
+    if (lcell.y > 0u) {
+        uint cl = lightGrid[lcell.x];
+        LightCluster lc = lightClusters[cl];
+        GPURenderData lp = points[emissiveIndices[lc.first + min(uint(nextFloat(rng) * float(lc.count)), lc.count - 1u)]];
+        vec3 lpos, lnrm;
+        float larea;
+        lightSampleFace(lp, x, nextFloat(rng), nextFloat(rng), lpos, lnrm, larea);
+        vec3 toL = lpos - x;
+        float dl = length(toL);
+        vec3 Ld = toL / max(dl, 1e-6);
+        int si;
+        float st;
+        int hr = voxelTraverse(x, Ld, safe_invDir(Ld), max(dl - lp.size * 0.5, 0.0), si, st);
+        float seen = 1.0;
+        if (hr == 1 && si >= 0 && materials[brickPoint(si).materialIdx].chromaticity == 0u) seen = 0.0;
+        float prevVis = uint(pv.y + 0.5) == cl + 1u ? pv.x : seen;
+        vis = vec4(0.0, float(cl + 1u), 0.0, 0.0);
+        vis.x = prevVis;
+        vis.z = seen;
+    }
+
+    float n = min(p0.w + 1.0, float(FOG_GRID_HISTORY));
+    float w = 1.0 / n;
+    fogLight[wb]      = vec4(mix(p0.rgb, T0, w), n);
+    fogLight[wb + 1u] = vec4(mix(p1.rgb, T1, w), 0.0);
+    fogLight[wb + 2u] = vec4(mix(pa.rgb, La, w), 0.0);
+    float density = fogUniform(fv) ? 1.0 : fogShape(fv, x);
+    fogLight[wb + 3u] = vec4(mix(vis.x, vis.z, w), vis.y, 0.0, mix(pv.w, density, w));
+}

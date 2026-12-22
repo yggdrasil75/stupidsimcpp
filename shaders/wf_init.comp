@@ -17,6 +17,14 @@ void main() {
     // if (coord.x >= cam.width || coord.y >= cam.height) return;
 
     uint pixelIndex = uint(coord.y * cam.width + coord.x);
+    if (cam.pixelListMode != 0) {
+        // the ray comes from the listed pixel; the buffers are indexed by the list entry
+        uint entry = uint(cam.tileOffsetX) + gid;
+        if (entry >= min(pixelList[0], uint(pixelList.length()) - 1u)) return;
+        uint fullPixel = pixelList[1u + entry];
+        coord = ivec2(int(fullPixel % uint(cam.width)), int(fullPixel / uint(cam.width)));
+        pixelIndex = entry;
+    }
     uint idx   = pixelIndex * 5u;
     uint adIdx = pixelIndex * 5u;
     if (idx + 4u >= uint(pixels.length())) return;
@@ -32,12 +40,30 @@ void main() {
 
     uint globalSample = uint(cam.currentSampleOffset) + uint(globalS);
     uint sampleHash = pcg_hash(globalSample ^ pcg_hash(cam.frameCount * 0x9E3779B9u));
-    uint rng = pcg_hash(pixelIndex ^ sampleHash);
-    uint grng = pcg_hash((pixelIndex * 9781u) ^ (sampleHash + 2654435761u));
+    uint hashPixel = uint(coord.y * cam.width + coord.x);   // the real pixel, also in list mode
+    uint rng = pcg_hash(hashPixel ^ sampleHash);
+    uint grng = pcg_hash((hashPixel * 9781u) ^ (sampleHash + 2654435761u));
 
-    uint jitterHash = pcg_hash(pixelIndex ^ pcg_hash(cam.frameCount + 0x68E31DA4u));
+    uint jitterHash = pcg_hash(hashPixel ^ pcg_hash(cam.frameCount + 0x68E31DA4u));
     float jx = float(jitterHash & 0xFFFFu) / 65536.0;
     float jy = float(jitterHash >> 16) / 65536.0;
+    // Base paths go through the centre of one full-resolution pixel of their footprint (a
+    // different one each frame), so their first hit is the guide's at that pixel and the guide's
+    // colour there is exactly the albedo to divide by. A sample landing anywhere in the footprint
+    // was divided by the colour of the footprint's centre pixel: on foliage, grass and edges those
+    // are different surfaces, which turned into dark specks and coloured patches after filtering
+    int guidePixel = -1;
+    if (guidedPaths()) {
+        vec2 scale = vec2(float(cam.guideWidth) / float(cam.width), float(cam.guideHeight) / float(cam.height));
+        // the full pixels whose centres fall inside this pixel
+        ivec2 lo = ivec2(ceil(vec2(coord) * scale - 0.5));
+        ivec2 hi = max(lo, ivec2(ceil(vec2(coord + 1) * scale - 0.5)) - 1);
+        ivec2 g = min(lo + ivec2(vec2(jx, jy) * vec2(hi - lo + 1)), hi);
+        g = clamp(g, ivec2(0), ivec2(cam.guideWidth - 1, cam.guideHeight - 1));
+        jx = (float(g.x) + 0.5) / scale.x - float(coord.x);
+        jy = (float(g.y) + 0.5) / scale.y - float(coord.y);
+        guidePixel = g.y * cam.guideWidth + g.x;
+    }
     float px = (2.0 * (float(coord.x) + jx) / float(cam.width)  - 1.0) * cam.tanfovx;
     float py = (1.0 - 2.0 * (float(coord.y) + jy) / float(cam.height)) * cam.tanfovy;
     vec3 rayDir = normalize(cam.dir + cam.right * px + cam.up * py);
@@ -54,6 +80,7 @@ void main() {
     p.u0 = uvec4(pixelIndex, rng, grng, PC_PACK(0, 0, 0));
     p.i1 = ivec4(-1, -1, -1, SET_HERO(FLAG_SPECULAR | FLAG_ALIVE, hero));
     pathsHot[gid] = p;
+    for (uint k = 0u; k < SHADOW_KINDS; ++k) shadowLight[gid * SHADOW_KINDS + k] = vec4(0.0);
 
     pathsHit[gid].t        = 0.0;
     pathsHit[gid].hitIndex = WF_NO_HIT;
@@ -63,6 +90,18 @@ void main() {
     pathsHit[gid].varLight = 0.0;
     pathsHit[gid].varBsdf = 0.0;
     pathsHit[gid].pad2 = 0.0;
+
+    if (guidePixel >= 0 && globalS == 0) {
+        // the albedo this frame's samples carry: the guide's colour at the pixel they aim at
+        uint gi = pixelIndex * uint(GBUF_STRIDE);
+        uint go = uint(guidePixel) * uint(GUIDE_STRIDE);
+        if (gi + uint(GBUF_STRIDE) <= uint(gbuf.length()) && go + 2u < uint(guide.length())) {
+            vec3 a = max(vec3(guide[go], guide[go + 1u], guide[go + 2u]), vec3(0.02));
+            gbuf[gi + 0u] = a.r;
+            gbuf[gi + 1u] = a.g;
+            gbuf[gi + 2u] = a.b;
+        }
+    }
 
     if (firstEver) {
         uint gi = pixelIndex * uint(GBUF_STRIDE);

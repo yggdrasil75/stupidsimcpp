@@ -1,29 +1,32 @@
-// Brick world traversal.  Included by brick_*.comp.
-// Layout must match util/grid/brick.hpp (GPUBrickHeader, GPUPaletteEntry, flatten order).
-
 #define BRICK_DIM 8
 #define BRICK_VOXELS 512
-// Voxel ids are brick * BRICK_ID_STRIDE + slot; slots 0..511 are voxels, then the coarse cells
-// of levels 1..3 (64 + 8 + 1). Must match BRICK_LOD_BYTE_BASE in structs.inl.
+// Voxel ids are brick * BRICK_ID_STRIDE + slot; slots 0..511 are voxels
 #define BRICK_ID_STRIDE 1024
+// of levels 1..3 (64 + 8 + 1).
 #define BRICK_LOD_LEVELS 3
 const uint BRICK_LOD_BASE[4] = uint[4](0u, 512u, 576u, 584u);
 const int BRICK_OCC_FINE_WORDS = 16;
 
-struct GPUBrickHeader {
+struct GPUBrick {
     int bx;
     int by;
     int bz;
-    uint objectId;
+    uint object;
     uint matWordOffset;
-    uint occWordOffset;
-    uint paletteOffset;
+    uint occBounds;
+    uint uniformPal;
     uint voxelCount;
+};
+
+struct GPUObjectHeader {
     float originX;
     float originY;
     float originZ;
-    uint pad;
+    float voxelSize;
+    uint objectId;
+    uint paletteOffset;
 };
+
 
 struct GPUPaletteEntry {
     uint colorRGBA8;
@@ -42,9 +45,11 @@ const uint BRICK_EXTENT_REUSE  = 1u << 31;
 // the wavefront pipeline (whose own buffers occupy 0..21) uses 22..26.
 #ifndef BRICK_BINDING_BASE
 #define BRICK_BINDING_BASE 11
+#define BRICK_OBJECT_BINDING 18
 #endif
 
-layout(std430, binding = BRICK_BINDING_BASE + 0) readonly buffer BrickHeaders { GPUBrickHeader bricks[]; };
+layout(std430, binding = BRICK_BINDING_BASE + 0) readonly buffer BrickBuffer { GPUBrick bricks[]; };
+layout(std430, binding = BRICK_OBJECT_BINDING) readonly buffer ObjectHeaders { GPUObjectHeader objectHeaders[]; };
 layout(std430, binding = BRICK_BINDING_BASE + 1) readonly buffer BrickMats { uint brickMatWords[]; };
 layout(std430, binding = BRICK_BINDING_BASE + 2) readonly buffer BrickOcc { uint brickOccWords[]; };
 layout(std430, binding = BRICK_BINDING_BASE + 3) readonly buffer BrickPalette { GPUPaletteEntry palette[]; };
@@ -55,12 +60,14 @@ layout(binding = BRICK_BINDING_BASE + 4) uniform BrickParams {
     uint lodMaxLevel;
 } bp;
 
-int brickLevelDim(int level) { return BRICK_DIM >> level; }
-float brickLevelCell(int level) { return bp.voxelSize * float(1 << level); }
+#include "brick_decode.glsl"
 
-int brickLodLevel(float dist) {
+int brickLevelDim(int level) { return BRICK_DIM >> level; }
+float brickLevelCell(uint b, int level) { return brickPitch(b) * float(1 << level); }
+
+int brickLodLevel(uint b, float dist) {
     if (bp.lodMaxLevel == 0u) return 0;
-    float voxelsPerPixel = dist * bp.lodPixelAngle / bp.voxelSize;
+    float voxelsPerPixel = dist * bp.lodPixelAngle / brickPitch(b);
     return int(min(floor(log2(max(voxelsPerPixel, 1.0))), float(bp.lodMaxLevel)));
 }
 
@@ -71,7 +78,7 @@ int brickCellSlot(ivec3 c, int level) {
 
 bool brickOccupiedLod(uint b, ivec3 c, int level) {
     int i = brickCellSlot(c, level);
-    uint base = bricks[b].occWordOffset;
+    uint base = brickOccBase(b);
     uint word;
     if (level == 0) word = brickOccWords[base + uint(i >> 5)];
     else if (level == 1) word = brickOccWords[base + uint(BRICK_OCC_FINE_WORDS + (i >> 5))];
@@ -83,25 +90,31 @@ bool brickOccupiedLod(uint b, ivec3 c, int level) {
 }
 
 uint brickPaletteIndexLod(uint b, ivec3 c, int level) {
-    uint byteIdx = BRICK_LOD_BASE[level] + uint(brickCellSlot(c, level));
-    uint word = brickMatWords[bricks[b].matWordOffset + (byteIdx >> 2)];
-    return bricks[b].paletteOffset + ((word >> ((byteIdx & 3u) * 8u)) & 0xFFu);
+    return brickPaletteBase(b) + brickLocalEntry(b, level, brickCellSlot(c, level));
 }
 
 bool brickOccupied(uint b, ivec3 c) { return brickOccupiedLod(b, c, 0); }
 uint brickPaletteIndex(uint b, ivec3 c) { return brickPaletteIndexLod(b, c, 0); }
 
 vec3 brickMinWorld(uint b) {
-    vec3 origin = vec3(bricks[b].originX, bricks[b].originY, bricks[b].originZ);
-    return origin + vec3(bricks[b].bx, bricks[b].by, bricks[b].bz) * (bp.voxelSize * float(BRICK_DIM));
+    vec3 origin = brickOrigin(b);
+    return origin + vec3(bricks[b].bx, bricks[b].by, bricks[b].bz) * (brickPitch(b) * float(BRICK_DIM));
+}
+
+void brickOccupiedBox(uint b, out vec3 lo, out vec3 hi) {
+    uint o = bricks[b].occBounds;
+    vec3 base = brickMinWorld(b);
+    float vs = brickPitch(b);
+    lo = base + vec3(float(o & 7u), float((o >> 3) & 7u), float((o >> 6) & 7u)) * vs;
+    hi = base + vec3(float(((o >> 9) & 7u) + 1u), float(((o >> 12) & 7u) + 1u), float(((o >> 15) & 7u) + 1u)) * vs;
 }
 
 vec3 brickVoxelCenter(uint b, ivec3 c) {
-    return brickMinWorld(b) + (vec3(c) + vec3(0.5)) * bp.voxelSize;
+    return brickMinWorld(b) + (vec3(c) + vec3(0.5)) * brickPitch(b);
 }
 
 vec3 brickCellCenter(uint b, ivec3 c, int level) {
-    return brickMinWorld(b) + (vec3(c) + vec3(0.5)) * brickLevelCell(level);
+    return brickMinWorld(b) + (vec3(c) + vec3(0.5)) * brickLevelCell(b, level);
 }
 
 struct BrickHit {
@@ -126,10 +139,10 @@ struct BrickDDA {
     int level;
 };
 
-///@brief Ray/box slab test against a brick. Returns false if the brick is missed entirely.
+///@brief Ray/box slab test against the occupied part of a brick. Returns false if it is missed.
 bool brickBounds(uint b, vec3 ro, vec3 invD, out float tIn, out float tOut) {
-    vec3 bmin = brickMinWorld(b);
-    vec3 bmax = bmin + vec3(float(BRICK_DIM) * bp.voxelSize);
+    vec3 bmin, bmax;
+    brickOccupiedBox(b, bmin, bmax);
     vec3 t0 = (bmin - ro) * invD;
     vec3 t1 = (bmax - ro) * invD;
     vec3 tmin3 = min(t0, t1);
@@ -141,8 +154,8 @@ bool brickBounds(uint b, vec3 ro, vec3 invD, out float tIn, out float tOut) {
 
 ///@brief Position the iterator on the cell the ray enters at tEnter (>= 0)
 void brickDDAStart(uint b, vec3 ro, vec3 rd, vec3 invD, float tEnter, out BrickDDA s) {
-    s.level = brickLodLevel(tEnter);
-    const float vs = brickLevelCell(s.level);
+    s.level = brickLodLevel(b, tEnter);
+    const float vs = brickLevelCell(b, s.level);
     const float dim = float(brickLevelDim(s.level));
     vec3 bmin = brickMinWorld(b);
     vec3 p = (ro + rd * tEnter - bmin) / vs;
@@ -174,9 +187,10 @@ void brickDDAStart(uint b, vec3 ro, vec3 rd, vec3 invD, float tEnter, out BrickD
     s.t = tEnter;
     s.consumed = false;
 
-    // normal of the brick face we came through; none if the ray started inside
-    vec3 t0 = (bmin - ro) * invD;
-    vec3 t1 = (bmin + vec3(dim * vs) - ro) * invD;
+    vec3 boxLo, boxHi;
+    brickOccupiedBox(b, boxLo, boxHi);
+    vec3 t0 = (boxLo - ro) * invD;
+    vec3 t1 = (boxHi - ro) * invD;
     vec3 tmin3 = min(t0, t1);
     float m = max(max(tmin3.x, tmin3.y), tmin3.z);
     if (tEnter <= 0.0) s.normal = vec3(0.0);
@@ -221,7 +235,7 @@ bool brickDDANext(uint b, inout BrickDDA s, float tMax, out BrickHit hit) {
             hit.cell = s.cell;
             hit.level = s.level;
             hit.pal = brickPaletteIndexLod(b, s.cell, s.level);
-            hit.objectId = bricks[b].objectId;
+            hit.objectId = brickObjectId(b);
             // extend over following cells of the same palette entry; opaque hits never
             // need their exit distance, so skip the walk for them
             bool opaque = (palette[hit.pal].colorRGBA8 >> 24) >= 254u;
@@ -250,6 +264,11 @@ bool brickDDAFirst(uint b, vec3 ro, vec3 rd, vec3 invD, float tEnter, float tMax
     return brickDDANext(b, s, tMax, hit);
 }
 
+uint brickCandidate(rayQueryEXT rq) {
+    return uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false))
+         + uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+}
+
 ///@brief Closest occupied voxel over the whole scene. skipObjectId excludes one object (-1 = none).
 bool brickTrace(vec3 ro, vec3 rd, vec3 invD, float tMax, int skipObjectId, out BrickHit best) {
     rayQueryEXT rq;
@@ -258,8 +277,8 @@ bool brickTrace(vec3 ro, vec3 rd, vec3 invD, float tMax, int skipObjectId, out B
     bool found = false;
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
-        uint b = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
-        if (int(bricks[b].objectId) == skipObjectId) continue;
+        uint b = brickCandidate(rq);
+        if (int(brickObjectId(b)) == skipObjectId) continue;
         float tIn, tOut;
         if (!brickBounds(b, ro, invD, tIn, tOut)) continue;
         if (tIn >= tBest) continue;
@@ -269,6 +288,36 @@ bool brickTrace(vec3 ro, vec3 rd, vec3 invD, float tMax, int skipObjectId, out B
             best = h;
             found = true;
             rayQueryGenerateIntersectionEXT(rq, h.t);
+        }
+    }
+    return found;
+}
+
+///@brief Nearest occupied voxel strictly beyond tAfter
+bool brickTraceAfter(vec3 ro, vec3 rd, vec3 invD, float tAfter, float tMax, int skipObjectId, out BrickHit best) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ro, tAfter, rd, tMax);
+    float tBest = tMax;
+    bool found = false;
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
+        uint b = brickCandidate(rq);
+        if (int(brickObjectId(b)) == skipObjectId) continue;
+        float tIn, tOut;
+        if (!brickBounds(b, ro, invD, tIn, tOut)) continue;
+        if (tIn >= tBest || tOut <= tAfter) continue;
+        BrickDDA dda;
+        brickDDAStart(b, ro, rd, invD, max(tIn, 0.0), dda);
+        BrickHit h;
+        while (brickDDANext(b, dda, min(tOut, tBest), h)) {
+            if (h.t <= tAfter) continue;
+            if (h.t < tBest) {
+                tBest = h.t;
+                best = h;
+                found = true;
+                rayQueryGenerateIntersectionEXT(rq, h.t);
+            }
+            break;
         }
     }
     return found;
@@ -305,10 +354,10 @@ GPURenderData brickPoint(int id) {
     uint pal = brickPaletteIndexLod(b, c, level);
     GPURenderData p;
     p.position = brickCellCenter(b, c, level);
-    p.size = brickLevelCell(level);
+    p.size = brickLevelCell(b, level);
     p.color = palette[pal].colorRGBA8;
     p.materialIdx = palette[pal].renderMatIdx;
-    p.objectId = int(bricks[b].objectId);
+    p.objectId = int(brickObjectId(b));
     p.extent = brickPaletteExtent(pal);
     return p;
 }

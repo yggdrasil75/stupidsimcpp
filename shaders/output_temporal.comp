@@ -1,0 +1,148 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Push {
+    float prevOx, prevOy, prevOz;
+    float prevIDx, prevIDy, prevIDz;
+    float prevIRx, prevIRy, prevIRz;
+    float prevIUx, prevIUy, prevIUz;
+    float prevTanX, prevTanY;
+    float curOx, curOy, curOz;
+    float curDx, curDy, curDz;
+    float curRx, curRy, curRz;
+    float curUx, curUy, curUz;
+    float curTanX, curTanY;
+    int width;
+    int height;
+    int historyValid;
+    float maxCount;
+} pc;
+
+const int GUIDE_STRIDE = 8;
+const int HIST_STRIDE = 6;
+const float STILL_MAX_COUNT = 32.0;
+const float STILL_OFFSET = 0.05;
+const float FAR_HISTORY_START = 8.0;
+const float FAR_HISTORY_SCALE = 4.0;
+
+layout(std430, binding = 0) readonly buffer GuideBuf { float guide[]; };
+layout(std430, binding = 1) buffer FinalBuf { float finalOut[]; };
+layout(std430, binding = 2) readonly buffer FoundBuf { uint found[]; };
+layout(std430, binding = 3) readonly buffer HistIn { float histIn[]; };
+layout(std430, binding = 4) writeonly buffer HistOut { float histOut[]; };
+
+#define WC_BINDING 5
+#define WC_TOUCHED_BINDING 6
+#define WC_PARAMS_BINDING 7
+#include "world_cache.glsl"
+
+const float WC_SEED_FRAMES = 4.0;
+const float WC_FADE_FRAMES = 3600.0;
+
+vec3 albedoFloor(vec3 g) { return max(g, vec3(0.02)); }
+
+bool bad(vec3 v) { return any(isnan(v)) || any(isinf(v)); }
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.width || y >= pc.height) return;
+
+    int idx = y * pc.width + x;
+    int gi = idx * GUIDE_STRIDE;
+    int ho = idx * HIST_STRIDE;
+    float obj = guide[gi + 4];
+    float depth = guide[gi + 3];
+    if (obj < 0.0) {
+        histOut[ho + 3] = 0.0;
+        histOut[ho + 4] = depth;
+        histOut[ho + 5] = obj;
+        return;
+    }
+
+    vec3 hist = vec3(0.0);
+    float count = 0.0;
+    float maxCount = pc.maxCount;
+    float ndcX = (2.0 * (float(x) + 0.5) / float(pc.width)  - 1.0) * pc.curTanX;
+    float ndcY = (1.0 - 2.0 * (float(y) + 0.5) / float(pc.height)) * pc.curTanY;
+    vec3 rayDir = normalize(vec3(pc.curDx, pc.curDy, pc.curDz)
+                            + vec3(pc.curRx, pc.curRy, pc.curRz) * ndcX
+                            + vec3(pc.curUx, pc.curUy, pc.curUz) * ndcY);
+    vec3 world = vec3(pc.curOx, pc.curOy, pc.curOz) + rayDir * depth;
+    vec3 normal = vec3(guide[gi + 5], guide[gi + 6], guide[gi + 7]);
+    bool haveNormal = dot(normal, normal) > 0.25;
+    if (pc.historyValid != 0) {
+        vec3 v = world - vec3(pc.prevOx, pc.prevOy, pc.prevOz);
+        float vz = dot(v, vec3(pc.prevIDx, pc.prevIDy, pc.prevIDz));
+        if (vz > 1e-6) {
+            float px = (dot(v, vec3(pc.prevIRx, pc.prevIRy, pc.prevIRz)) / vz) / max(pc.prevTanX, 1e-6);
+            float py = (dot(v, vec3(pc.prevIUx, pc.prevIUy, pc.prevIUz)) / vz) / max(pc.prevTanY, 1e-6);
+            vec2 sp = vec2((px + 1.0) * 0.5 * float(pc.width), (1.0 - py) * 0.5 * float(pc.height));
+            if (all(lessThan(abs(fract(sp) - 0.5), vec2(STILL_OFFSET)))) maxCount = STILL_MAX_COUNT;
+            vec2 b = sp - 0.5;
+            ivec2 b0 = ivec2(floor(b));
+            vec2 f = b - vec2(b0);
+            float expect = length(v);
+            float wSum = 0.0;
+            vec3 hSum = vec3(0.0);
+            float cSum = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                ivec2 o = ivec2(k & 1, k >> 1);
+                ivec2 s2 = b0 + o;
+                if (s2.x < 0 || s2.y < 0 || s2.x >= pc.width || s2.y >= pc.height) continue;
+                int hi = (s2.y * pc.width + s2.x) * HIST_STRIDE;
+                if (histIn[hi + 5] != obj || abs(histIn[hi + 4] - expect) >= 0.05 * max(expect, 0.1)) continue;
+                vec3 h = vec3(histIn[hi], histIn[hi + 1], histIn[hi + 2]);
+                if (bad(h)) continue;
+                float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+                wSum += w;
+                hSum += h * w;
+                cSum += histIn[hi + 3] * w;
+            }
+            if (wSum > 0.01) {
+                hist = hSum / wSum;
+                count = cSum / wSum;
+            }
+        }
+    }
+    
+    maxCount = min(STILL_MAX_COUNT, maxCount * clamp(depth / FAR_HISTORY_START, 1.0, FAR_HISTORY_SCALE));
+
+    if (count <= 0.0 && haveNormal) {
+        vec3 cached;
+        float cachedFrames, age;
+        if (wcLookup(world, normal, cached, cachedFrames, age) && !bad(cached)) {
+            float seed = min(WC_SEED_FRAMES, cachedFrames) * clamp(1.0 - age / WC_FADE_FRAMES, 0.0, 1.0);
+            if (seed > 0.0) {
+                hist = cached;
+                count = seed;
+            }
+        }
+    }
+
+    int fi = idx * 3;
+    vec3 albedo = albedoFloor(vec3(guide[gi], guide[gi + 1], guide[gi + 2]));
+    vec3 irr = max(vec3(finalOut[fi], finalOut[fi + 1], finalOut[fi + 2]), vec3(0.0)) / albedo;
+    if (bad(irr)) irr = hist;
+    if (found[idx] != 0u && haveNormal && !bad(irr)) wcAdd(world, normal, irr);
+
+    vec3 result;
+    if (found[idx] != 0u) {
+        count = min(maxCount, count + 1.0);
+        result = mix(hist, irr, 1.0 / count);
+    } else if (count > 0.0) {
+        result = hist;
+    } else {
+        result = irr;
+    }
+
+    finalOut[fi]     = result.r * albedo.r;
+    finalOut[fi + 1] = result.g * albedo.g;
+    finalOut[fi + 2] = result.b * albedo.b;
+    histOut[ho]     = result.r;
+    histOut[ho + 1] = result.g;
+    histOut[ho + 2] = result.b;
+    histOut[ho + 3] = count;
+    histOut[ho + 4] = depth;
+    histOut[ho + 5] = obj;
+}

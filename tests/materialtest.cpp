@@ -612,6 +612,7 @@ int main() {
     videoFrames.reserve(totalFrames);
     int frameCounter = 0;
 
+    const int materialVideo = writer.openVideo("output/material.avi", width * 2, height * 2, fps);
     std::cout << "\nStarting video render..." << std::endl;
     std::cout << "Total frames to render: " << totalFrames << std::endl;
 
@@ -620,7 +621,6 @@ int main() {
         const View& startView = views[i];
         const View& endView = views[(i + 1) % views.size()]; // Loop back to the first view at the end
         Grid::InFlightFrame inflight;
-        std::string pendingName;
         bool havePending = false;
 
         std::cout << "\nAnimating segment: " << startView.name << " -> " << endView.name << std::endl;
@@ -647,21 +647,20 @@ int main() {
             Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(cam, height * 2, width * 2, blendedfactor, frame::colormap::RGB, videosamples, bounces, true);
             if (havePending) {
                 frame prev = octree.endSuperBlendedRenderFrameVulkan(inflight);
-                writer.enqueue(std::move(prev), "output/materialframes/debug_material_" + pendingName + ".bmp");
+                writer.enqueueVideo(std::move(prev), materialVideo);
             }
             inflight = next;
-            pendingName = std::to_string(frameCounter);
             havePending = true;
 
             // frame out = octree.superBlendedRenderFrameVulkan(cam, height * 2, width * 2, blendedfactor, frame::colormap::RGB, videosamples, bounces, false);
             // videoFrames.push_back(std::move(out));
-            // writer.enqueue(std::move(out), "output/materialframes/debug_material_" + std::to_string(frameCounter) + ".bmp");
         }
         if (havePending) {
             frame prev = octree.endSuperBlendedRenderFrameVulkan(inflight);
-            writer.enqueue(std::move(prev), "output/materialframes/debug_material_" + pendingName + ".bmp");
+            writer.enqueueVideo(std::move(prev), materialVideo);
         }
     }
+    writer.closeVideo(materialVideo);
     writer.drain();
     FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);
 
@@ -695,8 +694,8 @@ int main() {
     dripCam.direction = (dripTarget - dripCam.origin).normalized();
 
     {
+        const int dripVideo = writer.openVideo("output/drip.avi", width * 2, height * 2, fps);
         Grid::InFlightFrame dripInflight;
-        std::string dripPending;
         bool dripHavePending = false;
 
         for (int f = 1; f <= totalDripFrames; ++f) {
@@ -721,17 +720,17 @@ int main() {
 
             if (dripHavePending) {
                 frame prev = octree.endSuperBlendedRenderFrameVulkan(dripInflight);
-                writer.enqueue(std::move(prev), "output/dripframes/debug_drip_" + dripPending + ".bmp");
+                writer.enqueueVideo(std::move(prev), dripVideo);
             }
             dripInflight = next;
-            dripPending = std::to_string(f);
             dripHavePending = true;
         }
 
         if (dripHavePending) {
             frame prev = octree.endSuperBlendedRenderFrameVulkan(dripInflight);
-            writer.enqueue(std::move(prev), "output/dripframes/debug_drip_" + dripPending + ".bmp");
+            writer.enqueueVideo(std::move(prev), dripVideo);
         }
+        writer.closeVideo(dripVideo);
     }
 
     writer.drain();

@@ -470,6 +470,7 @@ int main() {
     const int totalFrames = totalLegs * framesPerLeg;
 
     Grid::FrameWriter writer(2, 8);
+    const int walkthrough = writer.openVideo("output/walkthrough.avi", width, height, fps);
 
     auto legRoom = [&](int leg) -> int {
         int r = (leg <= 0) ? 0 : (leg - 1) / LEGS_PER_ROOM;
@@ -491,7 +492,6 @@ int main() {
     std::cout << "\nRendering walkthrough: " << totalFrames << " frames.\n" << std::endl;
 
     Grid::InFlightFrame inflight;
-    std::string pending;
     bool havePending = false;
     int globalFrame = 0;
 
@@ -581,21 +581,19 @@ int main() {
             if (havePending) {
                 // frame prev = octree.endFastRenderFrameVulkan(inflight);
                 frame prev = octree.endSuperBlendedRenderFrameVulkan(inflight);
-                writer.enqueue(std::move(prev), "output/walkthrough/frame_" + pending + ".bmp");
+                writer.enqueueVideo(std::move(prev), walkthrough);
             }
             inflight = next;
-            char buf[16];
-            std::snprintf(buf, sizeof(buf), "%05d", globalFrame);
-            pending = buf;
             havePending = true;
         }
     }
     if (havePending) {
         // frame prev = octree.endFastRenderFrameVulkan(inflight);
         frame prev = octree.endSuperBlendedRenderFrameVulkan(inflight);
-        writer.enqueue(std::move(prev), "output/walkthrough/frame_" + pending + ".bmp");
+        writer.enqueueVideo(std::move(prev), walkthrough);
     }
 
+    writer.closeVideo(walkthrough);
     writer.drain();
     writer.shutdown();
     std::cout << "\nWalkthrough complete. Frames written: " << writer.writtenCount() << std::endl;

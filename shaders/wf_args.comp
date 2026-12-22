@@ -19,7 +19,6 @@ void main() {
             break;
         case 1:
             ctr.shadeArgs       = divUp(ctr.shadeCount);
-            ctr.shadowCount     = 0u;
             break;
         case 2:
             ctr.shadowArgs      = divUp(ctr.shadowCount);
@@ -35,6 +34,8 @@ void main() {
             break;
         case 5:
             ctr.shadowArgs      = divUp(ctr.shadowCount);
+            ctr.shadowArgs.w    = ctr.shadowCount;
+            ctr.shadowCount     = 0u;
             ctr.extendCount     = ctr.nextExtendCount;
             ctr.extendArgs      = divUp(ctr.extendCount);
             ctr.shadeCount      = 0u;

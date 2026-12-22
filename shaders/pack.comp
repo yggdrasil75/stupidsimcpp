@@ -1,0 +1,70 @@
+#version 460
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer RawFrame { uint raw[]; };
+layout(std430, binding = 1) writeonly buffer Packed { uint packed[]; };
+layout(std430, binding = 2) buffer PackUsed { uint used; };
+
+layout(push_constant) uniform PackPC {
+    uint width;
+    uint height;
+} pc;
+
+const uint TILE = 8u;
+
+int channel(uint x, uint y, uint c) {
+    if (x >= pc.width || y >= pc.height) return 0;
+    uint i = (y * pc.width + x) * 3u + c;
+    return int((raw[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu);
+}
+
+uint residual(uvec2 corner, uvec2 l, uint c) {
+    if (l.x == 0u && l.y == 0u) return 0u;
+    uvec2 at = corner + l;
+    int p;
+    if (l.y == 0u) p = channel(at.x - 1u, at.y, c);
+    else if (l.x == 0u) p = channel(at.x, at.y - 1u, c);
+    else {
+        int a = channel(at.x - 1u, at.y, c);
+        int b = channel(at.x, at.y - 1u, c);
+        int d = channel(at.x - 1u, at.y - 1u, c);
+        p = clamp(a + b - d, min(a, b), max(a, b));
+    }
+    int r = ((channel(at.x, at.y, c) - p + 128) & 255) - 128;
+    return r >= 0 ? uint(2 * r) : uint(-2 * r - 1);
+}
+
+void main() {
+    uint tilesX = (pc.width + TILE - 1u) / TILE;
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= tilesX * ((pc.height + TILE - 1u) / TILE)) return;
+    uvec2 corner = uvec2(t % tilesX, t / tilesX) * TILE;
+
+    uvec3 bits;
+    for (uint c = 0u; c < 3u; ++c) {
+        uint largest = 0u;
+        for (uint i = 0u; i < TILE * TILE; ++i) largest = max(largest, residual(corner, uvec2(i % TILE, i / TILE), c));
+        bits[c] = uint(findMSB(largest) + 1);
+    }
+
+    uint o = atomicAdd(used, 2u + 2u * (bits.x + bits.y + bits.z));
+    packed[t] = o;
+    packed[o++] = bits.x | (bits.y << 4) | (bits.z << 8);
+    packed[o++] = uint(channel(corner.x, corner.y, 0u) | (channel(corner.x, corner.y, 1u) << 8) | (channel(corner.x, corner.y, 2u) << 16));
+    for (uint c = 0u; c < 3u; ++c) {
+        uint w = bits[c];
+        if (w == 0u) continue;
+        uint word = 0u;
+        uint filled = 0u;
+        for (uint i = 0u; i < TILE * TILE; ++i) {
+            uint z = residual(corner, uvec2(i % TILE, i / TILE), c);
+            word |= z << filled;
+            filled += w;
+            if (filled >= 32u) {
+                packed[o++] = word;
+                filled -= 32u;
+                word = filled > 0u ? z >> (w - filled) : 0u;
+            }
+        }
+    }
+}

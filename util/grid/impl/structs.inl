@@ -7,6 +7,7 @@
 #include <array>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <shared_mutex>
 #include <unordered_map>
 #include <deque>
@@ -31,6 +32,25 @@ static constexpr uint8_t KEEPLOADED_BIT = 1 << 5;
 static constexpr uint8_t OBJ_ALLOW_PARTIAL_UNLOAD_BIT = 1 << 0;
 
 static constexpr uint8_t REUSE_SETTLE_FRAMES = 3;
+
+///@property Constants of the 64-bit FNV-1a hash
+static constexpr uint64_t FNV_OFFSET = 14695981039346656037ull;
+static constexpr uint64_t FNV_PRIME = 1099511628211ull;
+
+///@brief 64-bit FNV-1a over the bytes, eight at a time
+///@param hash Hash of what came before, to go on from it
+static inline uint64_t hashBytes(const void* data, size_t size, uint64_t hash = FNV_OFFSET) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    hash ^= uint64_t(size);
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        uint64_t word;
+        std::memcpy(&word, p + i, 8);
+        hash = (hash ^ word) * FNV_PRIME;
+    }
+    for (; i < size; ++i) hash = (hash ^ p[i]) * FNV_PRIME;
+    return hash;
+}
 
 static constexpr uint32_t WC_INVALID_KEY = 0u;
 static constexpr int WC_MAX_AGE = 32;
@@ -248,6 +268,11 @@ static inline void readVec4(std::ifstream& in, Eigen::Vector4f& vec) {
     readVal(in, w);
     vec = Eigen::Vector4f(x, y, z, w);
 }
+
+struct ObjectVoxel {
+    Eigen::Vector3f position;
+    Eigen::Vector3f color;
+};
 
 template<typename T>
 struct NodeData_;
@@ -521,30 +546,41 @@ struct RenderMaterial {
     }
 };
 
-static inline std::vector<float> buildSellmeierLUT(const std::vector<Grid::RenderMaterial>& mats) {
-    int rows = std::max<size_t>(1, mats.size()) * SELL_LUT_SECONDARY;
-    std::vector<float> lut(static_cast<size_t>(rows) * SELL_LUT_WAVELENGTHS, 1.0f);
-    for (size_t mi = 0; mi < mats.size(); ++mi) {
-        const auto& m = mats[mi];
-        for (int s = 0; s < SELL_LUT_SECONDARY; ++s) {
-            int row = static_cast<int>(mi) * SELL_LUT_SECONDARY + s;
-            for (int w = 0; w < SELL_LUT_WAVELENGTHS; ++w) {
-                float f = (SELL_LUT_WAVELENGTHS == 1) ? 0.0f : float(w) / float(SELL_LUT_WAVELENGTHS - 1);
-                float lambda = SELL_LMIN + f * (SELL_LMAX - SELL_LMIN);
-                lut[static_cast<size_t>(row) * SELL_LUT_WAVELENGTHS + w] = Grid::sellmeierN(m.sellB, m.sellC, lambda);
-            }
-        }
+///@brief A material's Sellmeier coefficients as a sortable key
+struct SellmeierKey {
+    float v[6];
+    bool operator<(const SellmeierKey& o) const {
+        for (int i = 0; i < 6; ++i) if (v[i] != o.v[i]) return v[i] < o.v[i];
+        return false;
     }
-    return lut;
-}
+};
 
+///@brief Builds the GPU material list and the Sellmeier lookup table.
 static inline void buildGPUMaterialCache(const std::vector<Grid::RenderMaterial>& mats, std::vector<GPUMaterial>& outGpu,
                                          std::vector<float>& outSellLUT, size_t& outSellRows) {
+    std::map<SellmeierKey, uint32_t> curves;
+    std::vector<uint32_t> curveOf(mats.size(), 0u);
+    std::vector<size_t> firstMaterial;
+    for (size_t mi = 0; mi < mats.size(); ++mi) {
+        const auto& m = mats[mi];
+        SellmeierKey k;
+        for (int j = 0; j < 3; ++j) {
+            k.v[j] = static_cast<float>(m.sellB[j]);
+            k.v[3 + j] = static_cast<float>(m.sellC[j]);
+        }
+        std::map<SellmeierKey, uint32_t>::iterator it = curves.find(k);
+        if (it == curves.end()) {
+            it = curves.emplace(k, uint32_t(firstMaterial.size())).first;
+            firstMaterial.push_back(mi);
+        }
+        curveOf[mi] = it->second;
+    }
+
     outGpu.clear();
     outGpu.reserve(mats.size() + 1);
     for (size_t mi = 0; mi < mats.size(); ++mi) {
         const auto& m = mats[mi];
-        uint32_t sellRow = static_cast<uint32_t>(mi) * SELL_LUT_SECONDARY;
+        const uint32_t sellRow = std::min<uint32_t>(curveOf[mi] * SELL_LUT_SECONDARY, 0xFFFFu);
         outGpu.push_back({
             m.chromaticity,
             packMaterialProps(m.roughness, m.metallic, sellRow),
@@ -554,8 +590,20 @@ static inline void buildGPUMaterialCache(const std::vector<Grid::RenderMaterial>
     }
     outGpu.push_back(GPUMaterial{});
 
-    outSellLUT = buildSellmeierLUT(mats);
-    outSellRows = std::max<size_t>(1, mats.size()) * SELL_LUT_SECONDARY;
+    const size_t rows = std::max<size_t>(1, firstMaterial.size()) * SELL_LUT_SECONDARY;
+    outSellLUT.assign(rows * SELL_LUT_WAVELENGTHS, 1.0f);
+    for (size_t c = 0; c < firstMaterial.size(); ++c) {
+        const auto& m = mats[firstMaterial[c]];
+        for (int s2 = 0; s2 < SELL_LUT_SECONDARY; ++s2) {
+            const size_t row = c * SELL_LUT_SECONDARY + size_t(s2);
+            for (int w = 0; w < SELL_LUT_WAVELENGTHS; ++w) {
+                float f = (SELL_LUT_WAVELENGTHS == 1) ? 0.0f : float(w) / float(SELL_LUT_WAVELENGTHS - 1);
+                float lambda = SELL_LMIN + f * (SELL_LMAX - SELL_LMIN);
+                outSellLUT[row * SELL_LUT_WAVELENGTHS + w] = Grid::sellmeierN(m.sellB, m.sellC, lambda);
+            }
+        }
+    }
+    outSellRows = rows;
 }
 
 struct RMatHash {
@@ -631,24 +679,32 @@ struct RenderMaterialStore {
     }
 
     template<typename Builder>
+    ///@param outVersion Store version the returned tables were built from; unchanged means the
+    ///       tables are the same as last time
     void retrieveGPUMaterials(Builder&& builder, const std::vector<GPUMaterial>*& outMaterials,
-                              const std::vector<float>*& outSellLUT, size_t& outSellRows) {
-        std::vector<RenderMaterial> snapshot;
+                              const std::vector<float>*& outSellLUT, size_t& outSellRows, uint64_t& outVersion) {
         uint64_t storeVersion;
         {
             s_lock readLock(mutex);
             storeVersion = version;
-            snapshot = materials;
         }
 
         std::lock_guard<std::mutex> cacheLock(gpuCacheMutex);
         if (gpuCache.builtVersion != storeVersion || gpuCache.gpuMaterials.empty()) {
+            // only copy the materials when the tables have to be rebuilt
+            std::vector<RenderMaterial> snapshot;
+            {
+                s_lock readLock(mutex);
+                storeVersion = version;
+                snapshot = materials;
+            }
             builder(snapshot, gpuCache.gpuMaterials, gpuCache.sellmeierLUT, gpuCache.sellmeierRows);
             gpuCache.builtVersion = storeVersion;
         }
         outMaterials = &gpuCache.gpuMaterials;
         outSellLUT = &gpuCache.sellmeierLUT;
         outSellRows = gpuCache.sellmeierRows;
+        outVersion = gpuCache.builtVersion;
     }
 };
 
@@ -771,6 +827,13 @@ struct SubObject_ {
     }
 };
 
+///@brief Lowers target to voxelEdge if that is smaller (0 in target: nothing recorded yet)
+inline void lowerVoxelSize(std::atomic<float>& target, float voxelEdge) {
+    if (voxelEdge <= 0.0f) return;
+    float current = target.load();
+    while ((current <= 0.0f || voxelEdge < current) && !target.compare_exchange_weak(current, voxelEdge)) {}
+}
+
 template<typename T>
 struct GridObject_ {
     int id;
@@ -786,6 +849,33 @@ struct GridObject_ {
     mutable std::shared_mutex objMutex;
 
     GridObject_(int objId = -1) : id(objId), objectFlags(OBJ_ALLOW_PARTIAL_UNLOAD_BIT) {}
+    std::atomic<float> smallestVoxel{0.0f};
+    std::atomic<float> smallestSinceScan{0.0f};
+    std::atomic<bool> voxelSizeStale{true};
+
+    void noteVoxel(float voxelEdge) {
+        lowerVoxelSize(smallestSinceScan, voxelEdge);
+        lowerVoxelSize(smallestVoxel, voxelEdge);
+    }
+
+    void noteVoxelRemoved(float voxelEdge) {
+        if (voxelEdge <= smallestVoxel.load() * 1.001f) voxelSizeStale.store(true);
+    }
+
+    void beginVoxelSizeScan() {
+        voxelSizeStale.store(false);
+        smallestSinceScan.store(0.0f);
+    }
+
+    void forgetVoxelSizes() {
+        beginVoxelSizeScan();
+        smallestVoxel.store(0.0f);
+    }
+
+    void endVoxelSizeScan(float found) {
+        smallestVoxel.store(found);
+        lowerVoxelSize(smallestVoxel, smallestSinceScan.load());
+    }
 
     bool isPartialUnloadAllowed() const {
         return objectFlags & OBJ_ALLOW_PARTIAL_UNLOAD_BIT;
@@ -1286,8 +1376,8 @@ struct PointStore {
             return static_cast<uint32_t>(blocks.size() - 1);
         }
         Block& b = blocks[blockIdx];
-        
-        if (static_cast<size_t>(b.offset) + b.count > pool.size()) {
+        const bool spanValid = static_cast<size_t>(b.offset) + std::max(b.count, b.capacity) <= pool.size();
+        if (!spanValid) {
             uint32_t offset = static_cast<uint32_t>(pool.size());
             pool.push_back(pt);
             b.offset = offset;
@@ -1295,23 +1385,28 @@ struct PointStore {
             b.capacity = 1;
             return blockIdx;
         }
-        if (b.offset + b.count == pool.size()) {
+        if (b.count < b.capacity) {
+            pool[b.offset + b.count] = pt;
+            b.count++;
+            return blockIdx;
+        }
+        if (static_cast<size_t>(b.offset) + b.count == pool.size()) {
             pool.push_back(pt);
             b.count++;
             b.capacity = b.count;
             return blockIdx;
         }
-
-        std::vector<std::shared_ptr<NodeData_<T>>> existing;
-        existing.reserve(b.count + 1);
-        for (uint32_t i = 0; i < b.count; ++i) existing.push_back(pool[b.offset + i]);
-        existing.push_back(pt);
-
-        uint32_t newOffset = static_cast<uint32_t>(pool.size());
-        pool.insert(pool.end(), existing.begin(), existing.end());
+        const uint32_t newCapacity = std::max<uint32_t>(4u, b.count * 2u);
+        const uint32_t newOffset = static_cast<uint32_t>(pool.size());
+        pool.resize(size_t(newOffset) + newCapacity);
+        for (uint32_t i = 0; i < b.count; ++i) {
+            pool[newOffset + i] = std::move(pool[b.offset + i]);
+            pool[b.offset + i] = nullptr;
+        }
+        pool[newOffset + b.count] = pt;
         b.offset = newOffset;
-        b.count = static_cast<uint32_t>(existing.size());
-        b.capacity = b.count;
+        b.count++;
+        b.capacity = newCapacity;
         return blockIdx;
     }
 
@@ -1671,7 +1766,6 @@ constexpr uint32_t BRICK_LOD_LEVELS = 3;
 constexpr uint32_t BRICK_OCC_STRIDE = BRICK_OCC_WORDS * 2 + 3;
 ///@brief Palette bytes per brick: 512 voxels, then 64 + 8 + 1 coarse cells (585, padded to words)
 constexpr uint32_t BRICK_LOD_BYTE_BASE[BRICK_LOD_LEVELS + 1] = {0, 512, 576, 584};
-constexpr uint32_t BRICK_MAT_STRIDE = (585 + 3) / 4;
 
 struct BrickKey {
     int32_t x = 0;
@@ -1765,12 +1859,30 @@ struct Brick {
     bool empty() const {
         return count == 0;
     }
+
+    ///@brief The box of occupied cells, in cells: lo inclusive, hi exclusive. Empty bricks give the whole brick
+    void occupiedBounds(int lo[3], int hi[3]) const {
+        lo[0] = lo[1] = lo[2] = BRICK_DIM;
+        hi[0] = hi[1] = hi[2] = 0;
+        for (int i = 0; i < BRICK_VOXELS; ++i) {
+            if (!((occ[i >> 6] >> (i & 63)) & 1ull)) continue;
+            const int c[3] = {i % BRICK_DIM, (i / BRICK_DIM) % BRICK_DIM, i / (BRICK_DIM * BRICK_DIM)};
+            for (int a = 0; a < 3; ++a) {
+                lo[a] = std::min(lo[a], c[a]);
+                hi[a] = std::max(hi[a], c[a] + 1);
+            }
+        }
+        if (count == 0) {
+            lo[0] = lo[1] = lo[2] = 0;
+            hi[0] = hi[1] = hi[2] = BRICK_DIM;
+        }
+    }
 };
 
 ///@brief All bricks belonging to one objectId, sharing one palette.
 struct BrickObject {
     int objectId = -1;
-    float voxelSize = 0.08f;
+    float voxelSize = 0.0f;
     Vec3 origin = Vec3::Zero();
     bool originSet = false;
     std::vector<PaletteEntry> palette;
@@ -1781,6 +1893,7 @@ struct BrickObject {
     BrickKey keyMax{INT32_MIN, INT32_MIN, INT32_MIN};
     uint64_t voxelCount = 0;
     uint32_t paletteOverflowHits = 0;
+    bool dirty = true;
 
     BrickObject() {
         palette.push_back(PaletteEntry{});
@@ -1878,7 +1991,7 @@ struct BrickObject {
         if (palIdx == BRICK_EMPTY && lookup.find(k) == lookup.end()) return;
         Brick& b = brickAt(k);
         uint32_t before = b.count;
-        b.set(vx - k.x * BRICK_DIM, vy - k.y * BRICK_DIM, vz - k.z * BRICK_DIM, palIdx);
+        if (b.set(vx - k.x * BRICK_DIM, vy - k.y * BRICK_DIM, vz - k.z * BRICK_DIM, palIdx)) dirty = true;
         voxelCount += static_cast<int64_t>(b.count) - static_cast<int64_t>(before);
     }
 
@@ -1924,7 +2037,8 @@ private:
 
 ///@brief Whole scene as bricks on a world-aligned lattice
 struct BrickWorld {
-    float voxelSize = 0.08f;
+    float voxelSize = 0.0f;
+    std::unordered_map<int, float> objectPitch;
     std::unordered_map<int, BrickObject> objects;
 
     BrickObject& object(int objectId) {
@@ -1932,7 +2046,8 @@ struct BrickWorld {
         if (it != objects.end()) return it->second;
         BrickObject& o = objects[objectId];
         o.objectId = objectId;
-        o.voxelSize = voxelSize;
+        std::unordered_map<int, float>::const_iterator p = objectPitch.find(objectId);
+        o.voxelSize = p != objectPitch.end() ? p->second : voxelSize;
         return o;
     }
 
@@ -1960,29 +2075,16 @@ struct VoxelSource {
     uint16_t flags = 0;
 };
 
-struct BrickConvertStats {
-    uint64_t sourceVoxels = 0;
-    uint64_t latticeVoxels = 0;
-    uint64_t bricks = 0;
-    uint64_t objects = 0;
-    uint64_t oversized = 0;
-    uint64_t collisions = 0;
-    uint64_t paletteOverflow = 0;
-};
-
 ///@brief Rasterize one voxel into the lattice.
-inline void brickRasterizeVoxel(BrickWorld& world, BrickObject& obj, const VoxelSource& v, uint8_t pal,
-                                BrickConvertStats* stats) {
-    const float pitch = world.voxelSize;
+inline void brickRasterizeVoxel(BrickWorld& world, BrickObject& obj, const VoxelSource& v, uint8_t pal) {
+    const float pitch = obj.voxelSize;
     if (!obj.originSet) obj.setOriginFrom(v.position, v.size);
     if (v.size <= pitch * 1.001f) {
         Eigen::Vector3i c = obj.toLattice(v.position);
-        if (stats && obj.getVoxel(c.x(), c.y(), c.z())) ++stats->collisions;
         obj.setVoxel(c.x(), c.y(), c.z(), pal);
         return;
     }
 
-    if (stats) ++stats->oversized;
     const float h = 0.5f * v.size;
     const float eps = pitch * 1e-4f;
     Eigen::Vector3i lo = obj.toLattice(v.position - Vec3::Constant(h)) - Eigen::Vector3i::Ones();
@@ -1996,54 +2098,25 @@ inline void brickRasterizeVoxel(BrickWorld& world, BrickObject& obj, const Voxel
                 for (int a = 0; a < 3 && inside; ++a)
                     inside = d[a] >= -h - eps && d[a] < h - eps;
                 if (!inside) continue;
-                if (stats && obj.getVoxel(x, y, z)) ++stats->collisions;
                 obj.setVoxel(x, y, z, pal);
             }
         }
     }
 }
 
-inline void brickInsertVoxel(BrickWorld& world, const VoxelSource& v, BrickConvertStats* stats = nullptr) {
+inline void brickInsertVoxel(BrickWorld& world, const VoxelSource& v) {
     BrickObject& obj = world.object(v.objectId);
+    if (obj.voxelSize <= 0.0f) obj.voxelSize = v.size;
+    if (obj.voxelSize <= 0.0f) return;
     uint8_t pal = obj.paletteIndex(PaletteEntry{v.colorRGBA8, v.renderMatIdx, v.physMatIdx, v.flags});
-    brickRasterizeVoxel(world, obj, v, pal, stats);
+    brickRasterizeVoxel(world, obj, v, pal);
 }
 
 ///@brief Clear every lattice cell a voxel covers. No-op if its object is unknown.
 inline void brickEraseVoxel(BrickWorld& world, const VoxelSource& v) {
     auto it = world.objects.find(v.objectId);
     if (it == world.objects.end()) return;
-    brickRasterizeVoxel(world, it->second, v, BRICK_EMPTY, nullptr);
-}
-
-///@brief Build a BrickWorld from any voxel range.
-///       `enumerate` is called with a sink and must call sink(VoxelSource) once per voxel.
-template <typename Enumerate>
-BrickConvertStats brickConvert(BrickWorld& world, Enumerate&& enumerate) {
-    BrickConvertStats st;
-    enumerate([&](const VoxelSource& v) {
-        ++st.sourceVoxels;
-        brickInsertVoxel(world, v, &st);
-    });
-    for (auto& kv : world.objects) {
-        kv.second.pruneEmpty();
-        st.bricks += kv.second.bricks.size();
-        st.latticeVoxels += kv.second.voxelCount;
-        st.paletteOverflow += kv.second.paletteOverflowHits;
-    }
-    st.objects = world.objects.size();
-    return st;
-}
-
-///@brief Lattice pitch for a voxel set: the smallest voxel size present (rounded to 1e-5)
-template <typename Enumerate>
-float brickInferPitch(Enumerate&& enumerate) {
-    float best = std::numeric_limits<float>::max();
-    enumerate([&](const VoxelSource& v) {
-        if (v.size > 0.0f) best = std::min(best, v.size);
-    });
-    if (best == std::numeric_limits<float>::max()) return 0.08f;
-    return std::round(best * 1e5f) / 1e5f;
+    brickRasterizeVoxel(world, it->second, v, BRICK_EMPTY);
 }
 
 ///@brief Bricks -> individual voxels, for verification or rebuilding physics state
@@ -2060,7 +2133,7 @@ void brickExpand(const BrickWorld& world, Sink&& sink) {
                         Eigen::Vector3i v(b.key.x * BRICK_DIM + lx,
                                           b.key.y * BRICK_DIM + ly,
                                           b.key.z * BRICK_DIM + lz);
-                        sink(VoxelSource{obj.latticeCenter(v), world.voxelSize, p.colorRGBA8,
+                        sink(VoxelSource{obj.latticeCenter(v), obj.voxelSize, p.colorRGBA8,
                                          p.renderMatIdx, p.physMatIdx, obj.objectId, p.flags});
                     }
                 }

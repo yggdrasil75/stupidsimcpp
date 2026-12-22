@@ -107,6 +107,21 @@ void main() {
                 }
             }
 
+            if (cam.skyLightCount > 0) {
+                int si = min(int(nextFloat(rng) * float(cam.skyLightCount)), cam.skyLightCount - 1);
+                vec3 L;
+                vec3 E = sampleSkyLight(si, nextFloat(rng), nextFloat(rng), L) * float(cam.skyLightCount);
+                float ndl = dot(nrm, L);
+                if (ndl > 0.0) {
+                    vec3 ro = hitPoint + nrm * 1e-3;
+                    vec3 sInvD = safe_invDir(L);
+                    vec3 tr = shadowTransmit(ro, L, sInvD, cam.maxDist, -1);
+                    if (cam.fogVolumeCount > 0 && max(max(tr.x, tr.y), tr.z) > 0.0)
+                        tr *= fogTransmittanceGrid(ro, L, sInvD, cam.maxDist, rng);
+                    radiance += albedo.rgb * E * ndl * tr / PI;
+                }
+            }
+
             radiance += albedo.rgb * ddgiIrradianceAt(hitPoint, nrm, dir) / PI;
         }
 

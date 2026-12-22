@@ -1,0 +1,57 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Push {
+    int width;
+    int height;
+    float target;
+    uint capacity;
+    uint frame;
+} pc;
+
+const int GUIDE_STRIDE = 8;
+layout(std430, binding = 0) readonly buffer ImportanceBuf { float importance[]; };
+layout(std430, binding = 1) readonly buffer StatsBuf { uint stats[]; };
+layout(std430, binding = 2) buffer ListBuf { uint pixelList[]; };
+layout(std430, binding = 3) writeonly buffer AdaptiveBuf { float adaptive[]; };
+layout(std430, binding = 4) writeonly buffer PixelBuf { float pixels[]; };
+layout(std430, binding = 5) writeonly buffer SlotBuf { uint slotOf[]; };
+layout(std430, binding = 6) readonly buffer GuideBuf { float guide[]; };
+
+uint hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.width || y >= pc.height) return;
+
+    uint idx = uint(y * pc.width + x);
+    float total = float(stats[0]) / 256.0;
+    float p = total > 0.0 ? min(1.0, importance[idx] * pc.target / total) : 0.0;
+    float u = float(hash(idx ^ hash(pc.frame * 0x9E3779B9u)) >> 8) / 16777216.0;
+
+    uint slot = 0u;
+    if (u < p) {
+        uint e = atomicAdd(pixelList[0], 1u);
+        if (e < pc.capacity) {
+            pixelList[1u + e] = idx;
+            uint o = e * 5u;
+            adaptive[o] = 0.0;
+            adaptive[o + 1u] = 0.0;
+            adaptive[o + 2u] = 1.0;
+            adaptive[o + 3u] = 0.0;
+            adaptive[o + 4u] = 0.0;
+            pixels[o] = 0.0;
+            pixels[o + 1u] = 0.0;
+            pixels[o + 2u] = 0.0;
+            pixels[o + 3u] = 0.0;
+            pixels[o + 4u] = guide[idx * uint(GUIDE_STRIDE) + 4u];
+            slot = e + 1u;
+        }
+    }
+    slotOf[idx] = slot;
+}

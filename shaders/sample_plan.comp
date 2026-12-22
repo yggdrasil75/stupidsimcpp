@@ -10,6 +10,7 @@ layout(push_constant) uniform Push {
     int samplesPerPixel;
     int minSamples;
     int useHistory;
+    int detail;
 } pc;
 
 const int GUIDE_STRIDE = 8;
@@ -50,8 +51,6 @@ void main() {
     int y0 = int(float(ly) * invScaleY);
     int y1 = min(pc.height, max(y0 + 1, int(float(ly + 1) * invScaleY)));
 
-    float lumMin = 1e30;
-    float lumMax = -1e30;
     float depthMin = 1e30;
     float depthMax = -1e30;
     float firstObj = guide[(y0 * pc.width + x0) * GUIDE_STRIDE + 4];
@@ -60,9 +59,6 @@ void main() {
     for (int y = y0; y < y1; ++y) {
         for (int x = x0; x < x1; ++x) {
             int gi = (y * pc.width + x) * GUIDE_STRIDE;
-            float lum = 0.2126 * guide[gi] + 0.7152 * guide[gi + 1] + 0.0722 * guide[gi + 2];
-            lumMin = min(lumMin, lum);
-            lumMax = max(lumMax, lum);
             float d = guide[gi + 3];
             if (d < 1e29) {
                 depthMin = min(depthMin, d);
@@ -72,12 +68,12 @@ void main() {
         }
     }
 
-    float contrast = max(0.0, lumMax - lumMin);
     float depthEdge = 0.0;
     if (depthMax > depthMin && depthMin < 1e29) {
         depthEdge = min(1.0, (depthMax - depthMin) / max(depthMin, 0.1));
     }
-    float importance = 0.15 + 1.5 * contrast + 0.4 * (objEdge ? 1.0 : 0.0) + 0.4 * depthEdge;
+    float importance = 0.15;
+    if (pc.detail == 0) importance += 0.4 * (objEdge ? 1.0 : 0.0) + 0.4 * depthEdge;
     importance = clamp(importance, 0.0, 1.0);
     int req = clamp(int(floor(float(pc.samplesPerPixel) * importance + 0.5)), pc.minSamples, pc.samplesPerPixel);
     if (shortestHistory(lx, ly) < FRESH_HISTORY) req = max(req, min(FRESH_SAMPLES, pc.samplesPerPixel));

@@ -6,6 +6,7 @@ struct CelestialBody {
     float angularRadius;
     float cosAngularRadius;
     uint8_t r, g, b, emittance;
+    float irradiance;
     bool baked;
     struct PixelBackup {
         size_t x, y;
@@ -13,7 +14,8 @@ struct CelestialBody {
     };
     std::vector<PixelBackup> backup;
 
-    CelestialBody() : angularRadius(0), cosAngularRadius(1), r(255), g(255), b(255), emittance(255), baked(false) {}
+    CelestialBody() : angularRadius(0), cosAngularRadius(1), r(255), g(255), b(255), 
+                    emittance(255), irradiance(0.0f), baked(false) {}
 };
 
 struct Skybox {
@@ -86,7 +88,8 @@ struct Skybox {
         skybox.setData(data, frame::colormap::RGBA);
     }
     
-    void addBody(int id, const Vec3& dir, float angularRadius, uint8_t r, uint8_t g, uint8_t b, uint8_t emittance) {
+    void addBody(int id, const Vec3& dir, float angularRadius, uint8_t r, uint8_t g, uint8_t b, uint8_t emittance,
+                 float irradiance = 0.0f) {
         removeBody(id);
         CelestialBody body;
         body.direction = dir.normalized();
@@ -96,6 +99,7 @@ struct Skybox {
         body.g = g;
         body.b = b;
         body.emittance = emittance;
+        body.irradiance = std::max(0.0f, irradiance);
         body.baked = false;
         bodies[id] = std::move(body);
     }

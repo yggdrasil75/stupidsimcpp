@@ -3,6 +3,9 @@
 #extension GL_GOOGLE_include_directive : require
 #include "wf_common.glsl"
 
+const int FOG_MARCH_STEPS_CAMERA = 48;   // most fog march steps per volume, camera rays
+const int FOG_MARCH_STEPS_BOUNCE = 12;   // and after a bounce
+
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     if (gid >= ctr.extendCount) return;
@@ -62,7 +65,6 @@ void main() {
         }
     }
 
-    bool scattered = false;
     if (mediumVoxelIdx != -1) {
         mediumSegment(mediumVoxelIdx, t, throughput, radiance);
         if (max(max(throughput.x, throughput.y), throughput.z) < 0.01) {
@@ -73,49 +75,19 @@ void main() {
         }
     }
 
-    if (!scattered && cam.fogVolumeCount > 0) {
-        float tScatter = LARGE;
-        int fogIdx = -1;
-        for (int i = 0; i < cam.fogVolumeCount; ++i) {
-            FogVolume fv = fogVolumes[i];
-            float ft0, ft1;
-            if (!fogClip(origin, invD, t, fv.minB, fv.maxB, ft0, ft1)) continue;
-            vec3 sigma_t = fv.minB.w * (fv.scatter.rgb + fv.absorb.rgb);
-            float maxS = max(sigma_t.x, max(sigma_t.y, sigma_t.z));
-            if (maxS <= 1e-6) continue;
-            float cand = ft0 - log(max(1e-7, 1.0 - nextFloat(rng))) / maxS;
-            if (cand < ft1 && cand < tScatter) {
-                tScatter = cand;
-                fogIdx = i;
-            }
-        }
-
-        float travelEnd = (fogIdx >= 0) ? tScatter : t;
-        for (int i = 0; i < cam.fogVolumeCount; ++i) {
-            FogVolume fv = fogVolumes[i];
-            float ft0, ft1;
-            if (!fogClip(origin, invD, travelEnd, fv.minB, fv.maxB, ft0, ft1)) continue;
-            vec3 sigma_t = fv.minB.w * (fv.scatter.rgb + fv.absorb.rgb);
-            float maxS = max(sigma_t.x, max(sigma_t.y, sigma_t.z));
-            if (maxS <= 1e-6) continue;
-            float len = ft1 - ft0;
-            if (i == fogIdx) {
-                vec3 sigma_s = fv.minB.w * fv.scatter.rgb;
-                throughput *= (sigma_s / maxS) * exp((vec3(maxS) - sigma_t) * len);
-            } else {
-                throughput *= exp((vec3(maxS) - sigma_t) * len);
-            }
-        }
-
-        if (fogIdx >= 0) {
-            scattered = true;
-            origin = origin + dir * tScatter;
-            float z = 1.0 - 2.0 * nextFloat(rng);
-            float radius = sqrt(max(0.0, 1.0 - z * z));
-            float phi = 2.0 * PI * nextFloat(rng);
-            dir = vec3(radius * cos(phi), radius * sin(phi), z);
-            volum++;
-        }
+    // Fog: the path does not turn in the fog. Every segment crossing a fog volume is marched
+    // through the volume's light grid (fog_light.comp): the light the fog scatters toward the ray
+    // along the segment, and its transmittance to the next hit. No rays of its own: the grid
+    // holds each cell's light from the sky bodies, the sky and bounces, kept over frames
+    if (cam.fogVolumeCount > 0 && cam.fogGridCells > 0) {
+        vec3 fogT;
+        radiance += throughput * fogMarch(origin, dir, invD, t, pcg_hash(rng ^ 0x7f4a7c15u),
+                                          bounce == 0 ? FOG_MARCH_STEPS_CAMERA : FOG_MARCH_STEPS_BOUNCE,
+                                          cam.frameCount & 1u, bounce > 0, fogT);
+        // the local lights' glow in the fog (closed form, no rays), camera rays and first bounces
+        if (bounce <= 1) radiance += throughput * fogLocalGlow(origin, dir, invD, t);
+        throughput *= fogT;
+        nextFloat(rng);
         if (max(max(throughput.x, throughput.y), throughput.z) < 0.01) {
             p.rad.xyz = radiance;
             p.i1.w &= ~FLAG_ALIVE;
@@ -132,29 +104,15 @@ void main() {
     p.u0.y = rng;
     p.u0.z = grng;
 
-    if (scattered) {
-        if (volum >= MAX_VOLUMETRIC_BOUNCES) {
-            p.i1.w &= ~FLAG_ALIVE;
-            pathsHot[slot] = p;
-            return;
-        }
-        p.u0.w = PC_PACK(bounce, transp, volum);
-        p.i1.x = mediumObjId;
-        p.i1.y = mediumVoxelIdx;
-        pathsHot[slot] = p;
-        uint q = atomicAdd(ctr.nextExtendCount, 1u);
-        if (pc.parity == 0) extendB[q] = slot;
-        else extendA[q] = slot;
-        return;
-    }
-
     if (hitResult == 0) {
         if (isPrimary) {
             uint gi = p.u0.x * uint(GBUF_STRIDE);
             if (gi + uint(GBUF_STRIDE) <= uint(gbuf.length())) {
-                gbuf[gi + 0u] = 1.0;
-                gbuf[gi + 1u] = 1.0;
-                gbuf[gi + 2u] = 1.0;
+                if (!guidedPaths()) {   // guided paths keep the guide's colour from wf_init
+                    gbuf[gi + 0u] = 1.0;
+                    gbuf[gi + 1u] = 1.0;
+                    gbuf[gi + 2u] = 1.0;
+                }
                 gbuf[gi + 3u] = -dir.x;
                 gbuf[gi + 4u] = -dir.y;
                 gbuf[gi + 5u] = -dir.z;
@@ -165,7 +123,15 @@ void main() {
         vec3 skyCol = sampleSkybox(dir);
         if (bounce > 0) {
             float skyLum = dot(skyCol, vec3(0.2126, 0.7152, 0.0722));
-            if (skyLum > 5.0) skyCol *= 5.0 / skyLum;
+            if (skyLum > SKY_BOUNCE_LUM_CAP) skyCol *= SKY_BOUNCE_LUM_CAP / skyLum;
+            // the surface behind also sampled the sky: balance against that (lit bodies' discs are
+            // not part of the sampled sky, so they keep their full weight)
+            float pdfBsdf = pathsHit[slot].pad;
+            if (pdfBsdf > 0.0 && skyImpEnabled() && !inSkyLightDisc(dir)) {
+                vec3 skyN = unpackNormalOct(floatBitsToUint(pathsHit[slot].pad2));
+                float pdfSky = skyImpPdfAbove(dir, skyN) * (1.0 - skyBodyChance());
+                skyCol *= pdfBsdf / (pdfBsdf + pdfSky);
+            }
         }
         if (bounce == 0 || cam.globalIllumination == 1) radiance += throughput * skyCol;
         else radiance += throughput * cam.skylight;

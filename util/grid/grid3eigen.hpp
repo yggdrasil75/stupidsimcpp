@@ -194,6 +194,16 @@ private:
             pts.push_back(pt);
         }
         setPoints(idx, pts);
+        std::shared_ptr<GridObject> sizeRecord;
+        int recordId = std::numeric_limits<int>::min();
+        for (const std::shared_ptr<NodeData>& pt : pts) {
+            if (pt->objectId != recordId) {
+                recordId = pt->objectId;
+                sizeRecord = recordId < 0 ? getOrCreateObject(recordId) : getObject(recordId);
+            }
+            if (recordId < 0) pt->objectId = sizeRecord->id;
+            if (sizeRecord) sizeRecord->noteVoxel(pt->size);
+        }
     }
 
     ///@brief Recursively serializes a subtree (structure + points).
@@ -331,6 +341,56 @@ private:
     
     ///@brief Mutex securing read/write operations to the objects map
     mutable std::shared_mutex objectsMutex_;
+
+    ///@property One size scan at a time: optimize() runs them on the worker thread
+    mutable std::mutex voxelSizeScanMutex_;
+
+    ///@brief One object of a size scan
+    struct VoxelSizeScan {
+        std::shared_ptr<GridObject> object;
+        float smallest = 0.0f;   ///< smallest voxel seen, 0 for none
+    };
+
+    ///@brief Finds the smallest voxel of each object in scans, over the loaded part of a subtree
+    void scanVoxelSizes(uint32_t idx, std::unordered_map<int, VoxelSizeScan>& scans) const {
+        const OctreeNode* n = store_.ptr(idx);
+        if (!n) return;
+        if (n->isLoaded()) {
+            for (const std::shared_ptr<NodeData>& pt : pointsOf(idx)) {
+                if (!pt || pt->size <= 0.0f) continue;
+                typename std::unordered_map<int, VoxelSizeScan>::iterator it = scans.find(pt->objectId);
+                if (it == scans.end()) continue;
+                float& smallest = it->second.smallest;
+                if (smallest <= 0.0f || pt->size < smallest) smallest = pt->size;
+            }
+        }
+        if (n->isLeaf() || n->firstChild == INVALID_IDX) return;
+        for (int i = 0; i < 8; ++i) {
+            if (n->hasChild(i)) scanVoxelSizes(n->firstChild + i, scans);
+        }
+    }
+
+    ///@brief Measures the smallest voxel of the objects whose record is stale, in one walk of the
+    ///       tree (none if nothing is stale). Only updates the records: a coarser pitch reaches the
+    ///       bricks at their next rebuild, it does not cause one
+    ///@param unknownOnly Only objects with no size on record at all (a fracture's new object)
+    void measureVoxelSizes(bool unknownOnly) const {
+        if (root_ == INVALID_IDX) return;
+        std::lock_guard<std::mutex> scanLock(voxelSizeScanMutex_);
+        std::unordered_map<int, VoxelSizeScan> scans;
+        {
+            s_lock lock(objectsMutex_);
+            for (const auto& kv : objects_) {
+                if (!kv.second->voxelSizeStale.load()) continue;
+                if (unknownOnly && kv.second->smallestVoxel.load() > 0.0f) continue;
+                scans[kv.first].object = kv.second;
+            }
+        }
+        if (scans.empty()) return;
+        for (auto& kv : scans) kv.second.object->beginVoxelSizeScan();
+        scanVoxelSizes(root_, scans);
+        for (auto& kv : scans) kv.second.object->endVoxelSizeScan(kv.second.smallest);
+    }
     RenderMaterialStore renderMaterials_;
 
     Skybox skybox_;
@@ -344,6 +404,11 @@ private:
         float density;        // extinction scale sigma_t (per world unit)
         Vec3 scatterColor;    // scattering albedo tint (what the dust reflects)
         Vec3 absorption;      // absorption tint (what the dust eats)
+        float anisotropy;     // Henyey-Greenstein g: 0 scatters evenly, toward 1 scatters forward
+        float noiseScale = 0.0f;     // size of the wisps in world units; 0 = uniform density
+        float noiseAmount = 0.0f;    // 0 = uniform, 1 = clear gaps between wisps
+        float heightScale = 0.0f;    // density falls by 1/e every this much above the bottom; 0 = no falloff
+        Vec3 driftPerFrame = Vec3::Zero();   // how far the wisps move each rendered frame
     };
     std::vector<FogVolume> fogVolumes_;
 
@@ -351,7 +416,23 @@ private:
     mutable size_t skyDataCacheW_ = 0;
     mutable size_t skyDataCacheH_ = 0;
     mutable uint64_t skyDataCacheVersion_ = ~0ull;
+    std::vector<float> skyImportance_;              ///< sky sampling distribution (buildSkyImportance)
+    uint64_t skyImportanceVersion_ = ~0ull;         ///< skyboxVersion_ it was built for
     std::atomic<uint64_t> skyboxVersion_{0};
+
+    // Temporal history cuts: the superblended renderer drops its history by itself when the
+    // camera jumps or the lighting changes abruptly, so callers never have to
+    std::atomic<uint64_t> lightingCutVersion_{0};   ///< bumped by abrupt lighting edits only
+    uint64_t historyLightingVersion_ = ~0ull;        ///< lightingCutVersion_ the history was built under
+    Camera historyCamera_;                           ///< camera of the last superblended frame
+    bool historyCameraValid_ = false;
+    float cutDistance_ = 1.0f;                       ///< camera move per frame that counts as a cut
+    float detailSamples_ = 0.0f;                     ///< detail pass budget, samples per output pixel (0 = off)
+    int lightingInterval_ = 1;                       ///< superblended frames per path traced lighting update
+    int framesSinceLighting_ = 0;                    ///< superblended frames since the last path trace
+    int lightingLowW_ = 0;                           ///< path tracing size of the last path trace
+    int lightingLowH_ = 0;
+    float cutCosAngle_ = 0.9659258f;                 ///< cos of the turn per frame that counts as a cut (15 degrees)
 
     ///@brief Queue storing background tasks
     mutable std::queue<std::function<void()>> taskQueue_;
@@ -696,38 +777,15 @@ public:
         return store_.points.byId(id);
     }
 
-    ///@brief Visit every active point in every loaded node (depth-first from root).
-    ///       fn receives `const NodeData&`.  Read-only; no locking beyond the point store's own.
-    template <typename Fn>
-    void forEachActivePoint(Fn&& fn) const {
-        if (root_ == INVALID_IDX) return;
-        std::vector<uint32_t> stack;
-        stack.push_back(root_);
-        while (!stack.empty()) {
-            uint32_t idx = stack.back();
-            stack.pop_back();
-            const OctreeNode* n = store_.ptr(idx);
-            if (!n) continue;
-            if (n->isLoaded()) {
-                const auto pts = pointsView(idx);
-                for (const auto& pt : pts) {
-                    if (!pt || !pt->isActive()) continue;
-                    fn(*pt);
-                }
-            }
-            if (!n->isLeaf() && n->firstChild != INVALID_IDX) {
-                for (int i = 0; i < 8; ++i)
-                    if (n->hasChild(i)) stack.push_back(n->firstChild + i);
-            }
-        }
-    }
-
     ///@brief Look up an existing GridObject or allocate a new one if missing
     ///@param id The target object ID, -1 generates an auto incremented new ID
     ///@return Shared pointer to the designated GridObject
     std::shared_ptr<GridObject> getOrCreateObject(int id) {
-        if (id < 0) id = nextObjId++;
         u_lock lock(objectsMutex_);
+        if (id < 0) {
+            while (objects_.count(nextObjId)) ++nextObjId;
+            id = nextObjId++;
+        }
         auto it = objects_.find(id);
         if (it != objects_.end()) return it->second;
         auto obj = std::make_shared<GridObject>(id);
@@ -811,6 +869,9 @@ public:
         return skyDataCache_;
     }
     
+    ///@brief The sky's sampling distribution for the path tracer, rebuilt when the sky changes
+    const std::vector<float>& getSkyImportance();
+
     ///@brief Registers a celestial body (like a sun) into the skybox map
     ///@param id A unique internal tracker ID
     ///@param dir A normalized vector pointing toward the body
@@ -818,10 +879,16 @@ public:
     ///@param r Red emission factor
     ///@param g Green emission factor
     ///@param b Blue emission factor
-    ///@param emittance Multiplier scalar for body radiance
-    void addSkyBody(int id, const Vec3& dir, float angularRadius, uint8_t r, uint8_t g, uint8_t b, uint8_t emittance = 255) {
-        skybox_.addBody(id, dir, angularRadius, r, g, b, emittance);
+    ///@param emittance Multiplier scalar for body radiance as seen in the sky
+    ///@param irradiance Light the body casts on the scene: linear irradiance on a surface facing it,
+    ///       tinted by r, g, b (a clear-day sun is a few times the sky's light, so 2-4 next to a sky
+    ///       of about 0.5-1). 0 makes it only visible, as a painted disc, and lights nothing.
+    ///       Lit bodies are sampled directly by surfaces, fog and probes, with soft shadows
+    void addSkyBody(int id, const Vec3& dir, float angularRadius, uint8_t r, uint8_t g, uint8_t b, uint8_t emittance = 255,
+                    float irradiance = 0.0f) {
+        skybox_.addBody(id, dir, angularRadius, r, g, b, emittance, irradiance);
         skyboxVersion_++;
+        lightingCutVersion_++;
     }
 
     ///@brief Re-aims an existing sky body direction vector
@@ -837,6 +904,7 @@ public:
     void removeSkyBody(int id) {
         skybox_.removeBody(id);
         skyboxVersion_++;
+        lightingCutVersion_++;
     }
 
     ///@brief Precalculates the luminance influence onto the static background map
@@ -844,6 +912,7 @@ public:
     void bakeSkyBody(int id) {
         skybox_.bakeBody(id);
         skyboxVersion_++;
+        lightingCutVersion_++;
     }
 
     ///@brief Blocks thread until all background task queues run empty
@@ -905,6 +974,8 @@ private:
     float invLodf = 1 / lodFalloffRate_;
     ///@brief Absolute distance before generating coarser details
     float lodMinDistance_ = 100.0f;
+    ///@property Bytes of full-detail brick data allowed (setBrickMemoryBudget), 0 for none
+    uint64_t brickMemoryBudget_ = 0;
     ///@brief Precalculated square of lodMinDistance_
     float lodMinDistanceSq = 100 * 100;
     ///@brief Strict clipping boundary for rendering calculations
@@ -1090,6 +1161,13 @@ private:
         if (root_ != INVALID_IDX && pointData) {
             invalidateNodeLODRecursive(root_, pointData->getCubeBounds());
         }
+    }
+
+    ///@brief After a voxel's look changed in place (colour, material, visibility): drops the LOD
+    ///       proxies over it and re-rasterizes it into the brick world, so the next frame shows it
+    void brickRefreshVoxel(const std::shared_ptr<NodeData>& pointData) {
+        invalidateLODForPoint(pointData);
+        if (pointData) brickMoveVoxel(*pointData, pointData->position);
     }
 
     ///@brief Repopulates LOD proxies utilizing volumetric rendering logic
@@ -1803,22 +1881,49 @@ public:
     ///                     path is 1/density world units)
     ///@param scatterColor  Scattering albedo tint, 0..1 (dust ~ (0.9,0.85,0.75))
     ///@param absorption    Absorption tint, 0..1 (usually small or zero)
+    ///@param anisotropy    Henyey-Greenstein g, -0.9..0.9: 0 scatters evenly; mist and haze are
+    ///                     about 0.5-0.8, so they glow around the sun and fade away from it
     ///@return Index of the volume (for removeFogVolume)
     size_t addFogVolume(const Vec3& minB, const Vec3& maxB, float density,
                         const Vec3& scatterColor = Vec3(0.9f, 0.86f, 0.78f),
-                        const Vec3& absorption = Vec3::Zero()) {
+                        const Vec3& absorption = Vec3::Zero(), float anisotropy = 0.0f) {
         fogVolumes_.push_back({minB.cwiseMin(maxB), minB.cwiseMax(maxB),
-                               std::max(0.0f, density), scatterColor, absorption});
+                               std::max(0.0f, density), scatterColor, absorption,
+                               std::clamp(anisotropy, -0.9f, 0.9f)});
+        lightingCutVersion_++;
         return fogVolumes_.size() - 1;
+    }
+
+    ///@brief Gives a fog volume shape instead of uniform density: drifting wisps that thin out
+    ///       with height. Density stays at most the volume's density, so set that to the thickest
+    ///       the fog should get
+    ///@param index         Volume index from addFogVolume
+    ///@param noiseScale    Size of the wisps in world units (about 0.5-2 for low mist); 0 keeps it uniform
+    ///@param noiseAmount   0 = uniform, 1 = clear gaps between wisps
+    ///@param heightScale   Density falls by 1/e every this much above the volume's bottom; 0 = none
+    ///@param driftPerFrame How far the wisps move each rendered frame (wind / frame rate)
+    void setFogShape(size_t index, float noiseScale, float noiseAmount, float heightScale = 0.0f,
+                     const Vec3& driftPerFrame = Vec3::Zero()) {
+        if (index >= fogVolumes_.size()) return;
+        FogVolume& fv = fogVolumes_[index];
+        fv.noiseScale = std::max(0.0f, noiseScale);
+        fv.noiseAmount = std::clamp(noiseAmount, 0.0f, 1.0f);
+        fv.heightScale = std::max(0.0f, heightScale);
+        fv.driftPerFrame = driftPerFrame;
+        lightingCutVersion_++;
     }
 
     ///@brief Removes a fog volume by index (indices above shift down)
     void removeFogVolume(size_t index) {
         if (index < fogVolumes_.size()) fogVolumes_.erase(fogVolumes_.begin() + index);
+        lightingCutVersion_++;
     }
 
     ///@brief Removes all fog volumes
-    void clearFogVolumes() { fogVolumes_.clear(); }
+    void clearFogVolumes() {
+        fogVolumes_.clear();
+        lightingCutVersion_++;
+    }
 
     ///@brief Number of active fog volumes
     size_t fogVolumeCount() const { return fogVolumes_.size(); }
@@ -1827,6 +1932,7 @@ public:
     ///@param skylight Light intensity and hue mapping block
     void setSkylight(const Vec3& skylight) { 
         skylight_ = skylight; 
+        lightingCutVersion_++;
     }
 
     ///@brief Extracts simple directional lighting settings configured internally
@@ -1841,6 +1947,7 @@ public:
         backgroundColor_ = color; 
         skybox_.setBackground(color.x(), color.y(), color.z(), 1.0f);
         skyboxVersion_++;
+        lightingCutVersion_++;
     }
 
     ///@brief Gets current base skybox base coloring output fallback values
@@ -1862,6 +1969,16 @@ public:
         lodMinDistance_ = dist;
         lodMinDistanceSq = dist * dist;
     }
+
+    ///@brief Memory for full-detail bricks: regions nearest the camera draw in full while their
+    ///       bricks fit, farther ones use far bricks, so the full-detail distance follows memory
+    ///       (the planet sim's memory-driven LOD distance). Replaces setLODMinDistance for bricks
+    ///@param megabytes Budget in MB, 0 to go back to the fixed LOD distance
+    void setBrickMemoryBudget(uint64_t megabytes) { brickMemoryBudget_ = megabytes * 1048576ull; }
+    uint64_t getBrickMemoryBudget() const { return brickMemoryBudget_ / 1048576ull; }
+
+    ///@brief Distance out to which bricks drew in full detail last frame
+    float getBrickFullDetailDistance() const { return Grid::vkCtx.brickFullDetailDistance; }
 
     ///@brief Hard distance threshold where nodes will not render
     ///@param dist Absolute radius offset limiter value
@@ -1919,19 +2036,28 @@ public:
              int objectId = -1, float emittance = 0.0f, float roughness = 1.0f, float metallic = 0.0f, float transmission = 0.0f,
              float ior = 1.45f, Vec3 absorp = Vec3::Zero(), BodyType bType = BodyType::STATIC, float mass = 1.0f,
              float stiffness = 4000.0f, float breakForce = 60.0f, float damping = 0.4f) {
+        return insertMaterial(data, pos, visible, color, size, active, objectId,
+                              RenderMaterial(emittance, roughness, metallic, ior, absorp), transmission,
+                              bType, mass, stiffness, breakForce, damping);
+    }
+
+    ///@brief insert with the render material given whole (Sellmeier coefficients included, so a
+    ///       voxel needs no lookup after it is inserted to set them)
+    bool insertMaterial(const T& data, const Vec3& pos, bool visible, Vec3 color, float size, bool active,
+                        int objectId, const RenderMaterial& rmat, float transmission, BodyType bType, float mass,
+                        float stiffness = 4000.0f, float breakForce = 60.0f, float damping = 0.4f) {
         if (!pos.allFinite() || !nodeAt(root_)->contains(pos)) {
             return false;
         }
         bricksDirty_ = true;
         auto obj = getOrCreateObject(objectId);
-        RenderMaterial rmat(emittance, roughness, metallic, ior, absorp);
         uint32_t rIdx = renderMaterials_.getOrAdd(rmat);
         
         PhysicsMaterial_ pmat{bType, mass, stiffness, breakForce, damping};
         uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
         Eigen::Vector4f color4(color.x(), color.y(), color.z(), std::clamp(1.0f - transmission, 0.0f, 1.0f));
 
-        auto pointData = std::make_shared<NodeData>(data, pos, visible, color4, size, active, objectId, rIdx, pIdx, bType == BodyType::STATIC);
+        auto pointData = std::make_shared<NodeData>(data, pos, visible, color4, size, active, obj->id, rIdx, pIdx, bType == BodyType::STATIC);
         
         Vec3 relPos = pos - obj->centerPosition;
         {
@@ -1941,6 +2067,7 @@ public:
         
         if (insertRecursive(root_, pointData, 0)) {
             this->size++;
+            obj->noteVoxel(size);
             if (bType != BodyType::STATIC) {
                 std::lock_guard<std::mutex> lock(physicsMutex_);
                 activePhysicsNodes_.push_back(pointData);
@@ -2302,6 +2429,7 @@ public:
             }
             if (insertRecursive(root_, pointData, 0)) {
                 this->size++;
+                obj->noteVoxel(size);
                 if (pmat.type != BodyType::STATIC) {
                     std::lock_guard<std::mutex> lock(physicsMutex_);
                     activePhysicsNodes_.push_back(pointData);
@@ -2342,10 +2470,12 @@ public:
 
     ///@brief Inserts a single voxel with a full material spec.
     bool addVoxel(const Vec3& pos, int objectId, float voxel, const VoxelMat& m) {
-        bool ok = insert(T{}, pos, true, m.albedo, voxel, true, objectId, m.emittance,
-                         m.roughness, m.metallic, m.transmission, m.ior, m.absorption, m.bType, m.mass);
-        if (ok && m.useSellmeier) setSellmeier(pos, m.sellB, m.sellC, voxel * 0.25f);
-        return ok;
+        RenderMaterial rmat(m.emittance, m.roughness, m.metallic, m.ior, m.absorption);
+        if (m.useSellmeier) {
+            rmat.sellB = m.sellB;
+            rmat.sellC = m.sellC;
+        }
+        return insertMaterial(T{}, pos, true, m.albedo, voxel, true, objectId, rmat, m.transmission, m.bType, m.mass);
     }
 
     ///@brief Filled or hollow axis-aligned box from a voxel lattice.
@@ -2702,6 +2832,7 @@ public:
         size_t removed = removeObjectBatchRecursive(oldStart, objectId);
         size -= removed;
 
+        const std::shared_ptr<GridObject> sizeRecord = getObject(objectId);
         size_t added = 0;
         for (auto& n : nodes) {
             float newSize = n->size * 0.5f;
@@ -2719,6 +2850,7 @@ public:
 
                 if (insertRecursive(oldStart, childNode, oldDepth)) {
                     added++;
+                    if (sizeRecord) sizeRecord->noteVoxel(newSize);
                 }
             }
         }
@@ -2764,6 +2896,8 @@ public:
             uint32_t start = getHighestCommonNode(remBounds, root_, 0, remDepth);
             size_t removed = removeSpecificNodesBatchRecursive(start, toRemove);
             size -= removed;
+            const std::shared_ptr<GridObject> sizeRecord = getObject(objectId);
+            if (sizeRecord) for (const auto& n : toRemoveVec) sizeRecord->noteVoxelRemoved(n->size);
         }
         
         return true;
@@ -2785,7 +2919,7 @@ public:
             uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
 
             Eigen::Vector4f color4(color.x(), color.y(), color.z(), std::clamp(1.0f - transmission, 0.0f, 1.0f));
-            auto pointData = std::make_shared<NodeData>(data, pos, visible, color4, size, active, objectId, rIdx, pIdx, bType == BodyType::STATIC);
+            auto pointData = std::make_shared<NodeData>(data, pos, visible, color4, size, active, obj->id, rIdx, pIdx, bType == BodyType::STATIC);
             
             Vec3 relPos = pos - obj->centerPosition;
             {
@@ -2795,6 +2929,7 @@ public:
 
             if (insertRecursive(root_, pointData, 0)) {
                 this->size++;
+                obj->noteVoxel(size);
                 if (bType != BodyType::STATIC) {
                     std::lock_guard<std::mutex> lock(physicsMutex_);
                     activePhysicsNodes_.push_back(pointData);
@@ -2960,6 +3095,8 @@ public:
         if (!pt) return false;
         if (removeRecursive(root_, pt->getCubeBounds(), pt)) {
             size--;
+            const std::shared_ptr<GridObject> sizeRecord = getObject(pt->objectId);
+            if (sizeRecord) sizeRecord->noteVoxelRemoved(pt->size);
             return true;
         }
         return false;
@@ -3045,7 +3182,9 @@ public:
         auto pointData = find(oldPos, -2, tolerance);
         if (!pointData) return false;
 
-        int targetObjId = (newObjectId != -2) ? newObjectId : pointData->objectId;
+        const std::shared_ptr<GridObject> sizeRecord = getOrCreateObject(newObjectId != -2 ? newObjectId : pointData->objectId);
+        const float oldSize = pointData->size;
+        const std::shared_ptr<GridObject> oldSizeRecord = getObject(pointData->objectId);
         
         removeRecursive(root_, pointData->getCubeBounds(), pointData);
         
@@ -3058,9 +3197,8 @@ public:
         }
         if (newSize > 0) pointData->size = newSize;
         pointData->setActive(newActive);
-        pointData->objectId = targetObjId;
+        pointData->objectId = sizeRecord->id;
         
-        getOrCreateObject(targetObjId);
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         
         if (newEmittance >= 0) mat.chromaticity = packRGB9E5(Vec3::Constant(newEmittance));
@@ -3075,6 +3213,10 @@ public:
         
         if(!res) {
             size--;
+        }
+        if (res) sizeRecord->noteVoxel(pointData->size);
+        if (oldSizeRecord && (!res || sizeRecord != oldSizeRecord || pointData->size != oldSize)) {
+            oldSizeRecord->noteVoxelRemoved(oldSize);
         }
 
         return res;
@@ -3133,8 +3275,13 @@ public:
     bool setObjectId(const Vec3& pos, int objectId, float tolerance = EPSILON) {
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
-        pointData->objectId = objectId;
+        const std::shared_ptr<GridObject> oldSizeRecord = getObject(pointData->objectId);
+        const std::shared_ptr<GridObject> sizeRecord = getOrCreateObject(objectId);
+        pointData->objectId = sizeRecord->id;
+        sizeRecord->noteVoxel(pointData->size);
+        if (oldSizeRecord && oldSizeRecord != sizeRecord) oldSizeRecord->noteVoxelRemoved(pointData->size);
         invalidateLODForPoint(pointData);
+        bricksDirty_ = true;   // the voxel moves to another brick object
         return true;
     }
 
@@ -3150,7 +3297,7 @@ public:
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->setActive(active);
-        invalidateLODForPoint(pointData);
+        brickRefreshVoxel(pointData);
         return true;
     }
 
@@ -3158,7 +3305,7 @@ public:
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->setVisible(visible);
-        invalidateLODForPoint(pointData);
+        brickRefreshVoxel(pointData);
         return true;
     }
 
@@ -3166,11 +3313,12 @@ public:
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->color.template head<3>() = color;
-        invalidateLODForPoint(pointData);
+        brickRefreshVoxel(pointData);
         return true;
     }
 
     void queuedsetColor(const Vec3& pos, Vec3 color, float tolerance = EPSILON) {
+        bricksDirty_ = true;
         enqueueTask([this, pos, color, tolerance]() {
             uint32_t node = root_;
             auto pointData = findwNode(pos, node, -2, tolerance);
@@ -3194,7 +3342,7 @@ public:
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         mat.chromaticity = packRGB9E5(chromaticity);
         pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
-        invalidateLODForPoint(pointData);
+        brickRefreshVoxel(pointData);
         return true;
     }
 
@@ -3204,7 +3352,7 @@ public:
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         sellmeierFromConstant(ior, mat.sellB, mat.sellC);
         pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
-        invalidateLODForPoint(pointData);
+        brickRefreshVoxel(pointData);
         return true;
     }
 
@@ -3215,7 +3363,7 @@ public:
         mat.sellB = B;
         mat.sellC = C;
         pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
-        invalidateLODForPoint(pointData);
+        brickRefreshVoxel(pointData);
         return true;
     }
 
@@ -3225,7 +3373,7 @@ public:
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         mat.roughness = roughness;
         pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
-        invalidateLODForPoint(pointData);
+        brickRefreshVoxel(pointData);
         return true;
     }
 
@@ -3235,7 +3383,7 @@ public:
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         mat.metallic = metallic;
         pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
-        invalidateLODForPoint(pointData);
+        brickRefreshVoxel(pointData);
         return true;
     }
 
@@ -3243,7 +3391,7 @@ public:
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->color.w() = std::clamp(1.0f - transmission, 0.0f, 1.0f);
-        invalidateLODForPoint(pointData);
+        brickRefreshVoxel(pointData);
         return true;
     }
 
@@ -3487,9 +3635,45 @@ public:
     frame endSuperBlendedRenderFrameVulkan(InFlightFrame& pending);
 
     ///@brief Drops the renderer's temporal history, so the next frame does not blend with older ones.
-    ///       Call it on a camera cut or a lighting change: sky pixels always pass the reprojection
-    ///       tests, so without it the previous sky fades out over several frames.
+    ///       Superblended frames already do this on their own at a camera cut (see setCameraCut) and
+    ///       after an abrupt lighting edit (background, sky bodies added, removed or baked,
+    ///       skylight, fog); this is for anything else the renderer cannot see.
     void resetTemporalHistory();
+
+    ///@brief How often superblended frames path trace their lighting: every frame (1), or every
+    ///       interval-th frame, the frames between drawing fresh geometry (the guide) with the last
+    ///       lighting carried over (the full-resolution history, reprojected, and the world cache
+    ///       where the history has nothing). Frames that cut (camera jump, lighting edit, new
+    ///       resolution) always path trace
+    ///@param interval Frames per lighting update, 1 or more
+    void setLightingInterval(int interval) {
+        lightingInterval_ = std::max(1, interval);
+    }
+
+    ///@brief Supersamples the guide's colour where voxels are small on screen: pixels whose voxel
+    ///       covers fewer than voxelPixels pixels take 4 more colour samples. Steadies far thin
+    ///       geometry (on a far-heavy view: 21% less colour shimmer beyond 40 m, about 3x the guide's
+    ///       cost). 0 turns it off
+    void setGuideSupersample(float voxelPixels) { vkCtx.guideSupersample = std::max(0.0f, voxelPixels); }
+
+    ///@brief Frames per path traced lighting update (setLightingInterval)
+    int getLightingInterval() const { return lightingInterval_; }
+
+    ///@brief Budget of the detail pass: full-resolution path traced samples per output pixel per
+    ///       frame, spent where the low-resolution base cannot resolve the lighting (around object,
+    ///       depth and normal changes). 0 turns the pass off
+    void setDetailSamples(float samplesPerPixel) {
+        detailSamples_ = std::max(0.0f, samplesPerPixel);
+    }
+
+    ///@brief How far the camera must move between two superblended frames to count as a cut,
+    ///       which drops the temporal history instead of reprojecting it
+    ///@param distance Movement in world units per frame
+    ///@param angleDegrees Turn of the view direction per frame
+    void setCameraCut(float distance, float angleDegrees) {
+        cutDistance_ = distance;
+        cutCosAngle_ = std::cos(angleDegrees * float(M_PI) / 180.0f);
+    }
 
     ///@brief Preview render: one primary ray per pixel with headlight shading, for checking what is in the scene
     ///@param cam Camera to render from
@@ -3504,21 +3688,43 @@ public:
     void markBricksDirty() { bricksDirty_ = true; }
     void brickSetVoxel(int objectId, const Vec3& worldPos, uint8_t paletteIdx);
     const BrickWorld& brickWorld() const { return brickWorld_; }
-    BrickConvertStats lastBrickStats() const { return brickStats_; }
+    ///@brief Bytes of brick data last laid out for the GPU (headers, object records, palette data,
+    ///       occupancy, palettes, boxes), without buffer slack or acceleration structures
+    size_t brickGpuBytes() const { return brickGpu_.bytes(); }
 
 private:
     BrickWorld brickWorld_;
     BrickGPUData brickGpu_;
-    BrickConvertStats brickStats_;
     ///@brief Emissive voxels of the brick world as light proxies, in the point-array format
     std::vector<GPURenderData> brickLightPoints_;
+    uint64_t lightsVersion_ = 1;                     ///< bumped by rebuildBrickLights
+    uint64_t uploadedLightsVersion_ = 0;             ///< lightsVersion_ last uploaded to the GPU
+    uint64_t uploadedMaterialVersion_ = ~0ull;       ///< material store version last uploaded
     std::vector<uint32_t> brickLightIndices_;
+    std::vector<GPULightCluster> brickLightClusters_;   ///< groups of nearby proxies (members contiguous in brickLightIndices_)
+    std::vector<uint32_t> brickLightClusterOf_;         ///< cluster of every proxy in brickLightPoints_
+    uint64_t uploadedLightGridKey_ = 0;
+    ///@brief Rebuilds the light grid when the lights or the reach threshold changed: every
+    ///       cluster's reach, and per world cell the clusters that reach it (see LIGHT_REACH_FRACTION)
+    ///@param skyIrradiance Luminance of the sky bodies' irradiance (sets the reach threshold)
+    ///@param sceneMin Scene bounds (the grid covers the reach spheres inside them)
+    ///@param sceneMax Scene bounds
+    void updateLightGrid(float skyIrradiance, const Vec3& sceneMin, const Vec3& sceneMax);
     bool bricksDirty_ = true;
     bool bricksUploaded_ = false;
     ///@brief What the last ensureBricksUploaded changed, for the radiance volume update
     bool brickUploadWasFull_ = false;
     std::vector<uint32_t> brickUploadTouched_;
+    std::vector<GPUAabb> brickUploadVacated_;   ///< boxes moving bricks left in the last upload
+    ///@property Bounds of every full-detail brick box, kept between frames (widened by changed boxes,
+    ///       recomputed on a full upload)
+    Vec3 brickBoundsMin_ = Vec3::Zero();
+    Vec3 brickBoundsMax_ = Vec3::Ones();
 
+    ///@brief Whether a GPU brick index lies in the moving objects' region
+    bool brickInDynamicRegion(uint32_t brick) const;
+    ///@brief Widens lo/hi by the boxes of bricks first .. first + count - 1
+    void brickBoxesBounds(uint32_t first, uint32_t count, Vec3& lo, Vec3& hi) const;
     ///@brief Full rebuild or partial upload as needed; returns the bounds of all bricks
     void ensureBricksUploaded(Vec3& boundsMin, Vec3& boundsMax);
     ///@brief Scene setup shared by the wavefront paths: bricks, materials, light proxies on
@@ -3529,6 +3735,8 @@ private:
     ///@brief Sets PALETTE_FLAG_REUSE on palette entries whose surfaces can use cached lighting
     ///@param g Flattened brick world, before upload
     void markReusablePalette(BrickGPUData& g) const;
+    ///@brief Drops the temporal history if this frame is a camera cut or follows a lighting edit
+    bool detectHistoryCut(const Camera& cam);
     ///@brief Places the irradiance probe grid: spread over the scene on axes where it fits,
     ///       following the camera in whole-probe steps on axes where it does not
     ///@param cam Camera the grid follows
@@ -3548,20 +3756,56 @@ private:
     ///       Used by the fast and gamestyle frames, which have no other light list.
     void prepareBrickFrame(const Camera& cam, int& emissiveCount);
     void rebuildBrickLights();
+    ///@brief Whether any object owning one of these GPU brick slots has an emissive palette entry
+    bool touchedBricksCanEmit(const std::vector<uint32_t>& touched) const;
 
-    BrickWorld buildBrickWorld(float voxelSize, BrickConvertStats* statsOut = nullptr) const {
-        auto enumerate = [&](auto&& sink) {
-            forEachActivePoint([&](const NodeData& pt) {
-                if (!pt.isVisible()) return;
-                sink(VoxelSource{pt.position, pt.size, packRGBA8(pt.color),
-                                 pt.renderMatIdx, pt.physMatIdx, pt.objectId,
-                                 uint16_t(pt.isStatic() ? PALETTE_FLAG_STATIC : 0)});
-            });
-        };
+    ///@brief Lists an object's lattice pitch: its smallest voxel, rounded to 1e-5
+    static void setBrickPitch(BrickWorld& world, int objectId, float smallestVoxel) {
+        if (smallestVoxel > 0.0f) world.objectPitch[objectId] = std::round(smallestVoxel * 1e5f) / 1e5f;
+    }
+
+    ///@brief Lowers smallest to pitch if that is smaller (0 in smallest: none yet)
+    static void lowerPitch(float& smallest, float pitch) {
+        if (pitch > 0.0f && (smallest <= 0.0f || pitch < smallest)) smallest = pitch;
+    }
+
+    ///@brief Adds the visible voxels of a subtree's loaded part to the bricks
+    void insertBrickVoxels(uint32_t idx, BrickWorld& world) const {
+        const OctreeNode* n = store_.ptr(idx);
+        if (!n) return;
+        if (n->isLoaded()) {
+            for (const std::shared_ptr<NodeData>& pt : pointsView(idx)) {
+                if (!pt || !pt->isActive() || !pt->isVisible()) continue;
+                brickInsertVoxel(world, VoxelSource{pt->position, pt->size, packRGBA8(pt->color),
+                                                    pt->renderMatIdx, pt->physMatIdx, pt->objectId,
+                                                    uint16_t(pt->isStatic() ? PALETTE_FLAG_STATIC : 0)});
+            }
+        }
+        if (n->isLeaf() || n->firstChild == INVALID_IDX) return;
+        for (int i = 7; i >= 0; --i) {
+            if (n->hasChild(i)) insertBrickVoxels(n->firstChild + i, world);
+        }
+    }
+
+    ///@brief Builds the bricks of every visible voxel in the tree
+    ///@param voxelSize Lattice pitch for every object, 0 for each object's own smallest voxel
+    BrickWorld buildBrickWorld(float voxelSize) const {
         BrickWorld world;
-        world.voxelSize = (voxelSize > 0.0f) ? voxelSize : brickInferPitch(enumerate);
-        BrickConvertStats st = brickConvert(world, enumerate);
-        if (statsOut) *statsOut = st;
+        if (voxelSize > 0.0f) {
+            world.voxelSize = voxelSize;
+        } else {
+            measureVoxelSizes(true);
+            s_lock lock(objectsMutex_);
+            for (const auto& kv : objects_) setBrickPitch(world, kv.first, kv.second->smallestVoxel.load());
+        }
+        insertBrickVoxels(root_, world);
+        for (auto& kv : world.objects) kv.second.pruneEmpty();
+        if (voxelSize <= 0.0f) {
+            for (const auto& kv : world.objects) lowerPitch(world.voxelSize, kv.second.voxelSize);
+            if (world.objects.empty()) {
+                for (const auto& kv : movingObjects_) lowerPitch(world.voxelSize, kv.second.voxelSize);
+            }
+        }
         return world;
     }
 
@@ -3575,18 +3819,116 @@ private:
             return;
         }
         BrickObject& obj = it->second;
+        if (node.size < obj.voxelSize * 0.999f) {   // finer than the object's lattice: re-pitch it
+            bricksDirty_ = true;
+            return;
+        }
         const uint32_t color = packRGBA8(node.color);
         VoxelSource v{oldPos, node.size, color, node.renderMatIdx, node.physMatIdx, node.objectId};
-        brickRasterizeVoxel(brickWorld_, obj, v, BRICK_EMPTY, nullptr);
+        brickRasterizeVoxel(brickWorld_, obj, v, BRICK_EMPTY);
         if (!node.isActive() || !node.isVisible()) return;
 
         size_t brickCountBefore = obj.bricks.size();
+        size_t paletteBefore = obj.palette.size();
         v.position = node.position;
         uint8_t pal = obj.paletteIndex(PaletteEntry{color, node.renderMatIdx, node.physMatIdx, 0});
-        brickRasterizeVoxel(brickWorld_, obj, v, pal, nullptr);
-        // a new brick changes the BLAS primitive set, which needs a full rebuild
-        if (obj.bricks.size() != brickCountBefore) bricksDirty_ = true;
+        brickRasterizeVoxel(brickWorld_, obj, v, pal);
+        // a new brick changes the BLAS primitive set, and a new palette entry does not fit the
+        // GPU palette packed per object (an edit made a new colour or material): both need a full rebuild
+        if (obj.bricks.size() != brickCountBefore || obj.palette.size() != paletteBefore) bricksDirty_ = true;
     }
+
+    ///@brief An object drawn from a voxel list each frame instead of from the tree (setMovingObject)
+    struct MovingObject {
+        float voxelSize = 0.0f;
+        Vec3 anchor = Vec3::Zero();        ///< where the object is this frame
+        Vec3 extentMin = Vec3::Zero();     ///< box around the anchor its voxels stay in
+        Vec3 extentMax = Vec3::Zero();
+        std::vector<ObjectVoxel> voxels;
+        uint32_t renderMatIdx = 0;
+        float transmission = 0.0f;
+    };
+    std::unordered_map<int, MovingObject> movingObjects_;
+
+    ///@brief Lays a moving object into its brick object: a fixed block of bricks covering its
+    ///       extent, whose lattice origin follows the anchor, cleared and filled with the voxels.
+    ///       The block never changes shape, so a moving object only rewrites those bricks
+    ///@param allocate Create the block's bricks (a full rebuild); otherwise they must exist
+    ///@return False when the palette had to grow (a new colour), which needs a full upload
+    bool layOutMovingObject(BrickObject& obj, const MovingObject& m, bool allocate) {
+        const float v = m.voxelSize;
+        Eigen::Vector3i cells;
+        for (int a = 0; a < 3; ++a) {
+            obj.origin[a] = std::floor((m.anchor[a] + m.extentMin[a]) / v) * v;
+            cells[a] = int(std::ceil((m.extentMax[a] - m.extentMin[a]) / v)) + 1;   // +1: the origin snaps down
+        }
+        obj.originSet = true;
+        const Eigen::Vector3i bricks = (cells.array() + (BRICK_DIM - 1)) / BRICK_DIM;
+        if (allocate) {
+            for (int z = 0; z < bricks.z(); ++z)
+                for (int y = 0; y < bricks.y(); ++y)
+                    for (int x = 0; x < bricks.x(); ++x) obj.brickAt(BrickKey{x, y, z});
+        }
+        for (Brick& b : obj.bricks) {
+            b.occ.fill(0);
+            b.mat.fill(0);
+            b.count = 0;
+            b.dirty = true;
+        }
+        obj.dirty = true;
+        obj.voxelCount = 0;
+        const Eigen::Vector3i limit = bricks * BRICK_DIM;
+        bool paletteFits = true;
+        for (const ObjectVoxel& vox : m.voxels) {
+            const Eigen::Vector3i c = obj.toLattice(vox.position);
+            if ((c.array() < 0).any() || (c.array() >= limit.array()).any()) continue;   // outside the extent
+            const Eigen::Vector4f rgba(vox.color.x(), vox.color.y(), vox.color.z(), std::clamp(1.0f - m.transmission, 0.0f, 1.0f));
+            const size_t before = obj.palette.size();
+            const uint8_t pal = obj.paletteIndex(PaletteEntry{packRGBA8(rgba), m.renderMatIdx, 0, 0});
+            if (obj.palette.size() != before && !allocate) paletteFits = false;
+            obj.setVoxel(c.x(), c.y(), c.z(), pal);
+        }
+        return paletteFits;
+    }
+
+public:
+    ///@brief Draws an object from a list of voxels that changes every frame (a walking character).
+    ///       It lives only in the renderer for now: not in the tree, so raycasts and physics do not
+    ///       see it. It gets a fixed block of bricks covering its extent around the anchor; each
+    ///       call clears those bricks, moves them with the anchor and fills them, so moving costs a
+    ///       few bricks' upload instead of a rebuild. The first call, a new colour or a changed
+    ///       extent rebuilds the bricks once
+    ///@param objectId Object id, not used by any voxel in the tree
+    ///@param voxelSize Edge of every voxel
+    ///@param anchor Where the object is this frame
+    ///@param extentMin Box around the anchor that holds every voxel it will have (voxels outside are dropped)
+    ///@param extentMax
+    ///@param voxels This frame's voxels, cell centres at (k + 0.5) * voxelSize
+    ///@param mat Material of every voxel (its albedo is replaced by each voxel's colour)
+    void setMovingObject(int objectId, float voxelSize, const Vec3& anchor, const Vec3& extentMin, const Vec3& extentMax,
+                         const std::vector<ObjectVoxel>& voxels, const VoxelMat& mat) {
+        MovingObject& m = movingObjects_[objectId];
+        const bool layoutChanged = m.voxelSize != voxelSize || m.extentMin != extentMin || m.extentMax != extentMax;
+        m.voxelSize = voxelSize;
+        m.anchor = anchor;
+        m.extentMin = extentMin;
+        m.extentMax = extentMax;
+        m.voxels = voxels;
+        m.transmission = mat.transmission;
+        m.renderMatIdx = renderMaterials_.getOrAdd(RenderMaterial(mat.emittance, mat.roughness, mat.metallic, mat.ior, mat.absorption));
+        auto it = brickWorld_.objects.find(objectId);
+        if (layoutChanged || !bricksUploaded_ || bricksDirty_ || it == brickWorld_.objects.end()) {
+            bricksDirty_ = true;
+            return;
+        }
+        if (!layOutMovingObject(it->second, m, false)) bricksDirty_ = true;
+    }
+
+    ///@brief Stops drawing a moving object
+    void removeMovingObject(int objectId) {
+        if (movingObjects_.erase(objectId)) bricksDirty_ = true;
+    }
+private:
 
 public:
 
@@ -3631,6 +3973,7 @@ public:
         if (root_ != INVALID_IDX) {
             optimizeRecursive(root_);
             generateLODs();
+            measureVoxelSizes(false);
         }
         if (pointPoolFragmentation() > 1.5f) compactPointPool();
         if (bondArenaFragmentation() > 1.5f) compactBonds();
@@ -3698,6 +4041,8 @@ public:
         store_.clear();
         root_ = store_.add(OctreeNode(minBound, maxBound));
         size = 0;
+        s_lock lock(objectsMutex_);
+        for (const auto& kv : objects_) kv.second->forgetVoxelSizes();
     }
     
     void getLoadedStatsSafe(uint32_t idx, size_t& loadedNodes, size_t& loadedPoints) const {

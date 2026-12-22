@@ -83,8 +83,13 @@ struct ShadowRay {
     vec3 contrib;
     uint lightIdx;
     vec3 thp;
-    uint pad;
+    uint kind;
 };
+
+const uint SHADOW_KIND_LIGHT = 0u;
+const uint SHADOW_KIND_SKY = 1u;
+const uint SHADOW_KIND_FOG = 2u;
+const uint SHADOW_KINDS = 3u;
 
 struct Counters {
     uint extendCount;
@@ -97,6 +102,8 @@ struct Counters {
 };
 
 layout(local_size_x = 64) in;
+
+#define MAX_SKY_LIGHTS 2
 
 layout(binding = 0) uniform CameraData {
     vec3 origin;
@@ -137,8 +144,8 @@ layout(binding = 0) uniform CameraData {
     uint wcCapacity;
     uint wcFrame;
     int wcMaxAge;
-    int wcPad0;
-    int wcPad1;
+    int guideWidth;
+    int guideHeight;
     vec3 wcOrigin;
     float wcInvCellSize;
     vec3 ddgiOrigin;
@@ -154,6 +161,11 @@ layout(binding = 0) uniform CameraData {
     int ddgiScrollX;
     int ddgiScrollY;
     int ddgiScrollZ;
+    int skyLightCount;
+    int pixelListMode;
+    int fogGridCells;
+    vec4 skyLightDir[MAX_SKY_LIGHTS];
+    vec4 skyLightE[MAX_SKY_LIGHTS];
 } cam;
 bool adaptiveEnabled() { return cam.dispatchSamples >= cam.targetSamples; }
 
@@ -161,6 +173,28 @@ layout(std430, binding = 1) readonly buffer PointBuffer { GPURenderData points[]
 layout(std430, binding = 2) readonly buffer MaterialBuffer { GPUMaterial materials[]; };
 layout(std430, binding = 3) readonly buffer SkyboxBuffer { vec4 skyPixels[]; };
 layout(std430, binding = 4) readonly buffer LightBuffer { uint emissiveIndices[]; };
+
+struct LightCluster {
+    vec4 centerRadius;
+    vec4 intensityReach;
+    uint first;
+    uint count;
+    uint pad0;
+    uint pad1;
+};
+layout(std430, binding = 32) readonly buffer LightClusterBuffer { LightCluster lightClusters[]; };
+// Light grid: [0..2] origin, [3] cell size, [4..6] cells per axis (float bits / uints), then per
+// cell (first, count) into the cluster lists that follow: the clusters whose reach touches the cell
+layout(std430, binding = 33) readonly buffer LightGridBuffer { uint lightGrid[]; };
+const uint LIGHT_GRID_HEADER = 8u;
+layout(std430, binding = 34) readonly buffer LightClusterOfBuffer { uint lightClusterOf[]; };
+// Sky sampling distribution (buildSkyImportance in grid3render.cpp): enabled, grid width, grid
+// height, the sky's irradiance on an open upward surface, then the row CDF and each row's column CDF
+layout(std430, binding = 28) readonly buffer SkyImportanceBuffer { float skyImp[]; };
+const uint SKY_IMP_HEADER = 4u;
+// Sky luminance seen after a bounce is capped at this (fireflies from the sun's painted disc);
+// sky sampling uses the same capped sky. Must match LUM_CAP in buildSkyImportance
+const float SKY_BOUNCE_LUM_CAP = 5.0;
 layout(binding = 5) uniform accelerationStructureEXT tlas;
 layout(std430, binding = 6) buffer OutputBuffer { float pixels[]; };
 layout(std430, binding = 7) buffer AdaptiveBuffer { float adaptiveData[]; };
@@ -173,78 +207,39 @@ layout(std430, binding = 13) buffer CounterBuf{ Counters ctr; };
 layout(std430, binding = 14) buffer PathHitBuffer { PathHit pathsHit[]; };
 layout(std430, binding = 15) readonly buffer SellmeierBuffer { float sellmeierLUT[]; };
 
+// full-resolution guide: rgb (composited through transparency), depth, object id, normal
+layout(std430, binding = 30) readonly buffer GuideBuffer { float guide[]; };
+const int GUIDE_STRIDE = 8;
+
+///@brief Whether this dispatch's paths aim at guide pixels (base tiles of a superblended frame), so
+///       the path tracer's albedo per pixel is the guide's colour there
+bool guidedPaths() { return cam.pixelListMode == 0 && cam.guideWidth > 0; }
+
+layout(std430, binding = 29) buffer ShadowLightBuffer { vec4 shadowLight[]; };   // SHADOW_KINDS per path
+
+// Ray statistics: 64-bit counters as (low, high) word pairs: [0..2] extend rays, bricks walked,
+// DDA steps; [3..5] the same for shadow rays
+
 struct FogVolume {
     vec4 minB;
     vec4 maxB;
     vec4 scatter;
     vec4 absorb;
+    vec4 shape;
+    ivec4 grid;
 };
 layout(std430, binding = 16) readonly buffer FogVolumeBuffer { FogVolume fogVolumes[]; };
 
-struct WorldCacheEntry {
-    uint key;
-    uint frame;
-    uint sampleCount;
-    uint pad0;
-    vec3 irradiance;
-    float pad1;
-};
-layout(std430, binding = 17) buffer WorldCacheBuffer { WorldCacheEntry worldCache[]; };
+// Fog light grid (fog_light.comp): per cell, the transmittance to the sun and to the moon (through
+// geometry and fog; w of the first = frames averaged), the sky and bounced light arriving there,
+// how much of its strongest local light cluster it sees (x; y = that cluster) and its average
+// density as a fraction of the volume's peak (w: the wisps, for marches that skip the noise). Two copies:
+// fog_light writes copy frameCount & 1 from the other one; the path tracer reads it
+layout(std430, binding = 31) buffer FogLightBuffer { vec4 fogLight[]; };
+const int FOG_GRID_VEC4S = 4;
+const int FOG_GRID_HISTORY = 32;   // frames a cell averages over
 
-const uint WC_INVALID_KEY = 0u;
-
-uint wcQuantizeNormal(vec3 n) {
-    vec3 a = abs(n);
-    uint major = 0u;
-    if (a.y > a.x && a.y >= a.z) major = 1u;
-    else if (a.z > a.x && a.z > a.y) major = 2u;
-    return major * 2u + (n[major] < 0.0 ? 1u : 0u);
-}
-
-uint wcKey(ivec3 c, uint nb) {
-    uint h = uint(c.x) * 73856093u;
-    h ^= uint(c.y) * 19349663u;
-    h ^= uint(c.z) * 83492791u;
-    h ^= nb * 0x9e3779b9u;
-    h ^= h >> 16;
-    return h == WC_INVALID_KEY ? 1u : h;
-}
-
-ivec3 wcCell(vec3 p) {
-    return ivec3(floor((p - cam.wcOrigin) * cam.wcInvCellSize));
-}
-
-uint wcSlot(uint key) {
-    return key & (cam.wcCapacity - 1u);
-}
-
-bool wcLookup(vec3 p, vec3 n, out vec3 outIrradiance) {
-    outIrradiance = vec3(0.0);
-    if (cam.wcEnabled == 0 || cam.wcCapacity == 0u) return false;
-    uint key = wcKey(wcCell(p), wcQuantizeNormal(n));
-    WorldCacheEntry e = worldCache[wcSlot(key)];
-    if (e.key != key || e.sampleCount == 0u) return false;
-    if (int(cam.wcFrame - e.frame) > cam.wcMaxAge) return false;
-    outIrradiance = e.irradiance;
-    return true;
-}
-
-void wcStore(vec3 p, vec3 n, vec3 radiance) {
-    if (cam.wcEnabled == 0 || cam.wcCapacity == 0u) return;
-    uint key = wcKey(wcCell(p), wcQuantizeNormal(n));
-    uint slot = wcSlot(key);
-    uint prev = atomicCompSwap(worldCache[slot].key, WC_INVALID_KEY, key);
-    if (prev != WC_INVALID_KEY && prev != key) {
-        if (int(cam.wcFrame - worldCache[slot].frame) <= cam.wcMaxAge) return;
-        atomicExchange(worldCache[slot].key, key);
-        worldCache[slot].sampleCount = 0u;
-        worldCache[slot].irradiance = vec3(0.0);
-    }
-    uint c = atomicAdd(worldCache[slot].sampleCount, 1u) + 1u;
-    float w = 1.0 / float(min(c, 64u));
-    worldCache[slot].irradiance = mix(worldCache[slot].irradiance, radiance, w);
-    worldCache[slot].frame = cam.wcFrame;
-}
+// binding 17: the world cache (world_cache.glsl), used by output_temporal and wc_resolve
 
 layout(std430, binding = 18) buffer DDGIIrradianceBuffer { vec4 ddgiIrradiance[]; };
 layout(std430, binding = 19) buffer DDGIDepthBuffer { vec2 ddgiDepth[]; };
@@ -349,27 +344,7 @@ vec3 ddgiIrradianceAt(vec3 p, vec3 n, vec3 viewDir) {
     return sum / wSum;
 }
 
-bool fogClip(vec3 ro, vec3 invD, float tMax, vec4 minB, vec4 maxB, out float t0, out float t1) {
-    vec3 tA = (minB.xyz - ro) * invD;
-    vec3 tB = (maxB.xyz - ro) * invD;
-    vec3 tMin3 = min(tA, tB);
-    vec3 tMax3 = max(tA, tB);
-    t0 = max(0.0, max(tMin3.x, max(tMin3.y, tMin3.z)));
-    t1 = min(tMax, min(tMax3.x, min(tMax3.y, tMax3.z)));
-    return t1 > t0;
-}
 
-vec3 fogTransmittance(vec3 ro, vec3 rd, vec3 invD, float dist) {
-    vec3 tau = vec3(0.0);
-    for (int i = 0; i < cam.fogVolumeCount; ++i) {
-        FogVolume fv = fogVolumes[i];
-        float t0, t1;
-        if (!fogClip(ro, invD, dist, fv.minB, fv.maxB, t0, t1)) continue;
-        vec3 sigma_t = fv.minB.w * (fv.scatter.rgb + fv.absorb.rgb);
-        tau += sigma_t * (t1 - t0);
-    }
-    return exp(-tau);
-}
 
 layout(push_constant) uniform PC {
     int parity;
@@ -456,7 +431,6 @@ vec3 safe_invDir(vec3 d) {
         abs(d.y) < EPS ? (d.y < 0.0 ? -LARGE : LARGE) : 1.0 / d.y,
         abs(d.z) < EPS ? (d.z < 0.0 ? -LARGE : LARGE) : 1.0 / d.z);
 }
-
 uint pcg_hash(uint seed) {
     uint state = seed * 747796405u + 2891336453u;
     uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -470,6 +444,9 @@ float nextFloat(inout uint state) {
     state ^= state << 5u;
     return float(pcg_hash(state) >> 8u) / 16777216.0;
 }
+
+// fog density and transmittance (needs pcg_hash, cam.frameCount, cam.fogVolumeCount, fogVolumes)
+#include "fog_common.glsl"
 
 float smith(float cost, float alpha2) {
     float cost2 = cost * cost;
@@ -550,6 +527,303 @@ vec3 sampleSkybox(vec3 d) {
     return skyPixels[idx].rgb;
 }
 
+///@brief Whether the sky's sampling distribution is there and the sky has any light
+bool skyImpEnabled() {
+    return cam.globalIllumination == 1 && skyImp.length() > int(SKY_IMP_HEADER) && skyImp[0] > 0.5;
+}
+
+///@brief Whether d lies inside the disc of a lit sky body (sampled as a sky light, not as sky)
+bool inSkyLightDisc(vec3 d) {
+    for (int i = 0; i < cam.skyLightCount; ++i)
+        if (dot(d, cam.skyLightDir[i].xyz) >= cam.skyLightDir[i].w) return true;
+    return false;
+}
+
+///@brief The sky's light along d as seen after a bounce: capped luminance, lit bodies' discs dark
+vec3 skyRadiance(vec3 d) {
+    if (inSkyLightDisc(d)) return vec3(0.0);
+    vec3 c = sampleSkybox(d);
+    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return lum > SKY_BOUNCE_LUM_CAP ? c * (SKY_BOUNCE_LUM_CAP / lum) : c;
+}
+
+///@brief The chance a surface samples the sky bodies rather than the sky: both share one shadow
+///       ray per hit, split by how much light each brings to an open surface
+float skyBodyChance() {
+    if (cam.skyLightCount <= 0) return 0.0;
+    if (!skyImpEnabled()) return 1.0;
+    float bodies = 0.0;
+    for (int i = 0; i < cam.skyLightCount; ++i) bodies += dot(cam.skyLightE[i].rgb, vec3(0.2126, 0.7152, 0.0722));
+    float sky = skyImp[3];
+    return bodies + sky > 0.0 ? clamp(bodies / (bodies + sky), 0.05, 0.95) : 0.5;
+}
+
+///@brief The density (per solid angle) of skyImpSample drawing d
+float skyImpPdf(vec3 d) {
+    int gw = int(skyImp[1]), gh = int(skyImp[2]);
+    float u = clamp(0.5 + atan(d.z, d.x) / (2.0 * PI), 0.0, 0.99999);
+    float v = clamp(0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI, 0.0, 0.99999);
+    int cx = int(u * float(gw)), cy = int(v * float(gh));
+    uint row = SKY_IMP_HEADER + uint(cy);
+    uint col = SKY_IMP_HEADER + uint(gh + 1) + uint(cy) * uint(gw + 1) + uint(cx);
+    float pCell = (skyImp[row + 1u] - skyImp[row]) * (skyImp[col + 1u] - skyImp[col]);
+    float cosLat = sqrt(max(0.0, 1.0 - d.y * d.y));
+    // uniform in (u, v) inside the cell: density gw * gh per unit uv, 2 pi^2 cos(lat) sr per unit uv
+    return pCell * float(gw * gh) / max(1e-6, 2.0 * PI * PI * cosLat);
+}
+
+///@brief Draws a sky direction in proportion to the sky's light (cell by its CDFs, then uniform in it)
+///@param d Receives the direction
+///@return Its density per solid angle
+float skyImpSample(float u1, float u2, float u3, float u4, out vec3 d) {
+    int gw = int(skyImp[1]), gh = int(skyImp[2]);
+    // row: last entry of the row CDF at or below u1
+    int lo = 0, hi = gh;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) >> 1;
+        if (skyImp[SKY_IMP_HEADER + uint(mid)] <= u1) lo = mid; else hi = mid;
+    }
+    int cy = lo;
+    uint colBase = SKY_IMP_HEADER + uint(gh + 1) + uint(cy) * uint(gw + 1);
+    lo = 0; hi = gw;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) >> 1;
+        if (skyImp[colBase + uint(mid)] <= u2) lo = mid; else hi = mid;
+    }
+    int cx = lo;
+    float u = (float(cx) + u3) / float(gw);
+    float v = (float(cy) + u4) / float(gh);
+    float theta = (u - 0.5) * 2.0 * PI, phi = (0.5 - v) * PI;
+    d = vec3(cos(theta) * cos(phi), sin(phi), sin(theta) * cos(phi));
+    float pCell = (skyImp[SKY_IMP_HEADER + uint(cy) + 1u] - skyImp[SKY_IMP_HEADER + uint(cy)])
+                * (skyImp[colBase + uint(cx) + 1u] - skyImp[colBase + uint(cx)]);
+    return pCell * float(gw * gh) / max(1e-6, 2.0 * PI * PI * cos(phi));
+}
+
+///@brief Density of a sky sample at a surface with normal n: skyImpSample's draws below the surface
+///       are mirrored above it (half of them would otherwise be wasted), so a direction can come
+///       from itself or from its mirror image
+float skyImpPdfAbove(vec3 d, vec3 n) {
+    return skyImpPdf(d) + skyImpPdf(reflect(d, n));
+}
+
+///@brief A direction toward sky light i, uniform over its disc
+///@param L Receives the direction
+///@return The light's irradiance: radiance over its pdf, which is the same for every point of a
+///        uniformly bright disc, so a sample's contribution is E * BRDF * cos
+vec3 sampleSkyLight(int i, float u1, float u2, out vec3 L) {
+    vec4 d = cam.skyLightDir[i];
+    float cosT = mix(1.0, d.w, u1);
+    float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+    float phi = 2.0 * PI * u2;
+    vec3 tang, bitang;
+    branchlessONB(d.xyz, tang, bitang);
+    L = normalize(tang * (sinT * cos(phi)) + bitang * (sinT * sin(phi)) + d.xyz * cosT);
+    return cam.skyLightE[i].rgb;
+}
+
+///@brief Henyey-Greenstein phase function, per steradian
+///@param cosT Cosine between the direction light travels in and the direction it leaves in
+float phaseHG(float cosT, float g) {
+    float d = 1.0 + g * g - 2.0 * g * cosT;
+    return (1.0 - g * g) / (4.0 * PI * d * sqrt(max(d, 1e-6)));
+}
+
+///@brief Light grid cell of fog volume fv that holds x (clamped into the volume)
+int fogCellAt(FogVolume fv, vec3 x) {
+    ivec3 d = fv.grid.xyz;
+    vec3 f = (x - fv.minB.xyz) / max(fv.maxB.xyz - fv.minB.xyz, vec3(1e-4)) * vec3(d);
+    ivec3 c = clamp(ivec3(floor(f)), ivec3(0), d - 1);
+    return fv.grid.w + (c.z * d.y + c.y) * d.x + c.x;
+}
+
+///@brief Light a light grid cell's fog scatters along rd, per unit of scattering coefficient: the
+///       sky bodies through the cell's transmittance to them, weighted by the phase function, and
+///       the cell's sky and bounced light (taken as arriving evenly from all sides)
+///@param copy Which of the grid's two copies to read
+vec3 fogInScatter(FogVolume fv, int cell, uint copy, vec3 rd) {
+    uint b = (copy * uint(cam.fogGridCells) + uint(cell)) * uint(FOG_GRID_VEC4S);
+    vec4 sun = fogLight[b];
+    if (sun.w <= 0.0) return vec3(0.0);   // no sample yet (or the cell is inside geometry)
+    vec3 L = fogLight[b + 2u].rgb;
+    if (cam.skyLightCount > 0) L += cam.skyLightE[0].rgb * phaseHG(dot(rd, cam.skyLightDir[0].xyz), fv.maxB.w) * sun.rgb;
+    if (cam.skyLightCount > 1) L += cam.skyLightE[1].rgb * phaseHG(dot(rd, cam.skyLightDir[1].xyz), fv.maxB.w) * fogLight[b + 1u].rgb;
+    return L;
+}
+
+///@brief Marches the fog volumes along a segment through their light grids: the light they
+///       scatter toward the segment's start, and their transmittance over it. Volumes are taken
+///       nearest first (overlapping ones as if one followed the other). Each step reads one cell,
+///       picked at a random offset of up to half a cell (on average, trilinear interpolation)
+///@param tMax     Segment length
+///@param seed     Varies the step jitter and cell offsets
+///@param maxSteps Most steps per volume (at least one per cell otherwise)
+///@param copy     Which of the grid's two copies to read
+///@param gridDensity Take the density from the cells (their average) instead of evaluating the
+///                   wisps' noise at every step: cheaper, softer wisps
+///@param transmittance Transmittance over the segment
+vec3 fogMarch(vec3 ro, vec3 rd, vec3 invD, float tMax, uint seed, int maxSteps, uint copy, bool gridDensity,
+              out vec3 transmittance) {
+    vec3 L = vec3(0.0);
+    vec3 T = vec3(1.0);
+    float lastT0 = -1.0;
+    int lastI = -1;
+    for (int pass = 0; pass < cam.fogVolumeCount; ++pass) {
+        // next volume along the ray
+        int vi = -1;
+        float v0 = 0.0, v1 = 0.0;
+        for (int i = 0; i < cam.fogVolumeCount; ++i) {
+            float a, b;
+            if (!fogClip(ro, invD, tMax, fogVolumes[i].minB, fogVolumes[i].maxB, a, b)) continue;
+            bool after = a > lastT0 || (a == lastT0 && i > lastI);
+            if (after && (vi < 0 || a < v0)) { vi = i; v0 = a; v1 = b; }
+        }
+        if (vi < 0) break;
+        lastT0 = v0;
+        lastI = vi;
+        FogVolume fv = fogVolumes[vi];
+        vec3 sigma_s = fv.minB.w * fv.scatter.rgb;
+        vec3 sigma_t = fv.minB.w * (fv.scatter.rgb + fv.absorb.rgb);
+        if (max(sigma_t.x, max(sigma_t.y, sigma_t.z)) <= 1e-6) continue;
+        vec3 cellSize = (fv.maxB.xyz - fv.minB.xyz) / vec3(fv.grid.xyz);
+        float cellLen = max(min(cellSize.x, min(cellSize.y, cellSize.z)), 1e-3);
+        int n = clamp(int(ceil((v1 - v0) / cellLen)), 1, maxSteps);
+        float h = (v1 - v0) / float(n);
+        bool even = fogUniform(fv);
+        uint js = pcg_hash(seed + uint(vi) * 7919u);
+        float jitter = float(js >> 8) / 16777216.0;
+        for (int k = 0; k < n; ++k) {
+            vec3 x = ro + rd * (v0 + (float(k) + jitter) * h);
+            js = pcg_hash(js);
+            vec3 o = (vec3(float(js & 1023u), float((js >> 10) & 1023u), float((js >> 20) & 1023u)) / 1023.0 - 0.5) * cellSize;
+            int cell = fogCellAt(fv, x + o);
+            // a cell that holds nothing (inside geometry, or no sample yet): the point's own cell
+            if (fogLight[(copy * uint(cam.fogGridCells) + uint(cell)) * uint(FOG_GRID_VEC4S)].w <= 0.0) cell = fogCellAt(fv, x);
+            float s = 1.0;
+            if (!even) {
+                if (gridDensity) s = fogLight[(copy * uint(cam.fogGridCells) + uint(cell)) * uint(FOG_GRID_VEC4S) + 3u].w;
+                else s = fogShape(fv, x);
+            }
+            if (s <= 0.0) continue;
+            vec3 Lin = fogInScatter(fv, cell, copy, rd);
+            vec3 st = sigma_t * s;
+            vec3 a = exp(-st * h);
+            // what the step scatters toward the start, as if the fog were even across it
+            L += T * sigma_s * s * Lin * (vec3(1.0) - a) / max(st, vec3(1e-6));
+            T *= a;
+        }
+    }
+    transmittance = T;
+    return L;
+}
+
+const int FOG_SHADOW_STEPS = 16;   // most cells read per shaped fog volume by fogTransmittanceGrid
+
+///@brief Transmittance through the fog volumes along a segment, with shaped volumes' density read
+///       from the light grid's cells (their average) instead of evaluating the wisps' noise: what
+///       shadow rays use. Even volumes are exact; without a grid it falls back to fogTransmittance
+vec3 fogTransmittanceGrid(vec3 ro, vec3 rd, vec3 invD, float dist, uint seed) {
+    if (cam.fogGridCells <= 0) return fogTransmittance(ro, rd, invD, dist, seed);
+    const uint copy = cam.frameCount & 1u;
+    vec3 tau = vec3(0.0);
+    for (int i = 0; i < cam.fogVolumeCount; ++i) {
+        FogVolume fv = fogVolumes[i];
+        float t0, t1;
+        if (!fogClip(ro, invD, dist, fv.minB, fv.maxB, t0, t1)) continue;
+        vec3 sigma_t = fv.minB.w * (fv.scatter.rgb + fv.absorb.rgb);
+        if (fogUniform(fv)) {
+            tau += sigma_t * (t1 - t0);
+            continue;
+        }
+        vec3 cellSize = (fv.maxB.xyz - fv.minB.xyz) / vec3(fv.grid.xyz);
+        float cellLen = max(min(cellSize.x, min(cellSize.y, cellSize.z)), 1e-3);
+        int n = clamp(int(ceil((t1 - t0) / cellLen)), 1, FOG_SHADOW_STEPS);
+        float h = (t1 - t0) / float(n);
+        float jitter = float(pcg_hash(seed + uint(i) * 7919u) >> 8) / 16777216.0;
+        float s = 0.0;
+        for (int k = 0; k < n; ++k) {
+            int cell = fogCellAt(fv, ro + rd * (t0 + (float(k) + jitter) * h));
+            uint gb = (copy * uint(cam.fogGridCells) + uint(cell)) * uint(FOG_GRID_VEC4S);
+            s += fogLight[gb].w > 0.0 ? fogLight[gb + 3u].w : 1.0;   // no sample yet: as if dense
+        }
+        tau += sigma_t * (s * h);
+    }
+    return exp(-tau);
+}
+
+const int FOG_GLOW_STEPS = 8;   // angle steps of the glow integral (within ~3% of the exact value)
+
+///@brief Glow of the local lights in the fog: the light each cluster sends into the fog volumes
+///       the segment crosses, scattered toward the segment's start. Per cluster whose reach
+///       sphere the segment passes through, the single-scattering integral along the segment is
+///       taken over the angle seen from the light (t = tc + h tan(angle), so dt / distance^2 =
+///       d angle / h): smooth in that variable, so a few steps carry the phase function's forward
+///       glow and the fog's absorption on both legs. Shadows come from the fog light grid (each
+///       cell's visibility to its strongest cluster); the fog in front of a volume is left out
+///@param tMax Segment length
+vec3 fogLocalGlow(vec3 ro, vec3 rd, vec3 invD, float tMax) {
+    vec3 L = vec3(0.0);
+    if (cam.emissiveCount <= 0) return L;
+    for (int v = 0; v < cam.fogVolumeCount; ++v) {
+        FogVolume fv = fogVolumes[v];
+        float a, b;
+        if (!fogClip(ro, invD, tMax, fv.minB, fv.maxB, a, b)) continue;
+        vec3 sigma_s = fv.minB.w * fv.scatter.rgb;
+        vec3 sigma_t = fv.minB.w * (fv.scatter.rgb + fv.absorb.rgb);
+        for (int c = 0; c < lightClusters.length(); ++c) {
+            LightCluster lc = lightClusters[c];
+            float reach = lc.intensityReach.w;
+            if (lc.count == 0u || reach <= 0.0) continue;
+            vec3 w = lc.centerRadius.xyz - ro;
+            float tc = dot(w, rd);
+            float h2 = max(dot(w, w) - tc * tc, 0.0);
+            if (h2 >= reach * reach) continue;
+            float halfChord = sqrt(reach * reach - h2);
+            float s0 = max(a, tc - halfChord);
+            float s1 = min(b, tc + halfChord);
+            if (s1 <= s0) continue;
+            float h = max(sqrt(h2), max(lc.centerRadius.w, 0.05));   // off the light's own volume
+            float th0 = atan((s0 - tc) / h);
+            float th1 = atan((s1 - tc) / h);
+            float dth = (th1 - th0) / float(FOG_GLOW_STEPS);
+            vec3 sum = vec3(0.0);
+            for (int k = 0; k < FOG_GLOW_STEPS; ++k) {
+                float th = th0 + (float(k) + 0.5) * dth;
+                float t = tc + h * tan(th);
+                float toLight = h / cos(th);
+                // light travelling toward the start scatters forward: cos = -sin(angle)
+                float step = phaseHG(-sin(th), fv.maxB.w);
+                // shadows: the fog light grid cell's visibility, where this is its strongest cluster
+                if (cam.fogGridCells > 0) {
+                    uint gb = ((cam.frameCount & 1u) * uint(cam.fogGridCells) + uint(fogCellAt(fv, ro + rd * t))) * uint(FOG_GRID_VEC4S);
+                    vec4 lv = fogLight[gb + 3u];
+                    if (fogLight[gb].w > 0.0 && uint(lv.y + 0.5) == uint(c) + 1u) step *= lv.x;
+                }
+                sum += exp(-sigma_t * (toLight + (t - a))) * step;
+            }
+            float shape = fogUniform(fv) ? 1.0 : fogShape(fv, ro + rd * clamp(tc, s0, s1));
+            L += sigma_s * shape * lc.intensityReach.rgb * sum * (dth / h);
+        }
+    }
+    return L;
+}
+
+///@brief A new travel direction from Henyey-Greenstein scattering about the incoming one
+vec3 sampleHG(vec3 dirIn, float g, float u1, float u2) {
+    float cosT;
+    if (abs(g) < 1e-3) {
+        cosT = 1.0 - 2.0 * u1;
+    } else {
+        float s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u1);
+        cosT = (1.0 + g * g - s * s) / (2.0 * g);
+    }
+    float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+    float phi = 2.0 * PI * u2;
+    vec3 tang, bitang;
+    branchlessONB(dirIn, tang, bitang);
+    return normalize(tang * (sinT * cos(phi)) + bitang * (sinT * sin(phi)) + dirIn * cosT);
+}
+
 vec3 sampleCosHemisphere(vec3 N, float r1, float r2, out float pdfW) {
     float phi = 2.0 * PI * r1;
     float cosT = sqrt(max(0.0, 1.0 - r2));
@@ -612,6 +886,23 @@ float lightFaceArea(GPURenderData lp, vec3 refPoint, out vec3 nrm) {
 ///@brief The light proxy whose slab contains `p`. A BSDF ray hits one lattice cell of a
 ///       light; NEE samples the merged proxy, so MIS must weigh both with the proxy's area.
 ///       Falls back to `cell` when no proxy contains the point.
+///@brief Index of the light proxy holding point p on a light voxel (0xFFFFFFFF if none): searched
+///       among the clusters whose bounding sphere holds p
+uint lightProxyIndexAt(vec3 p, GPURenderData cell) {
+    const float eps = cell.size * 0.01;
+    for (int c = 0; c < lightClusters.length(); ++c) {
+        LightCluster lc = lightClusters[c];
+        if (lc.count == 0u || distance(p, lc.centerRadius.xyz) > lc.centerRadius.w + cell.size) continue;
+        for (uint m = 0u; m < lc.count; ++m) {
+            uint idx = emissiveIndices[lc.first + m];
+            GPURenderData lp = points[idx];
+            if (lp.objectId != cell.objectId) continue;
+            if (all(greaterThanEqual(p, ptBoundsMin(lp) - vec3(eps))) && all(lessThanEqual(p, ptBoundsMax(lp) + vec3(eps)))) return idx;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
 GPURenderData lightProxyAt(vec3 p, GPURenderData cell) {
     const float eps = cell.size * 0.01;
     for (int i = 0; i < cam.emissiveCount; ++i) {
@@ -624,9 +915,35 @@ GPURenderData lightProxyAt(vec3 p, GPURenderData cell) {
     return cell;
 }
 
-float lightPdfW(float area, float distSq, float cosAtLight, int lightCount) {
-    if (cosAtLight <= 1e-6 || area <= 0.0 || lightCount <= 0) return 0.0;
-    return distSq / (cosAtLight * area * float(lightCount));
+///@brief The light grid cell holding x: its first entry in lightGrid and how many clusters reach
+///       it (0: none, so light sampling there is skipped)
+uvec2 lightCellAt(vec3 x) {
+    if (cam.emissiveCount <= 0 || lightGrid.length() <= int(LIGHT_GRID_HEADER)) return uvec2(0u);
+    float cell = uintBitsToFloat(lightGrid[3]);
+    if (cell <= 0.0) return uvec2(0u);
+    vec3 o = vec3(uintBitsToFloat(lightGrid[0]), uintBitsToFloat(lightGrid[1]), uintBitsToFloat(lightGrid[2]));
+    ivec3 d = ivec3(int(lightGrid[4]), int(lightGrid[5]), int(lightGrid[6]));
+    ivec3 c = ivec3(floor((x - o) / cell));
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, d))) return uvec2(0u);
+    uint i = LIGHT_GRID_HEADER + uint((c.z * d.y + c.y) * d.x + c.x) * 2u;
+    return uvec2(lightGrid[i], lightGrid[i + 1u]);
+}
+
+///@brief Probability that light sampling with cell list `cell` picks light proxy lightIdx: a
+///       cluster uniformly from the list, then a member uniformly (0 when its cluster is not listed)
+float lightSelectPdf(uvec2 cell, uint lightIdx) {
+    if (cell.y == 0u || lightIdx >= uint(lightClusterOf.length())) return 0.0;
+    uint cl = lightClusterOf[lightIdx];
+    for (uint i = 0u; i < cell.y; ++i)
+        if (lightGrid[cell.x + i] == cl) return 1.0 / (float(cell.y) * float(max(lightClusters[cl].count, 1u)));
+    return 0.0;
+}
+
+///@brief Solid-angle pdf of light sampling for a point on a light face
+///@param selectPdf Probability of having picked that light (lightSelectPdf)
+float lightPdfW(float area, float distSq, float cosAtLight, float selectPdf) {
+    if (cosAtLight <= 1e-6 || area <= 0.0 || selectPdf <= 0.0) return 0.0;
+    return distSq * selectPdf / (cosAtLight * area);
 }
 
 const float RESTIR_G_MAX = 1e6;
@@ -660,7 +977,13 @@ layout(std430, binding = 20) buffer ReservoirBuffer { Reservoir reservoirs[]; };
 const int GBUF_STRIDE = 8;
 layout(std430, binding = 21) buffer GBufferBuffer { float gbuf[]; };
 
+// Detail pass: [0] = entries in use, then one full-resolution pixel index per entry. A tile in list
+// mode covers entries tileOffsetX .. tileOffsetX + tileW; pixels, adaptiveData and gbuf are then
+// indexed by entry, not by pixel
+layout(std430, binding = 27) readonly buffer PixelListBuffer { uint pixelList[]; };
+
 #define BRICK_BINDING_BASE 22
+#define BRICK_OBJECT_BINDING 35
 #include "brick_common.glsl"
 
 const float RESTIR_M_CAP = 32.0;
@@ -796,6 +1119,33 @@ void reservoirInit(out Reservoir r) {
     r.varBsdf = 0.0;
 }
 
+// Reservoir table hashing: a world grid cell (cam.wcOrigin, cam.wcInvCellSize) and the axis the
+// surface faces, into cam.wcCapacity slots
+uint wcQuantizeNormal(vec3 n) {
+    vec3 a = abs(n);
+    uint major = 0u;
+    if (a.y > a.x && a.y >= a.z) major = 1u;
+    else if (a.z > a.x && a.z > a.y) major = 2u;
+    return major * 2u + (n[major] < 0.0 ? 1u : 0u);
+}
+
+uint wcKey(ivec3 c, uint nb) {
+    uint h = uint(c.x) * 73856093u;
+    h ^= uint(c.y) * 19349663u;
+    h ^= uint(c.z) * 83492791u;
+    h ^= nb * 0x9e3779b9u;
+    h ^= h >> 16;
+    return h == 0u ? 1u : h;
+}
+
+ivec3 wcCell(vec3 p) {
+    return ivec3(floor((p - cam.wcOrigin) * cam.wcInvCellSize));
+}
+
+uint wcSlot(uint key) {
+    return key & (cam.wcCapacity - 1u);
+}
+
 uint reservoirSlot(vec3 p, vec3 n, out uint outKey) {
     outKey = wcKey(wcCell(p), wcQuantizeNormal(n));
     return wcSlot(outKey);
@@ -912,7 +1262,8 @@ bool rayCubeIntersect(vec3 ro, vec3 rd, vec3 invD, GPURenderData pt,
 int voxelTraverse(vec3 ro, vec3 rd, vec3 invD, float maxDist,
                   out int hitIndex, out float outT) {
     BrickHit h;
-    if (brickTrace(ro, rd, invD, maxDist, -1, h)) {
+    bool found = brickTrace(ro, rd, invD, maxDist, -1, h);
+    if (found) {
         hitIndex = brickVoxelId(h.brick, h.cell, h.level);
         outT = h.t;
         return 1;
@@ -942,9 +1293,9 @@ int getMediumVoxelAt(vec3 hitPoint, vec3 normal, int targetObjectId, int ignoreI
     rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, q, 0.0, normal, DIST_EPSILON);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
-        uint b = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
-        if (int(bricks[b].objectId) != targetObjectId) continue;
-        ivec3 c = ivec3(floor((q - brickMinWorld(b)) / bp.voxelSize));
+        uint b = brickCandidate(rq);
+        if (int(brickObjectId(b)) != targetObjectId || brickFarLevel(b) != 0u) continue;
+        ivec3 c = ivec3(floor((q - brickMinWorld(b)) / brickPitch(b)));
         if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(BRICK_DIM)))) continue;
         if (!brickOccupiedLod(b, c, 0)) continue;
         int id = brickVoxelId(b, c, 0);
@@ -953,43 +1304,112 @@ int getMediumVoxelAt(vec3 hitPoint, vec3 normal, int targetObjectId, int ignoreI
     return -1;
 }
 
+///@brief The medium voxel across face `normal` of voxel curIdx (or -1). Inside the same brick
+///       that is a look at its occupancy bits (a brick holds one object); only across a brick's
+///       side does it take a ray query. Was a ray query for every voxel of the walk
+int nextMediumVoxel(vec3 exitPoint, vec3 normal, int objId, int curIdx) {
+    uint b = uint(curIdx) / uint(BRICK_ID_STRIDE);
+    float pitch = brickPitch(b);
+    ivec3 c = ivec3(floor((exitPoint + normal * (0.5 * pitch) - brickMinWorld(b)) / pitch));
+    if (all(greaterThanEqual(c, ivec3(0))) && all(lessThan(c, ivec3(BRICK_DIM))))
+        return brickOccupiedLod(b, c, 0) ? brickVoxelId(b, c, 0) : -1;
+    return getMediumVoxelAt(exitPoint, normal, objId, curIdx);
+}
+
+///@brief Crosses a brick whose occupied box is solid medium in one step: from p (inside the box,
+///       or on its side) straight to where the ray leaves the box
+///@param p        In: where the ray is; out: where it leaves the brick
+///@param exitNormal Out: the side it leaves through
+///@param voxel    Out: the brick's voxel at the exit
+///@return Distance covered
+float crossUniformBrick(uint b, vec3 dir, vec3 invD, inout vec3 p, out vec3 exitNormal, out int voxel) {
+    float pitch = brickPitch(b);
+    vec3 lo, hi;
+    brickOccupiedBox(b, lo, hi);
+    vec3 tFar = max((lo - p) * invD, (hi - p) * invD);
+    float t = max(min(tFar.x, min(tFar.y, tFar.z)), 0.0);
+    int axis = (tFar.x <= tFar.y && tFar.x <= tFar.z) ? 0 : (tFar.y <= tFar.z ? 1 : 2);
+    exitNormal = vec3(0.0);
+    exitNormal[axis] = dir[axis] >= 0.0 ? 1.0 : -1.0;
+    p += dir * t;
+    ivec3 c = clamp(ivec3(floor((p - exitNormal * (0.5 * pitch) - brickMinWorld(b)) / pitch)), ivec3(0), ivec3(BRICK_DIM - 1));
+    voxel = brickVoxelId(b, c, 0);
+    return t;
+}
+
+///@brief How much light gets through along a shadow ray: partly transparent voxels tint it, water
+///       absorbs it. lightPtIdx is the light voxel the ray aims at (skipped), or negative for the
+///       sky (sun, moon, sky samples). The distance fog applies to rays toward light voxels only:
+///       applied over a ray into the sky (cam.maxDist long) it cut the sun to a quarter
 vec3 shadowTransmit(vec3 ro, vec3 rd, vec3 invD, float maxDist, int lightPtIdx) {
     vec3 transmittance = vec3(1.0);
-    if (cam.invFogRange > 0.0) transmittance *= exp(-vec3(cam.invFogRange) * maxDist);
+    if (cam.invFogRange > 0.0 && lightPtIdx >= 0) transmittance *= exp(-vec3(cam.invFogRange) * maxDist);
     int lightObjId = (lightPtIdx >= 0 && lightPtIdx < points.length()) ? points[lightPtIdx].objectId : -1;
 
+    // Any opaque voxel between the point and the light blocks it completely, so the walk stops
+    // at the first one found (candidates arrive in no particular order; a closer blocker would
+    // give the same answer). Transparent voxels only attenuate, so they are walked through
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ro, 0.0f, rd, maxDist);
     float tBest = maxDist;
+    bool blocked = false;
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
-        uint b = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
-        if (int(bricks[b].objectId) == lightObjId) continue;
+        uint b = brickCandidate(rq);
+        if (int(brickObjectId(b)) == lightObjId) continue;
         float tIn, tOut;
         if (!brickBounds(b, ro, invD, tIn, tOut)) continue;
         if (tIn >= tBest) continue;
+        // a solid occupied box of one stuff: one step for the whole box
+        if (bricks[b].uniformPal != 0u) {
+            uint up = brickPaletteBase(b) + bricks[b].uniformPal - 1u;
+            GPUMaterial uMat = materials[palette[up].renderMatIdx];
+            if (uMat.chromaticity != 0u) continue;
+            if (1.0 - brickPaletteColor(up).a > 0.01) {
+                transmittance *= exp(-unpackRGB9E5(uMat.absorption) * max(0.0, min(min(tOut, tBest), maxDist) - max(tIn, 0.0)));
+                continue;
+            }
+            blocked = true;
+            rayQueryTerminateEXT(rq);
+            break;
+        }
         BrickDDA dda;
         brickDDAStart(b, ro, rd, invD, max(tIn, 0.0), dda);
         BrickHit h;
+        // runs of voxels of one palette entry (water, glass) absorb as one: one material lookup
+        // and one exp per run instead of per voxel
+        uint runPal = 0xFFFFFFFFu;
+        vec3 runAbs = vec3(0.0);
+        float runLen = 0.0;
         while (brickDDANext(b, dda, min(tOut, tBest), h)) {
+            float thickness = max(0.0, min(maxDist, h.tExit) - max(0.0, h.t));
+            if (h.pal == runPal) {
+                runLen += thickness;
+                continue;
+            }
+            transmittance *= exp(-runAbs * runLen);
+            runPal = 0xFFFFFFFFu;
+            runAbs = vec3(0.0);
+            runLen = 0.0;
             GPUMaterial tMat = materials[palette[h.pal].renderMatIdx];
             if (tMat.chromaticity != 0u) continue;
             float ptTransmission = 1.0 - brickPaletteColor(h.pal).a;
             if (ptTransmission > 0.01) {
-                vec3 absColor = unpackRGB9E5(tMat.absorption);
-                float thickness = max(0.0, min(maxDist, h.tExit) - max(0.0, h.t));
-                transmittance *= exp(-absColor * thickness);
-            } else if (h.t < tBest) {
-                rayQueryGenerateIntersectionEXT(rq, h.t);
-                tBest = h.t;
+                runPal = h.pal;
+                runAbs = unpackRGB9E5(tMat.absorption);
+                runLen = thickness;
+            } else {
+                blocked = true;
                 break;
             }
         }
+        transmittance *= exp(-runAbs * runLen);
+        if (blocked) {
+            rayQueryTerminateEXT(rq);
+            break;
+        }
     }
-    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionGeneratedEXT) {
-        return vec3(0.0);
-    }
-    return transmittance;
+    return blocked ? vec3(0.0) : transmittance;
 }
 
 #endif

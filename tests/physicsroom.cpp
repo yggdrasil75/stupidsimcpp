@@ -198,8 +198,8 @@ int main(int argc, char** argv) {
     cam.up = Vec3(0.0f, 0.0f, 1.0f);
 
     Grid::FrameWriter writer(2, 8);
+    const int video = writer.openVideo("output/physroom.avi", width, height, fps);
     Grid::InFlightFrame inflight;
-    std::string pending;
     bool havePending = false;
 
     std::cout << "\nRendering physics room: " << framesTotal << " frames.\n" << std::endl;
@@ -226,21 +226,19 @@ int main(int argc, char** argv) {
         Grid::InFlightFrame next = oct.beginSuperBlendedRenderFrameVulkan(cam, height, width, 0.65f, frame::colormap::RGB, 7, 3, true);
         if (havePending) {
             frame prev = oct.endSuperBlendedRenderFrameVulkan(inflight);
-            writer.enqueue(std::move(prev), "output/physroom/frame_" + pending + ".bmp");
+            writer.enqueueVideo(std::move(prev), video);
         }
         inflight = next;
-        char buf[16];
-        std::snprintf(buf, sizeof(buf), "%05d", f);
-        pending = buf;
         havePending = true;
 
         if (f % 20 == 0) std::cout << "  frame " << f << "/" << framesTotal << std::endl;
     }
     if (havePending) {
         frame prev = oct.endSuperBlendedRenderFrameVulkan(inflight);
-        writer.enqueue(std::move(prev), "output/physroom/frame_" + pending + ".bmp");
+        writer.enqueueVideo(std::move(prev), video);
     }
 
+    writer.closeVideo(video);
     writer.drain();
     writer.shutdown();
     std::cout << "\nDone. Frames written: " << writer.writtenCount() << std::endl;

@@ -13,9 +13,14 @@ void main() {
 
     ivec2 local = ivec2(int(gid) % tileW, int(gid) / tileW);
     ivec2 coord = local + ivec2(cam.tileOffsetX, cam.tileOffsetY);
-    if (coord.x >= cam.width || coord.y >= cam.height) return;
-
     uint pixelIndex = uint(coord.y * cam.width + coord.x);
+    if (cam.pixelListMode != 0) {
+        uint entry = uint(cam.tileOffsetX) + gid;
+        if (entry >= min(pixelList[0], uint(pixelList.length()) - 1u)) return;
+        pixelIndex = entry;
+    } else if (coord.x >= cam.width || coord.y >= cam.height) {
+        return;
+    }
     uint idx = pixelIndex * 5u;
     uint ad  = pixelIndex * 5u;
     if (idx + 4u >= uint(pixels.length())) return;
@@ -41,6 +46,7 @@ void main() {
 
     PathHot p = pathsHot[gid];
     vec3 rad = p.rad.xyz;
+    for (uint k = 0u; k < SHADOW_KINDS; ++k) rad += shadowLight[gid * SHADOW_KINDS + k].xyz;
     if (isInvalid(rad)) rad = vec3(0.0);
     float depth = p.rad.w;
     float complexity = p.thp.w;

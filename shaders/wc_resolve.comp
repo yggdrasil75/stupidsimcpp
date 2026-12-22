@@ -1,0 +1,25 @@
+#version 450
+layout(local_size_x = 64) in;
+
+#define WC_BINDING 0
+#define WC_TOUCHED_BINDING 1
+#define WC_PARAMS_BINDING 2
+#include "world_cache.glsl"
+
+void main() {
+    uint count = min(wcTouched[0], wcInfo2.x);
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < count; i += stride) {
+        uint slot = wcTouched[WC_TOUCHED_HEADER + i];
+        WorldCacheEntry e = worldCache[slot];
+        if (e.sumN == 0u) continue;
+        vec3 mean = vec3(float(e.sumR), float(e.sumG), float(e.sumB)) / (float(e.sumN) * WC_FIXED);
+        uint frames = min(e.frames + 1u, WC_MAX_FRAMES);
+        worldCache[slot].irradiance = vec4(mix(e.irradiance.rgb, mean, 1.0 / float(frames)), 0.0);
+        worldCache[slot].frames = frames;
+        worldCache[slot].sumN = 0u;
+        worldCache[slot].sumR = 0u;
+        worldCache[slot].sumG = 0u;
+        worldCache[slot].sumB = 0u;
+    }
+}

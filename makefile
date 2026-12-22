@@ -57,19 +57,22 @@ SRC += $(SUPPORT_SRC)
 SUPPORT_OBJS = $(addprefix $(OBJ_DIR)/, $(addsuffix .o, $(basename $(notdir $(SUPPORT_SRC)))))
 OBJS = $(addprefix $(OBJ_DIR)/, $(addsuffix .o, $(basename $(notdir $(SRC)))))
 EDITOR_OBJS = $(OBJ_DIR)/editor.o $(SUPPORT_OBJS)
+NATUREWALK_OBJS = $(OBJ_DIR)/naturewalk.o $(OBJ_DIR)/imgui_impl_vulkan.o $(SUPPORT_OBJS)
 CHARACTER_OBJS = $(OBJ_DIR)/charactertest.o
 UNAME_S := $(shell uname -s)
 EXE := $(BIN_DIR)/g2gradc
 EDITOR_EXE := $(BIN_DIR)/editor
+NATUREWALK_EXE := $(BIN_DIR)/naturewalk
 CHARACTER_EXE := $(BIN_DIR)/charactertest
 
 GLSLC := glslc --target-env=vulkan1.3
 
-SHADER_SRCS := $(SHADER_DIR)/fast_raytrace_hw.comp $(SHADER_DIR)/guide_gbuffer.comp $(SHADER_DIR)/smooth.comp $(SHADER_DIR)/blend.comp $(SHADER_DIR)/present.comp
+SHADER_SRCS := $(SHADER_DIR)/fast_raytrace_hw.comp $(SHADER_DIR)/guide_gbuffer.comp $(SHADER_DIR)/smooth.comp $(SHADER_DIR)/blend.comp $(SHADER_DIR)/output_temporal.comp $(SHADER_DIR)/present.comp $(SHADER_DIR)/detail_importance.comp $(SHADER_DIR)/detail_select.comp $(SHADER_DIR)/detail_accum.comp
 SHADER_SRCS += $(SHADER_DIR)/wf_init.comp $(SHADER_DIR)/wf_args.comp $(SHADER_DIR)/wf_extend.comp $(SHADER_DIR)/wf_shade.comp $(SHADER_DIR)/wf_shadow.comp $(SHADER_DIR)/wf_finalize.comp
 SHADER_SRCS += $(SHADER_DIR)/vct_mip.comp $(SHADER_DIR)/guided_coeff.comp $(SHADER_DIR)/aabb_build.comp
-SHADER_SRCS += $(SHADER_DIR)/ddgi_update.comp $(SHADER_DIR)/sample_plan.comp
-SHADER_SRCS += $(SHADER_DIR)/vct_voxelize_brick.comp $(SHADER_DIR)/vct_clear_region.comp
+SHADER_SRCS += $(SHADER_DIR)/ddgi_update.comp $(SHADER_DIR)/sample_plan.comp $(SHADER_DIR)/fog_light.comp
+SHADER_SRCS += $(SHADER_DIR)/pack.comp $(SHADER_DIR)/present_image.comp $(SHADER_DIR)/wc_resolve.comp
+SHADER_SRCS += $(SHADER_DIR)/vct_voxelize_brick.comp $(SHADER_DIR)/vct_resolve_region.comp
 SHADER_SRCS += $(SHADER_DIR)/svgf_reproject.comp $(SHADER_DIR)/svgf_moments.comp
 SHADER_SPVS := $(patsubst $(SHADER_DIR)/%.comp,$(BIN_DIR)/%.spv,$(SHADER_SRCS))
 
@@ -96,7 +99,7 @@ $(OBJ_DIR)/%.o: $(GRID_DIR)/%.cpp
 PRIMARY_TESTS := materialtestv2 physicsroom naturetest naturetestv2
 PRIMARY_EXES := $(addprefix $(BIN_DIR)/,$(PRIMARY_TESTS))
 
-all: $(EXE) $(PRIMARY_EXES) $(EDITOR_EXE) $(CHARACTER_EXE) $(SHADER_SPVS)
+all: $(EXE) $(PRIMARY_EXES) $(EDITOR_EXE) $(NATUREWALK_EXE) $(CHARACTER_EXE) $(SHADER_SPVS)
 	@echo "Build complete for $(UNAME_S)"
 
 $(PRIMARY_EXES): $(BIN_DIR)/%: $(OBJ_DIR)/%.o $(SUPPORT_OBJS)
@@ -122,6 +125,9 @@ $(EDITOR_EXE): $(EDITOR_OBJS)
 editor: $(EDITOR_EXE) $(SHADER_SPVS)
 	@echo "Editor build complete for $(UNAME_S)"
 
+$(NATUREWALK_EXE): $(NATUREWALK_OBJS)
+	$(CXX) -o $@ $^ $(CXXFLAGS) $(LIBS)
+
 $(CHARACTER_EXE): $(CHARACTER_OBJS)
 	$(CXX) -o $@ $^ $(CHAR_CXXFLAGS) $(CHAR_LDFLAGS)
 
@@ -135,4 +141,4 @@ charactertest: $(CHARACTER_EXE)
 
 clean:
 	rm -f $(OBJ_DIR)/*.d $(BIN_DIR)/*.spv.d
-	rm -f $(EXE) $(PRIMARY_EXES) $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(PRIMARY_TESTS))) $(EDITOR_EXE) $(CHARACTER_EXE) $(OBJS) $(EDITOR_OBJS) $(CHARACTER_OBJS) $(SHADER_SPVS)
+	rm -f $(EXE) $(PRIMARY_EXES) $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(PRIMARY_TESTS))) $(EDITOR_EXE) $(NATUREWALK_EXE) $(CHARACTER_EXE) $(OBJS) $(EDITOR_OBJS) $(NATUREWALK_OBJS) $(CHARACTER_OBJS) $(SHADER_SPVS)

@@ -5,62 +5,113 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #include "fast_common.glsl"
 
 const int GUIDE_STRIDE = 8;
+const int GUIDE_FOG_STEPS = 8;
 layout(std430, binding = 16) writeonly buffer GuideBuffer { float guide[]; };
+
+uint pcg_hash(uint seed) {
+    uint state = seed * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+struct FogVolume {
+    vec4 minB;
+    vec4 maxB;
+    vec4 scatter;
+    vec4 absorb;
+    vec4 shape;
+    ivec4 grid;
+};
+
+layout(std430, binding = 17) readonly buffer FogVolumeBuffer { FogVolume fogVolumes[]; };
+#include "fog_common.glsl"
+
+layout(push_constant) uniform GuidePush { float ssVoxelPixels; } gpush;
+const int SS_EXTRA = 4;
+const vec2 SS_OFFSETS[SS_EXTRA] = vec2[](vec2(-0.375, -0.125), vec2(0.125, -0.375), vec2(0.375, 0.125), vec2(-0.125, 0.375));
+
+vec3 pixelRay(vec2 pixel) {
+    float px = (2.0 * pixel.x / float(cam.width) - 1.0) * cam.tanfovx;
+    float py = (1.0 - 2.0 * pixel.y / float(cam.height)) * cam.tanfovy;
+    return normalize(cam.dir + cam.right * px + cam.up * py);
+}
+vec3 guideColour(vec3 rayDir, out bool hit, out HitData first) {
+    Ray ray = makeRay(cam.origin, rayDir);
+    vec3 accum = vec3(0.0);
+    vec3 trans = vec3(1.0);
+    int prevOid = 0;
+    bool hasPrev = false;
+    float prevExit = 0.0;
+
+    LayerWalk w;
+    hit = firstLayer(ray, w);
+    first = w.hit;
+    bool more = hit;
+    while (more) {
+        GPURenderData hp = w.hit.pt;
+        vec4 albedo = unpackAlbedo(hp.color);
+        GPUMaterial mat = materials[hp.materialIdx];
+        bool emitter = mat.chromaticity != 0u;
+        vec3 absorb = exp(-unpackRGB9E5(mat.absorption) * max(0.0, w.hit.tExit - w.hit.t));
+
+        if (hasPrev && hp.objectId == prevOid && !emitter && abs(w.hit.t - prevExit) <= 1e-3 * max(1.0, w.hit.t)) {
+            trans *= absorb;
+        } else {
+            vec3 colour = albedo.rgb;
+            float coverage = 1.0;
+            if (emitter) {
+                vec3 e = unpackRGB9E5(mat.chromaticity);
+                colour = max(e, albedo.rgb * e);
+            } else {
+                float cosT = clamp(dot(-ray.dir, w.hit.normal), 0.0, 1.0);
+                float fres = 0.04 + 0.96 * pow(1.0 - cosT, 5.0);
+                coverage = clamp(mix(albedo.a, 1.0, fres) + 0.10 * (1.0 - albedo.a), 0.0, 1.0);
+            }
+            accum += trans * colour * coverage;
+            trans *= (1.0 - coverage) * absorb;
+            prevOid = hp.objectId;
+            hasPrev = true;
+        }
+        prevExit = w.hit.tExit;
+        more = max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w);
+    }
+    return clamp(accum + trans * sampleSkybox(rayDir), 0.0, 1.0);
+}
 
 void main() {
     ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
     if (coord.x >= cam.width || coord.y >= cam.height) return;
 
-    float px = (2.0 * (float(coord.x) + 0.5) / float(cam.width) - 1.0) * cam.tanfovx;
-    float py = (1.0 - 2.0 * (float(coord.y) + 0.5) / float(cam.height)) * cam.tanfovy;
-    vec3 rayDir = normalize(cam.dir + cam.right * px + cam.up * py);
-    Ray ray = makeRay(cam.origin, rayDir);
-
-    HitData hits[MAX_HITS];
-    int hitCount = voxelTraverse(ray, hits);
-
-    vec3 accum = vec3(0.0);
-    vec3 trans = vec3(1.0);
-    int prevOid = 0;
-    bool hasPrev = false;
-
-    for (int i = 0; i < hitCount; i++) {
-        if (max(max(trans.r, trans.g), trans.b) < 0.01) break;
-        GPURenderData hp = hits[i].pt;
-        vec4 albedo = unpackAlbedo(hp.color);
-        GPUMaterial mat = materials[hp.materialIdx];
-        bool emitter = mat.chromaticity != 0u;
-
-        if (hasPrev && hp.objectId == prevOid && !emitter) {
-            float thickness = max(0.0, hits[i].tExit - hits[i].t);
-            trans *= exp(-unpackRGB9E5(mat.absorption) * thickness);
-            continue;
+    vec3 rayDir = pixelRay(vec2(coord) + 0.5);
+    bool hitSomething;
+    HitData first;
+    vec3 accum = guideColour(rayDir, hitSomething, first);
+    if (hitSomething) {
+        float footprint = first.t * 2.0 * cam.tanfovy / float(cam.height);
+        if (first.pt.size < gpush.ssVoxelPixels * footprint) {
+            for (int k = 0; k < SS_EXTRA; ++k) {
+                bool h;
+                HitData f;
+                accum += guideColour(pixelRay(vec2(coord) + 0.5 + SS_OFFSETS[k]), h, f);
+            }
+            accum /= float(SS_EXTRA + 1);
         }
-
-        vec3 colour = albedo.rgb;
-        float coverage = 1.0;
-        if (emitter) {
-            vec3 e = unpackRGB9E5(mat.chromaticity);
-            colour = max(e, albedo.rgb * e);
-        } else {
-            float cosT = clamp(dot(-ray.dir, hits[i].normal), 0.0, 1.0);
-            float fres = 0.04 + 0.96 * pow(1.0 - cosT, 5.0);
-            coverage = clamp(mix(albedo.a, 1.0, fres) + 0.10 * (1.0 - albedo.a), 0.0, 1.0);
-        }
-        accum += trans * colour * coverage;
-        trans *= 1.0 - coverage;
-        prevOid = hp.objectId;
-        hasPrev = true;
     }
-    accum = clamp(accum + trans * sampleSkybox(rayDir), 0.0, 1.0);
+    if (cam.fogVolumeCount > 0) {
+        vec3 invD = vec3(abs(rayDir.x) > 1e-8 ? 1.0 / rayDir.x : 1e8, abs(rayDir.y) > 1e-8 ? 1.0 / rayDir.y : 1e8,
+                         abs(rayDir.z) > 1e-8 ? 1.0 / rayDir.z : 1e8);
+        float dist = hitSomething ? first.t : cam.maxDist;
+        vec3 T = fogTransmittanceSteps(cam.origin, rayDir, invD, dist, pcg_hash(uint(coord.y * cam.width + coord.x)), GUIDE_FOG_STEPS);
+        accum = accum * T + (vec3(1.0) - T);
+    }
 
     uint o = uint(coord.y * cam.width + coord.x) * uint(GUIDE_STRIDE);
-    vec3 n = hitCount > 0 ? hits[0].normal : vec3(0.0);
+    vec3 n = hitSomething ? first.normal : vec3(0.0);
     guide[o + 0u] = accum.r;
     guide[o + 1u] = accum.g;
     guide[o + 2u] = accum.b;
-    guide[o + 3u] = hitCount > 0 ? hits[0].t : 1e30;
-    guide[o + 4u] = hitCount > 0 ? float(hits[0].pt.objectId) : -1.0;
+    guide[o + 3u] = hitSomething ? first.t : 1e30;
+    guide[o + 4u] = hitSomething ? float(first.pt.objectId) : -1.0;
     guide[o + 5u] = n.x;
     guide[o + 6u] = n.y;
     guide[o + 7u] = n.z;

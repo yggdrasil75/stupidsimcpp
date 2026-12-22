@@ -12,14 +12,13 @@ VCTParams vctParams{};
 
 ComputeLayout vctBrickVoxLayout;
 VkPipeline vctBrickVoxPipe = VK_NULL_HANDLE;
-ComputeLayout vctClearLayout;
-VkPipeline vctClearPipe = VK_NULL_HANDLE;
+ComputeLayout vctResolveLayout;
+VkPipeline vctResolvePipe = VK_NULL_HANDLE;
+GpuBuffer vctAccumBuf;
+static constexpr VkDeviceSize VCT_ACCUM_STRIDE = 5;
 
-///@brief Bricks to voxelize this build (full build: every brick); one per frame slot so a
-///       frame still in flight never sees the next frame's list
 GpuBuffer vctBrickListBuf[FRAME_SLOTS];
 
-///@brief The volume currently on the GPU: valid contents, and the bounds they were built for
 bool vctHasContents = false;
 Vec3 vctBuiltMin = Vec3::Zero();
 Vec3 vctBuiltExtent = Vec3::Zero();
@@ -102,14 +101,25 @@ void vctInit() {
     uploadDeviceLocal(vctParamBuf, &vctParams, sizeof(VCTParams), sizeof(VCTParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
 
     const VkDescriptorType IMAGE = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    vctClearLayout = makeComputeLayout(1, IMAGE, {}, sizeof(VCTRegionPush), false);
-    vctClearPipe = makeComputePipeline(vctClearLayout, "./bin/vct_clear_region.spv");
+    const VkDeviceSize accumBytes = VkDeviceSize(VCT_RES) * VCT_RES * VCT_RES * VCT_ACCUM_STRIDE * sizeof(uint32_t);
+    ensureBuffer(vctAccumBuf, accumBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    {
+        VkCommandBuffer cmd = rec();
+        vkCmdFillBuffer(cmd, vctAccumBuf, 0, VK_WHOLE_SIZE, 0u);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    vctResolveLayout = makeComputeLayout(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{0, IMAGE}}, sizeof(VCTRegionPush), false);
+    vctResolvePipe = makeComputePipeline(vctResolveLayout, "./bin/vct_resolve_region.spv");
 
-    // brick voxelizer: 0 headers, 1 mat words, 2 occupancy, 3 palette, 4 materials,
-    // 5 volume image, 6 VCT params, 7 brick params, 8 brick index list
-    vctBrickVoxLayout = makeComputeLayout(9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    // brick voxelizer: 0 bricks, 1 mat words, 2 occupancy, 3 palette, 4 materials,
+    // 5 volume image, 6 VCT params, 7 brick params, 8 brick index list, 9 sums,
+    // 10 object headers
+    vctBrickVoxLayout = makeComputeLayout(11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                           {{5, IMAGE}, {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
-                                           {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}, sizeof(uint32_t));
+                                           {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}, sizeof(VCTVoxelizePush));
     vctBrickVoxPipe = makeComputePipeline(vctBrickVoxLayout, "./bin/vct_voxelize_brick.spv");
 
     vctMipLayout = makeComputeLayout(2, IMAGE, {}, sizeof(VCTMipPush), false);
@@ -124,8 +134,8 @@ void vctInit() {
         });
     }
     const VkDescriptorImageInfo level0{VK_NULL_HANDLE, vctMipViews[0], VK_IMAGE_LAYOUT_GENERAL};
-    writeSet(vctClearLayout, vctClearLayout.sets[0], {{0, level0}});
-    for (VkDescriptorSet set : vctBrickVoxLayout.sets) writeSet(vctBrickVoxLayout, set, {{5, level0}, {6, vctParamBuf}});
+    writeSet(vctResolveLayout, vctResolveLayout.sets[0], {{0, level0}, {1, vctAccumBuf}});
+    for (VkDescriptorSet set : vctBrickVoxLayout.sets) writeSet(vctBrickVoxLayout, set, {{5, level0}, {6, vctParamBuf}, {9, vctAccumBuf}});
 
     vctReady = true;
 }
@@ -168,9 +178,10 @@ void vctUploadBrickList(uint32_t slot, const std::vector<uint32_t>& list) {
 ///@param bricksRebuilt True when the brick list was rebuilt, forcing a full revoxelization
 ///@param dirtyBricks Bricks changed since the last update, when not rebuilt
 void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
-                          const BrickGPUData& bricks, bool bricksRebuilt, const std::vector<uint32_t>& dirtyBricks) {
+                          const BrickGPUData& bricks, bool bricksRebuilt, const std::vector<uint32_t>& dirtyBricks,
+                          const std::vector<GPUAabb>& vacated) {
     if (!vctReady) return;
-    if (!vctBrickVoxPipe || !vctBrickVoxLayout.sets[0] || !vctClearPipe || brickCount == 0) enabled = false;
+    if (!vctBrickVoxPipe || !vctBrickVoxLayout.sets[0] || !vctResolvePipe || brickCount == 0) enabled = false;
 
     side = std::max(side, 1e-3f);
     const Vec3 vmin = volMin;
@@ -196,6 +207,7 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
         vctPending.list.clear();
         const Vec3 vmax = vmin + vext;
         for (uint32_t i = 0; i < brickCount; ++i) {
+            if (brickFarLevelOf(bricks.bricks[i]) != 0) continue;
             const GPUAabb& a = bricks.aabbs[i];
             if (a.maxX < vmin.x() || a.maxY < vmin.y() || a.maxZ < vmin.z() ||
                 a.minX > vmax.x() || a.minY > vmax.y() || a.minZ > vmax.z()) continue;
@@ -214,8 +226,11 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
     Eigen::Vector3i rmin = Eigen::Vector3i::Constant(int(VCT_RES));
     Eigen::Vector3i rmax = Eigen::Vector3i::Constant(-1);
     const Vec3 vmax = vmin + vext;
-    for (uint32_t i : dirtyBricks) {
-        const GPUAabb& a = bricks.aabbs[i];
+    std::vector<GPUAabb> boxes;
+    boxes.reserve(dirtyBricks.size() + vacated.size());
+    for (uint32_t i : dirtyBricks) boxes.push_back(bricks.aabbs[i]);
+    boxes.insert(boxes.end(), vacated.begin(), vacated.end());
+    for (const GPUAabb& a : boxes) {
         if (a.maxX < vmin.x() || a.maxY < vmin.y() || a.maxZ < vmin.z() ||
             a.minX > vmax.x() || a.minY > vmax.y() || a.minZ > vmax.z()) continue;
         Eigen::Vector3i cmin, cmax;
@@ -231,6 +246,7 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
     touching.clear();
     touching.reserve(dirtyBricks.size() * 4);
     for (uint32_t i = 0; i < brickCount; ++i) {
+        if (brickFarLevelOf(bricks.bricks[i]) != 0) continue;
         const GPUAabb& a = bricks.aabbs[i];
         Eigen::Vector3i cmin, cmax;
         vctCellRange(Vec3(a.minX, a.minY, a.minZ), Vec3(a.maxX, a.maxY, a.maxZ), cmin, cmax);
@@ -245,8 +261,8 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
 
 void vctWriteBrickVoxDescriptors(uint32_t slot) {
     writeSet(vctBrickVoxLayout, frameSet(vctBrickVoxLayout), {
-        {0, brickHeaders}, {1, brickMats}, {2, brickOccs}, {3, brickPalette}, {4, materialBuffer},
-        {7, brickParamBuffer}, {8, vctBrickListBuf[slot]}
+        {0, gpuBricks}, {1, brickMats}, {2, brickOccs}, {3, brickPalette}, {4, materialBuffer},
+        {7, brickParamBuffer}, {8, vctBrickListBuf[slot]}, {10, gpuObjectHeaders}
     });
 }
 
@@ -274,31 +290,30 @@ void vctRecordPending(VkCommandBuffer cmd, uint32_t slot) {
     Eigen::Vector3i regionMin = vctPending.regionMin;
     Eigen::Vector3i regionSize = vctPending.regionSize;
     if (vctPending.full) {
-        VkClearColorValue clr{};
-        VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, vctMipLevels, 0, 1};
-        vkCmdClearColorImage(cmd, vctImage, VK_IMAGE_LAYOUT_GENERAL, &clr, 1, &all);
         regionMin = Eigen::Vector3i::Zero();
         regionSize = Eigen::Vector3i::Constant(int(VCT_RES));
-    } else {
-        VCTRegionPush pc{{regionMin.x(), regionMin.y(), regionMin.z()}, 0,
-                         {regionSize.x(), regionSize.y(), regionSize.z()}, 0};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctClearPipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctClearLayout.layout, 0, 1, &vctClearLayout.sets[0], 0, nullptr);
-        vkCmdPushConstants(cmd, vctClearLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd, (regionSize.x() + 3) / 4, (regionSize.y() + 3) / 4, (regionSize.z() + 3) / 4);
     }
 
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-
+    const Eigen::Vector3i regionMax = regionMin + regionSize - Eigen::Vector3i::Ones();
+    VCTVoxelizePush vpc{listCount, 0, 0, 0, {regionMin.x(), regionMin.y(), regionMin.z(), 0},
+                        {regionMax.x(), regionMax.y(), regionMax.z(), 0}};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctBrickVoxPipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctBrickVoxLayout.layout, 0, 1, &frameSet(vctBrickVoxLayout), 0, nullptr);
-    vkCmdPushConstants(cmd, vctBrickVoxLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t), &listCount);
+    vkCmdPushConstants(cmd, vctBrickVoxLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vpc), &vpc);
     const uint32_t threads = listCount * BRICK_VOXELS;
-    vkCmdDispatch(cmd, (threads + 63) / 64, 1, 1);
+    if (threads > 0) vkCmdDispatch(cmd, (threads + 63) / 64, 1, 1);
+
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+    VCTRegionPush rpc{{regionMin.x(), regionMin.y(), regionMin.z()}, int(VCT_RES),
+                      {regionSize.x(), regionSize.y(), regionSize.z()}, 0};
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctResolvePipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctResolveLayout.layout, 0, 1, &vctResolveLayout.sets[0], 0, nullptr);
+    vkCmdPushConstants(cmd, vctResolveLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
+    vkCmdDispatch(cmd, (regionSize.x() + 3) / 4, (regionSize.y() + 3) / 4, (regionSize.z() + 3) / 4);
 
     // mip chain over the region only; each level halves the region's cell range
     uint32_t res = VCT_RES;

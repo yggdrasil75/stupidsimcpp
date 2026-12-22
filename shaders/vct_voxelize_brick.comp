@@ -7,19 +7,24 @@ layout(local_size_x = 64) in;
 #define BRICK_DIM 8
 #define BRICK_VOXELS 512
 
-struct GPUBrickHeader {
+struct GPUBrick {
     int bx;
     int by;
     int bz;
-    uint objectId;
+    uint object;
     uint matWordOffset;
-    uint occWordOffset;
-    uint paletteOffset;
+    uint occBounds;
+    uint uniformPal;
     uint voxelCount;
+};
+
+struct GPUObjectHeader {
     float originX;
     float originY;
     float originZ;
-    uint pad;
+    float voxelSize;
+    uint objectId;
+    uint paletteOffset;
 };
 
 struct GPUPaletteEntry {
@@ -36,7 +41,8 @@ struct GPUMaterial {
     uint albedo;
 };
 
-layout(std430, binding = 0) readonly buffer BrickHeaders { GPUBrickHeader bricks[]; };
+layout(std430, binding = 0) readonly buffer BrickBuffer { GPUBrick bricks[]; };
+layout(std430, binding = 10) readonly buffer ObjectHeaders { GPUObjectHeader objectHeaders[]; };
 layout(std430, binding = 1) readonly buffer BrickMats { uint brickMatWords[]; };
 layout(std430, binding = 2) readonly buffer BrickOcc { uint brickOccWords[]; };
 layout(std430, binding = 3) readonly buffer BrickPalette { GPUPaletteEntry palette[]; };
@@ -58,12 +64,23 @@ layout(binding = 7) uniform BrickParams {
     uint pad0;
     uint pad1;
 } bp;
+
+#include "brick_decode.glsl"
 ///@brief Indices of the bricks to voxelize; a partial update lists only the bricks that
 ///       touch the region that was cleared.
 layout(std430, binding = 8) readonly buffer BrickList { uint brickList[]; };
 
+layout(std430, binding = 9) buffer Accum { uint accum[]; };
+const float ACCUM_SCALE = 1024.0;
+const uint ACCUM_STRIDE = 5u;
+
 layout(push_constant) uniform Push {
     uint listCount;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    ivec4 regionMin;
+    ivec4 regionMax;
 } pc;
 
 vec4 unpackRGBA8(uint c) {
@@ -97,11 +114,10 @@ void main() {
     if (b >= bp.brickCount) return;
     int i = int(gid % uint(BRICK_VOXELS));
 
-    uint occ = brickOccWords[bricks[b].occWordOffset + uint(i >> 5)];
+    uint occ = brickOccWords[brickOccBase(b) + uint(i >> 5)];
     if (((occ >> uint(i & 31)) & 1u) == 0u) return;
 
-    uint word = brickMatWords[bricks[b].matWordOffset + uint(i >> 2)];
-    uint pal = bricks[b].paletteOffset + ((word >> uint((i & 3) * 8)) & 0xFFu);
+    uint pal = brickPaletteBase(b) + brickLocalEntry(b, 0, i);
 
     vec4 albedo = unpackAlbedo(palette[pal].colorRGBA8);
     if (albedo.a <= 0.001) return;
@@ -117,26 +133,30 @@ void main() {
     }
 
     ivec3 cell = ivec3(i & 7, (i >> 3) & 7, i >> 6);
-    vec3 origin = vec3(bricks[b].originX, bricks[b].originY, bricks[b].originZ);
-    vec3 bmin = origin + vec3(bricks[b].bx, bricks[b].by, bricks[b].bz) * (bp.voxelSize * float(BRICK_DIM))
-              + vec3(cell) * bp.voxelSize;
-    vec3 bmax = bmin + vec3(bp.voxelSize);
+    vec3 origin = brickOrigin(b);
+    const float pitch = brickPitch(b);
+    vec3 bmin = origin + vec3(bricks[b].bx, bricks[b].by, bricks[b].bz) * (pitch * float(BRICK_DIM))
+              + vec3(cell) * pitch;
+    vec3 bmax = bmin + vec3(pitch);
 
     ivec3 cmin = ivec3(floor((bmin - vp.volMin) * vp.invVoxelSize));
     ivec3 cmax = ivec3(floor((bmax - vp.volMin) * vp.invVoxelSize));
     if (any(lessThan(cmax, ivec3(0))) || any(greaterThanEqual(cmin, vp.gridRes))) return;
-    cmin = clamp(cmin, ivec3(0), vp.gridRes - 1);
-    cmax = clamp(cmax, ivec3(0), vp.gridRes - 1);
+    cmin = max(cmin, pc.regionMin.xyz);
+    cmax = min(cmax, pc.regionMax.xyz);
+    if (any(greaterThan(cmin, cmax))) return;
 
-    vec4 store = vec4(radiance * albedo.a, albedo.a);
+    uvec4 add = uvec4(round(vec4(radiance * albedo.a, albedo.a) * ACCUM_SCALE));
     for (int z = cmin.z; z <= cmax.z; ++z) {
         for (int y = cmin.y; y <= cmax.y; ++y) {
             for (int x = cmin.x; x <= cmax.x; ++x) {
-                ivec3 c = ivec3(x, y, z);
-                vec4 prev = imageLoad(voxelVolume, c);
-                if (store.a >= prev.a) {
-                    imageStore(voxelVolume, c, store);
-                }
+                uint a = (uint(z) * uint(vp.gridRes.y) + uint(y)) * uint(vp.gridRes.x) + uint(x);
+                uint base = a * ACCUM_STRIDE;
+                atomicAdd(accum[base], add.x);
+                atomicAdd(accum[base + 1u], add.y);
+                atomicAdd(accum[base + 2u], add.z);
+                atomicAdd(accum[base + 3u], add.w);
+                atomicAdd(accum[base + 4u], 1u);
             }
         }
     }

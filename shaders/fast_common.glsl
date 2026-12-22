@@ -11,7 +11,7 @@ vec3 unpackRGB9E5(uint c) {
 #define PI 3.14159265359
 const float EPS = 1e-8;
 const float LARGE = 1e30;
-#define MAX_HITS 64
+#define MAX_LAYERS 64
 
 struct GPUMaterial {
     uint chromaticity;   // RGB9E5
@@ -65,6 +65,10 @@ layout(binding = 3) uniform CameraData {
     int tileOffsetX;
     int tileOffsetY;
     int emissiveCount;
+    int targetSamples;
+    int sellWidth;
+    int sellSecondary;
+    int fogVolumeCount;
 } cam;
 
 layout(std430, binding = 5) readonly buffer LightBuffer { uint emissiveIndices[]; };
@@ -139,14 +143,14 @@ struct HitData {
 int budgetFromAlpha(float a) {
     if (a >= 0.999) return 1;
     int b = int(ceil(1.0 / max(a, EPS)));
-    return clamp(b, 1, MAX_HITS);
+    return clamp(b, 1, MAX_LAYERS);
 }
 
 
 GPURenderData brickHitPoint(BrickHit h) {
     GPURenderData p;
     p.position = brickCellCenter(h.brick, h.cell, h.level);
-    p.size = brickLevelCell(h.level);
+    p.size = brickLevelCell(h.brick, h.level);
     p.color = palette[h.pal].colorRGBA8;
     p.materialIdx = palette[h.pal].renderMatIdx;
     p.objectId = int(h.objectId);
@@ -171,44 +175,26 @@ bool nearestVoxel(Ray ray, out HitData hit) {
     return true;
 }
 
-// Insert every occupied voxel with tFirst < t < maxT into hits[1..budget), sorted by t.
-// hits[0] must already hold the nearest hit. Returns the new hit count.
-int collectBrickHits(Ray ray, float tFirst, float maxT, int skipObjId, int budget,
-                     inout HitData hits[MAX_HITS], int hitCount) {
-    rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ray.origin, 0.0, ray.dir, maxT);
-    while (rayQueryProceedEXT(rq)) {
-        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
-        uint b = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
-        if (int(bricks[b].objectId) == skipObjId) continue;
-        float tIn, tOut;
-        if (!brickBounds(b, ray.origin, ray.invDir, tIn, tOut)) continue;
-        if (hitCount >= budget && tIn >= hits[budget - 1].t) continue;
+struct LayerWalk {
+    HitData hit;
+    int index;
+    int budget;
+};
 
-        BrickDDA dda;
-        brickDDAStart(b, ray.origin, ray.dir, ray.invDir, max(tIn, 0.0), dda);
-        BrickHit h;
-        while (brickDDANext(b, dda, min(tOut, maxT), h)) {
-            if (h.t <= tFirst) continue;
-            if (hitCount >= budget && h.t >= hits[budget - 1].t) break;
-            int slot = min(hitCount, budget - 1);
-            while (slot > 1 && hits[slot - 1].t > h.t) {
-                hits[slot] = hits[slot - 1];
-                slot--;
-            }
-            hits[slot] = hitFromBrick(h);
-            if (hitCount < budget) hitCount++;
-        }
-    }
-    return hitCount;
+bool firstLayer(Ray ray, out LayerWalk w) {
+    w.index = 0;
+    w.budget = 1;
+    if (!nearestVoxel(ray, w.hit)) return false;
+    w.budget = budgetFromAlpha(unpackRGBA8(w.hit.pt.color).a);
+    return true;
 }
 
-int voxelTraverse(Ray ray, out HitData hits[MAX_HITS]) {
-    HitData first;
-    if (!nearestVoxel(ray, first)) return 0;
-
-    int budget = budgetFromAlpha(unpackRGBA8(first.pt.color).a);
-    hits[0] = first;
-    if (budget <= 1) return 1;
-    return collectBrickHits(ray, first.t, cam.maxDist, -1, budget, hits, 1);
+bool nextLayer(Ray ray, inout LayerWalk w) {
+    if (w.index + 1 >= w.budget) return false;
+    float after = max(w.hit.t, w.hit.tExit - 1e-5 * max(1.0, w.hit.tExit));
+    BrickHit h;
+    if (!brickTraceAfter(ray.origin, ray.dir, ray.invDir, after, cam.maxDist, -1, h)) return false;
+    w.hit = hitFromBrick(h);
+    w.index++;
+    return true;
 }

@@ -1,0 +1,31 @@
+#version 450
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, rgba16f) uniform writeonly image3D volume;
+layout(std430, binding = 1) buffer Accum { uint accum[]; };
+
+layout(push_constant) uniform Push {
+    ivec3 offset;
+    int resolution;
+    ivec3 size;
+    int pad1;
+} pc;
+
+const float ACCUM_SCALE = 1024.0;
+const uint ACCUM_STRIDE = 5u;
+
+void main() {
+    ivec3 local = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(local, pc.size))) return;
+    ivec3 c = pc.offset + local;
+    uint a = (uint(c.z) * uint(pc.resolution) + uint(c.y)) * uint(pc.resolution) + uint(c.x);
+    uint base = a * ACCUM_STRIDE;
+    uint count = accum[base + 4u];
+    vec4 value = vec4(0.0);
+    if (count > 0u) {
+        value = vec4(float(accum[base]), float(accum[base + 1u]), float(accum[base + 2u]), float(accum[base + 3u]))
+              / (ACCUM_SCALE * float(count));
+    }
+    imageStore(volume, c, value);
+    for (uint k = 0u; k < ACCUM_STRIDE; ++k) accum[base + k] = 0u;
+}

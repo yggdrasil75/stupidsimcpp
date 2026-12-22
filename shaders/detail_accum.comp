@@ -1,0 +1,99 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Push {
+    float prevOx, prevOy, prevOz;
+    float prevIDx, prevIDy, prevIDz;
+    float prevIRx, prevIRy, prevIRz;
+    float prevIUx, prevIUy, prevIUz;
+    float prevTanX, prevTanY;
+    float curOx, curOy, curOz;
+    float curDx, curDy, curDz;
+    float curRx, curRy, curRz;
+    float curUx, curUy, curUz;
+    float curTanX, curTanY;
+    int width;
+    int height;
+    int historyValid;
+    float maxCount;
+} pc;
+
+const int GUIDE_STRIDE = 8;
+const int HIST_STRIDE = 7;
+const float DECAY = 0.92;
+
+layout(std430, binding = 0) readonly buffer GuideBuf { float guide[]; };
+layout(std430, binding = 1) readonly buffer SlotBuf { uint slotOf[]; };
+layout(std430, binding = 2) readonly buffer PixelBuf { float pixels[]; };
+layout(std430, binding = 3) readonly buffer HistIn { float histIn[]; };
+layout(std430, binding = 4) writeonly buffer HistOut { float histOut[]; };
+
+vec3 albedoFloor(vec3 g) { return max(g, vec3(0.02)); }
+
+bool bad(vec3 v) { return any(isnan(v)) || any(isinf(v)); }
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.width || y >= pc.height) return;
+
+    int idx = y * pc.width + x;
+    int gi = idx * GUIDE_STRIDE;
+    int ho = idx * HIST_STRIDE;
+    float obj = guide[gi + 4];
+    float depth = guide[gi + 3];
+
+    vec3 hist = vec3(0.0);
+    float count = 0.0;
+    float m2 = 0.0;
+    if (obj >= 0.0 && pc.historyValid != 0) {
+        float ndcX = (2.0 * (float(x) + 0.5) / float(pc.width)  - 1.0) * pc.curTanX;
+        float ndcY = (1.0 - 2.0 * (float(y) + 0.5) / float(pc.height)) * pc.curTanY;
+        vec3 rayDir = normalize(vec3(pc.curDx, pc.curDy, pc.curDz) 
+                                + vec3(pc.curRx, pc.curRy, pc.curRz) * ndcX
+                                + vec3(pc.curUx, pc.curUy, pc.curUz) * ndcY);
+        vec3 world = vec3(pc.curOx, pc.curOy, pc.curOz) + rayDir * depth;
+        vec3 v = world - vec3(pc.prevOx, pc.prevOy, pc.prevOz);
+        float vz = dot(v, vec3(pc.prevIDx, pc.prevIDy, pc.prevIDz));
+        if (vz > 1e-6) {
+            float px = (dot(v, vec3(pc.prevIRx, pc.prevIRy, pc.prevIRz)) / vz) / max(pc.prevTanX, 1e-6);
+            float py = (dot(v, vec3(pc.prevIUx, pc.prevIUy, pc.prevIUz)) / vz) / max(pc.prevTanY, 1e-6);
+            int sx = int(floor((px + 1.0) * 0.5 * float(pc.width)));
+            int sy = int(floor((1.0 - py) * 0.5 * float(pc.height)));
+            if (sx >= 0 && sy >= 0 && sx < pc.width && sy < pc.height) {
+                int hi = (sy * pc.width + sx) * HIST_STRIDE;
+                float expect = length(v);
+                if (histIn[hi + 5] == obj && histIn[hi + 3] > 0.0
+                    && abs(histIn[hi + 4] - expect) < 0.05 * max(expect, 0.1)) {
+                    hist = vec3(histIn[hi], histIn[hi + 1], histIn[hi + 2]);
+                    count = histIn[hi + 3];
+                    m2 = histIn[hi + 6];
+                    if (bad(hist) || isnan(m2) || isinf(m2)) { hist = vec3(0.0); count = 0.0; m2 = 0.0; }
+                }
+            }
+        }
+    }
+
+    uint slot = slotOf[idx];
+    if (obj >= 0.0 && slot > 0u) {
+        uint pi = (slot - 1u) * 5u;
+        vec3 rad = vec3(pixels[pi], pixels[pi + 1u], pixels[pi + 2u]);
+        if (!bad(rad)) {
+            vec3 irr = max(rad, vec3(0.0)) / albedoFloor(vec3(guide[gi], guide[gi + 1], guide[gi + 2]));
+            count = min(pc.maxCount, count + 1.0);
+            hist = mix(hist, irr, 1.0 / count);
+            float l = dot(irr, vec3(0.2126, 0.7152, 0.0722));
+            m2 = mix(m2, l * l, 1.0 / count);
+        }
+    } else {
+        count *= DECAY;
+    }
+
+    histOut[ho]     = hist.r;
+    histOut[ho + 1] = hist.g;
+    histOut[ho + 2] = hist.b;
+    histOut[ho + 3] = obj >= 0.0 ? count : 0.0;
+    histOut[ho + 4] = depth;
+    histOut[ho + 5] = obj;
+    histOut[ho + 6] = m2;
+}

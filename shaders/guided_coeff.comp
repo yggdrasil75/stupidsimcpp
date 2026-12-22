@@ -13,6 +13,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 
 const int COEFF_STRIDE = 24;
 const int GUIDE_STRIDE = 8;   // r, g, b, depth, object id, normal xyz
+const int PATH_G_STRIDE = 8;
 
 layout(push_constant) uniform Push {
     int lowW;
@@ -25,21 +26,16 @@ layout(push_constant) uniform Push {
 layout(std430, binding = 0) readonly buffer GuideBuf { float guideData[]; };
 layout(std430, binding = 1) readonly buffer PBRBuf { float pbrData[]; };
 layout(std430, binding = 2) writeonly buffer CoeffBuf { float coeff[]; };
-
-int fullIndexAtLow(int lx, int ly) {
-    int gx = clamp(int((float(lx) + 0.5) * float(pc.fullW) / float(pc.lowW)), 0, pc.fullW - 1);
-    int gy = clamp(int((float(ly) + 0.5) * float(pc.fullH) / float(pc.lowH)), 0, pc.fullH - 1);
-    return gy * pc.fullW + gx;
-}
+layout(std430, binding = 3) readonly buffer PathGBuf { float pathG[]; };
 
 vec3 guideAtLow(int lx, int ly) {
-    int fi = fullIndexAtLow(lx, ly) * GUIDE_STRIDE;
-    return vec3(guideData[fi], guideData[fi + 1], guideData[fi + 2]);
+    int i = (ly * pc.lowW + lx) * PATH_G_STRIDE;
+    return vec3(pathG[i], pathG[i + 1], pathG[i + 2]);
 }
 
 vec3 normalAtLow(int lx, int ly) {
-    int fi = fullIndexAtLow(lx, ly) * GUIDE_STRIDE;
-    return vec3(guideData[fi + 5], guideData[fi + 6], guideData[fi + 7]);
+    int i = (ly * pc.lowW + lx) * PATH_G_STRIDE;
+    return vec3(pathG[i + 3], pathG[i + 4], pathG[i + 5]);
 }
 
 void buildFeatures(vec3 g, vec3 n, out float phi[BMFR_K]) {

@@ -24,19 +24,45 @@ struct alignas(16) GPURenderData {
     uint32_t extent = EXTENT_UNIT;
 };
 
-struct alignas(16) GPUBrickHeader {
+struct alignas(16) GPUBrick {
     int32_t bx;
     int32_t by;
     int32_t bz;
-    uint32_t objectId;
+    uint32_t object;
     uint32_t matWordOffset;
-    uint32_t occWordOffset;
-    uint32_t paletteOffset;
+    uint32_t occBounds;
+    uint32_t uniformPal;
     uint32_t voxelCount;
-    float originX;          // object lattice origin; brick min = origin + key * 8 * voxelSize
+};
+
+struct GPUObjectHeader {
+    float originX;
     float originY;
     float originZ;
-    uint32_t pad;
+    float voxelSize;
+    uint32_t objectId;
+    uint32_t paletteOffset;
+};
+
+///@property Palette codes (GPUBrickHeader::occBounds bits 18-20): bits per occupied cell 0, 1, 2, 4, 8
+static constexpr uint32_t BRICK_PAL_SHIFT = 18;
+inline uint32_t brickPaletteBits(uint32_t code) { return code == 0 ? 0u : (1u << (code - 1)); }
+inline uint32_t brickPaletteWords(uint32_t code) { 
+    return code == 0 ? 0u : std::max(1u, (1u << brickPaletteBits(code)) / 4u);
+}
+inline uint32_t brickFarLevelOf(const GPUBrick& h) { return h.object >> 24; }
+
+static constexpr float BRICK_REGION_SIZE = 32.0f;
+static constexpr uint32_t BRICK_FAR_LEVELS = 3;
+
+struct BrickRegion {
+    float lo[3] = {0.0f, 0.0f, 0.0f};
+    float hi[3] = {0.0f, 0.0f, 0.0f};
+    float brickSize = 0.0f;
+    bool dynamic = false;
+    uint64_t fullBytes = 0;
+    uint32_t first[BRICK_FAR_LEVELS + 1] = {};
+    uint32_t count[BRICK_FAR_LEVELS + 1] = {};
 };
 
 struct alignas(16) GPUPaletteEntry {
@@ -57,16 +83,28 @@ struct GPUAabb {
 
 struct BrickGPUData {
     float voxelSize = 0.0f;
-    std::vector<GPUBrickHeader> headers;
+    std::vector<GPUBrick> bricks;
+    std::vector<GPUObjectHeader> objectHeaders;
+    ///@property objectId -> index of its GPUObjectHeader
+    std::unordered_map<int, uint32_t> objectHeaderIndex;
+    ///@property Per brick: words of palette data it uses and words its slot holds (an edit that
+    ///       needs more moves the brick's data to the end of matWords)
+    std::vector<uint32_t> matSize;
+    std::vector<uint32_t> matCapacity;
+    std::vector<uint32_t> matSlot;
     std::vector<uint32_t> matWords;
     std::vector<uint32_t> occWords;
     std::vector<GPUPaletteEntry> palette;
     std::vector<GPUAabb> aabbs;
-    ///@brief objectId -> (first header index, brick count)
-    std::unordered_map<int, std::pair<uint32_t, uint32_t>> objectBrickRange;
+    std::vector<BrickRegion> regions;
+    ///@property objectId -> index in bricks of each of its bricks (by index in the object's brick list)
+    std::unordered_map<int, std::vector<uint32_t>> objectBricks;
+    ///@property For each region, the (object, brick index) of its bricks, in the order of bricks
+    std::vector<std::vector<std::pair<int, uint32_t>>> regionBricks;
 
     size_t bytes() const {
-        return headers.size() * sizeof(GPUBrickHeader)
+        return bricks.size() * sizeof(GPUBrick)
+             + objectHeaders.size() * sizeof(GPUObjectHeader)
              + matWords.size() * sizeof(uint32_t)
              + occWords.size() * sizeof(uint32_t)
              + palette.size() * sizeof(GPUPaletteEntry)
@@ -74,20 +112,16 @@ struct BrickGPUData {
     }
 };
 
-///@brief Writes one brick's GPU words: voxel palette bytes and occupancy, then the coarse levels
-///@param b The brick
-///@param matOut BRICK_MAT_STRIDE words of palette bytes
+///@brief Writes a brick's occupancy words (level 0, then the coarse levels) and works out each
+///       occupied coarse cell's palette entry (the one most of its voxels use)
 ///@param occOut BRICK_OCC_STRIDE words of occupancy bits
-inline void brickWriteWords(const Brick& b, uint32_t* matOut, uint32_t* occOut) {
-    std::memset(matOut, 0, BRICK_MAT_STRIDE * sizeof(uint32_t));
+///@param coarse Receives the palette entry of every coarse cell, at BRICK_LOD_BYTE_BASE[level] - 512 + cell
+inline void brickWriteOcc(const Brick& b, uint32_t* occOut, uint8_t coarse[73]) {
     std::memset(occOut, 0, BRICK_OCC_STRIDE * sizeof(uint32_t));
-    std::memcpy(matOut, b.mat.data(), BRICK_VOXELS);
     for (uint32_t w = 0; w < BRICK_OCC_WORDS; ++w) {
         occOut[w * 2] = static_cast<uint32_t>(b.occ[w] & 0xFFFFFFFFull);
         occOut[w * 2 + 1] = static_cast<uint32_t>(b.occ[w] >> 32);
     }
-
-    uint8_t* bytes = reinterpret_cast<uint8_t*>(matOut);
     uint32_t& occL1lo = occOut[BRICK_OCC_WORDS * 2];
     uint32_t& occL1hi = occOut[BRICK_OCC_WORDS * 2 + 1];
     uint32_t& occL23 = occOut[BRICK_OCC_WORDS * 2 + 2];   // bits 0..7 level 2, bit 8 level 3
@@ -107,9 +141,9 @@ inline void brickWriteWords(const Brick& b, uint32_t* matOut, uint32_t* occOut) 
                 const uint8_t p = b.matAt(x, y, z);
                 if (++counts[p] > bestCount) { bestCount = counts[p]; best = p; }
             }
-            if (bestCount == 0) continue;
             const uint32_t cell = uint32_t(cx + cy * dim + cz * dim * dim);
-            bytes[BRICK_LOD_BYTE_BASE[level] + cell] = best;
+            coarse[BRICK_LOD_BYTE_BASE[level] - BRICK_VOXELS + cell] = best;
+            if (bestCount == 0) continue;
             if (level == 1) (cell < 32 ? occL1lo : occL1hi) |= 1u << (cell & 31);
             else if (level == 2) occL23 |= 1u << cell;
             else occL23 |= 1u << 8;
@@ -117,73 +151,430 @@ inline void brickWriteWords(const Brick& b, uint32_t* matOut, uint32_t* occOut) 
     }
 }
 
-inline BrickGPUData brickFlatten(const BrickWorld& world) {
+///@brief Encodes a brick's palette data: the palette entry of each occupied cell (level 0 in cell
+///       order, then the occupied coarse cells level by level), as indices into a small palette
+///       of the entries the brick uses, at 1, 2, 4 or 8 bits each; nothing when it uses one entry.
+///       Layout: the brick palette (one byte per entry, brickPaletteWords words), then the indices, packed
+///       from the low bits of each word. A cell's index sits at its rank among occupied cells
+///@param occ The brick's occupancy words (brickWriteOcc)
+///@param coarse The coarse cells' entries (brickWriteOcc)
+///@param words Receives the data
+///@param single Receives the one entry it uses when the code is 0
+///@return The palette code (bits per index: 0, 1, 2, 4, 8 for codes 0..4)
+inline uint32_t brickEncodePalette(const Brick& b, const uint32_t* occ, const uint8_t coarse[73],
+                                   std::vector<uint32_t>& words, uint32_t& single) {
+    words.clear();
+    uint8_t cells[BRICK_VOXELS + 73];
+    uint32_t n = 0;
+    for (int i = 0; i < BRICK_VOXELS; ++i)
+        if ((occ[i >> 5] >> (i & 31)) & 1u) cells[n++] = b.mat[i];
+    for (uint32_t level = 1; level <= BRICK_LOD_LEVELS; ++level) {
+        const uint32_t dim = BRICK_DIM >> level;
+        for (uint32_t c = 0; c < dim * dim * dim; ++c) {
+            bool occupied;
+            if (level == 1) occupied = (occ[BRICK_OCC_WORDS * 2 + (c >> 5)] >> (c & 31)) & 1u;
+            else if (level == 2) occupied = (occ[BRICK_OCC_WORDS * 2 + 2] >> c) & 1u;
+            else occupied = (occ[BRICK_OCC_WORDS * 2 + 2] >> 8) & 1u;
+            if (occupied) cells[n++] = coarse[BRICK_LOD_BYTE_BASE[level] - BRICK_VOXELS + c];
+        }
+    }
+    int16_t local[256];
+    std::fill(local, local + 256, int16_t(-1));
+    uint8_t used[256];
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (local[cells[i]] >= 0) continue;
+        local[cells[i]] = int16_t(k);
+        used[k++] = cells[i];
+    }
+    single = k ? used[0] : 0u;
+    if (k <= 1) return 0;
+    const uint32_t code = k <= 2 ? 1u : (k <= 4 ? 2u : (k <= 16 ? 3u : 4u));
+    const uint32_t bits = brickPaletteBits(code);
+    const uint32_t paletteWords = brickPaletteWords(code);
+    words.assign(paletteWords + (n * bits + 31) / 32, 0u);
+    for (uint32_t i = 0; i < k; ++i) words[i >> 2] |= uint32_t(used[i]) << ((i & 3) * 8);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t bit = i * bits;
+        words[paletteWords + (bit >> 5)] |= uint32_t(local[cells[i]]) << (bit & 31);
+    }
+    return code;
+}
+
+///@brief A brick's occupied box for a lattice with the given origin and pitch
+///@param box Receives the world-space box of the occupied cells
+///@return lo xyz in bits 0-8, hi - 1 xyz in bits 9-17 (3 bits each)
+inline uint32_t brickOccupiedBoxAt(const Vec3& origin, float pitch, const Brick& b, GPUAabb& box) {
+    int lo[3], hi[3];
+    b.occupiedBounds(lo, hi);
+    const Vec3 base = origin + Vec3(float(b.key.x), float(b.key.y), float(b.key.z)) * (pitch * BRICK_DIM);
+    box = GPUAabb{base.x() + lo[0] * pitch, base.y() + lo[1] * pitch, base.z() + lo[2] * pitch,
+                  base.x() + hi[0] * pitch, base.y() + hi[1] * pitch, base.z() + hi[2] * pitch};
+    return uint32_t(lo[0]) | (uint32_t(lo[1]) << 3) | (uint32_t(lo[2]) << 6)
+         | (uint32_t(hi[0] - 1) << 9) | (uint32_t(hi[1] - 1) << 12) | (uint32_t(hi[2] - 1) << 15);
+}
+
+///@brief A brick's occupied box: its packed cell bounds for the header, and its world box for the BLAS
+inline uint32_t brickOccupiedBox(const BrickObject& obj, const Brick& b, GPUAabb& box) {
+    return brickOccupiedBoxAt(obj.origin, obj.voxelSize, b, box);
+}
+
+///@brief Whether a brick's occupied box is solid and of one stuff: every cell of the box occupied,
+///       all by palette entries of one render material and alpha (colour may vary). Rays cross
+///       such a box in one step (water up to its surface, a grass blade's column, a full brick)
+///@return 1 + one of its palette entries (local to the object), or 0
+inline uint32_t brickUniformPalette(const BrickObject& obj, const Brick& b) {
+    if (b.count == 0) return 0;
+    int lo[3], hi[3];
+    b.occupiedBounds(lo, hi);
+    if (b.count != uint32_t((hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]))) return 0;
+    const int firstCell = Brick::idx(lo[0], lo[1], lo[2]);
+    const uint8_t firstPal = b.mat[firstCell];
+    const PaletteEntry& first = obj.palette[firstPal];
+    for (int i = 0; i < BRICK_VOXELS; ++i) {
+        if (!((b.occ[i >> 6] >> (i & 63)) & 1ull) || b.mat[i] == firstPal) continue;
+        const PaletteEntry& p = obj.palette[b.mat[i]];
+        if (p.renderMatIdx != first.renderMatIdx || (p.colorRGBA8 >> 24) != (first.colorRGBA8 >> 24)) return 0;
+    }
+    return 1u + firstPal;
+}
+
+///@brief Whether box a contains box b
+inline bool brickBoxContains(const GPUAabb& a, const GPUAabb& b) {
+    return b.minX >= a.minX && b.minY >= a.minY && b.minZ >= a.minZ
+        && b.maxX <= a.maxX && b.maxY <= a.maxY && b.maxZ <= a.maxZ;
+}
+
+///@brief floor(a / b) for b > 0
+inline int32_t brickFloorDiv(int32_t a, int32_t b) {
+    return a >= 0 ? a / b : -((-a + b - 1) / b);
+}
+
+///@brief The palette entry most of a brick's voxels use (BRICK_EMPTY for an empty brick)
+inline uint8_t brickMajorityPalette(const Brick& b) {
+    uint32_t counts[256] = {};
+    uint8_t best = BRICK_EMPTY;
+    uint32_t bestCount = 0;
+    for (int i = 0; i < BRICK_VOXELS; ++i) {
+        if (!((b.occ[i >> 6] >> (i & 63)) & 1ull)) continue;
+        if (++counts[b.mat[i]] > bestCount) {
+            bestCount = counts[b.mat[i]];
+            best = b.mat[i];
+        }
+    }
+    return best;
+}
+
+///@brief The far bricks of some of one object's bricks at far level `level`: a far brick covers
+///       8^level cubed bricks, each of its cells 8^(level-1) cubed of them. A cell is occupied when
+///       any brick under it holds a voxel and shows the palette entry most of their voxels use
+///@param bricks The object's bricks
+///@param members Indices into bricks of the ones to cover
+///@param majority Each brick's majority palette entry (brickMajorityPalette), by index
+///@param out Receives the far bricks, keyed in the far level's own lattice
+inline void brickBuildFar(const std::vector<Brick>& bricks, const std::vector<uint32_t>& members,
+                          const std::vector<uint8_t>& majority, uint32_t level, std::vector<Brick>& out) {
+    out.clear();
+    int32_t cellSpan = 1;
+    for (uint32_t i = 1; i < level; ++i) cellSpan *= BRICK_DIM;
+    const int32_t span = cellSpan * BRICK_DIM;
+    std::unordered_map<BrickKey, uint32_t, BrickKeyHash> index;
+    // per far brick and cell: votes of palette entries, weighted by voxel count
+    std::vector<std::unordered_map<uint32_t, uint32_t>> votes;
+    for (uint32_t m : members) {
+        const Brick& c = bricks[m];
+        if (c.count == 0) continue;
+        const BrickKey fk{brickFloorDiv(c.key.x, span), brickFloorDiv(c.key.y, span), brickFloorDiv(c.key.z, span)};
+        std::unordered_map<BrickKey, uint32_t, BrickKeyHash>::iterator it = index.find(fk);
+        if (it == index.end()) {
+            it = index.emplace(fk, uint32_t(out.size())).first;
+            out.emplace_back();
+            out.back().key = fk;
+            votes.emplace_back();
+        }
+        const int cx = brickFloorDiv(c.key.x, cellSpan) - fk.x * BRICK_DIM;
+        const int cy = brickFloorDiv(c.key.y, cellSpan) - fk.y * BRICK_DIM;
+        const int cz = brickFloorDiv(c.key.z, cellSpan) - fk.z * BRICK_DIM;
+        const uint32_t cell = uint32_t(Brick::idx(cx, cy, cz));
+        votes[it->second][cell * 256u + majority[m]] += c.count;
+    }
+    for (size_t f = 0; f < out.size(); ++f) {
+        Brick& fb = out[f];
+        uint32_t bestCount[BRICK_VOXELS] = {};
+        for (std::unordered_map<uint32_t, uint32_t>::const_iterator v = votes[f].begin(); v != votes[f].end(); ++v) {
+            const uint32_t cell = v->first >> 8;
+            if (v->second <= bestCount[cell]) continue;
+            bestCount[cell] = v->second;
+            fb.mat[cell] = uint8_t(v->first & 0xFFu);
+        }
+        fb.count = 0;
+        for (int i = 0; i < BRICK_VOXELS; ++i) {
+            if (bestCount[i] == 0) continue;
+            fb.occ[i >> 6] |= 1ull << (i & 63);
+            ++fb.count;
+        }
+        fb.dirty = false;
+    }
+}
+
+///@brief The GPUObjectHeader index of an object, adding its header the first time
+inline uint32_t brickObjectHeader(BrickGPUData& g, const BrickObject& obj, uint32_t paletteOffset) {
+    std::unordered_map<int, uint32_t>::const_iterator it = g.objectHeaderIndex.find(obj.objectId);
+    if (it != g.objectHeaderIndex.end()) return it->second;
+    const uint32_t idx = static_cast<uint32_t>(g.objectHeaders.size());
+    g.objectHeaders.push_back(GPUObjectHeader{obj.origin.x(), obj.origin.y(), obj.origin.z(), obj.voxelSize,
+                                       static_cast<uint32_t>(obj.objectId), paletteOffset});
+    g.objectHeaderIndex.emplace(obj.objectId, idx);
+    return idx;
+}
+
+///@brief Writes brick b's occupancy, palette data, box and header fields into header slot hi. The
+///       palette data goes into the slot's words if it fits, otherwise to the end of matWords
+///@param box Receives the brick's occupied box
+inline void brickWriteSlot(BrickGPUData& g, uint32_t hi, const BrickObject& obj, const Brick& b, float pitch,
+                           GPUAabb& box, std::vector<uint32_t>& scratch) {
+    GPUBrick& h = g.bricks[hi];
+    uint8_t coarse[73];
+    uint32_t* occ = &g.occWords[size_t(hi) * BRICK_OCC_STRIDE];
+    brickWriteOcc(b, occ, coarse);
+    uint32_t single = 0;
+    const uint32_t code = brickEncodePalette(b, occ, coarse, scratch, single);
+    const uint32_t size = static_cast<uint32_t>(scratch.size());
+    if (code == 0) {
+        h.matWordOffset = single;
+    } else {
+        if (size > g.matCapacity[hi]) {
+            g.matCapacity[hi] = size;
+            g.matSlot[hi] = static_cast<uint32_t>(g.matWords.size());
+            g.matWords.resize(g.matWords.size() + size);
+        }
+        h.matWordOffset = g.matSlot[hi];
+        std::memcpy(&g.matWords[h.matWordOffset], scratch.data(), size * sizeof(uint32_t));
+    }
+    g.matSize[hi] = size;
+    h.voxelCount = b.count;
+    h.occBounds = brickOccupiedBoxAt(obj.origin, pitch, b, box) | (code << BRICK_PAL_SHIFT);
+    h.uniformPal = brickUniformPalette(obj, b);
+}
+
+///@brief Words of palette data a brick can need: 255 palette bytes and 8 bits for each of its
+///       512 voxels and 73 coarse cells
+static constexpr uint32_t BRICK_MAT_MAX_WORDS = 256 / 4 + ((BRICK_VOXELS + 73) * 8 + 31) / 32;
+
+///@brief Gives header slot hi room for `words` words of palette data (moving it to the end of
+///       matWords if its slot is smaller), so later rewrites of it never move it
+inline void brickReserveSlot(BrickGPUData& g, size_t hi, uint32_t words) {
+    if (g.matCapacity[hi] >= words) return;
+    const uint32_t slot = static_cast<uint32_t>(g.matWords.size());
+    g.matWords.resize(g.matWords.size() + words, 0u);
+    if (g.matSize[hi] > 0) {
+        std::memmove(&g.matWords[slot], &g.matWords[g.matSlot[hi]], g.matSize[hi] * sizeof(uint32_t));
+        g.bricks[hi].matWordOffset = slot;
+    }
+    g.matSlot[hi] = slot;
+    g.matCapacity[hi] = words;
+}
+
+///@brief One GPUBrick (and box and GPU words) for a brick of object obj on a lattice of `pitch`
+inline void brickEmit(BrickGPUData& g, const BrickObject& obj, const Brick& b, float pitch,
+                            uint32_t paletteOffset, uint32_t farLevel, std::vector<uint32_t>& scratch) {
+    const uint32_t i = static_cast<uint32_t>(g.bricks.size());
+    GPUBrick h{};
+    h.bx = b.key.x;
+    h.by = b.key.y;
+    h.bz = b.key.z;
+    h.object = brickObjectHeader(g, obj, paletteOffset) | (farLevel << 24);
+    g.bricks.push_back(h);
+    g.matSize.push_back(0u);
+    g.matCapacity.push_back(0u);
+    g.matSlot.push_back(0u);
+    g.occWords.resize(g.occWords.size() + BRICK_OCC_STRIDE);
+    GPUAabb box;
+    brickWriteSlot(g, i, obj, b, pitch, box, scratch);
+    g.aabbs.push_back(box);
+}
+
+///@brief Writes region r's far bricks, level by level, after its bricks (appending headers)
+inline void brickEmitRegionFar(BrickGPUData& g, const BrickWorld& world, BrickRegion& reg,
+                               const std::vector<std::pair<int, uint32_t>>& members,
+                               const std::unordered_map<int, uint32_t>& paletteOffsets) {
+    // the region's bricks, object by object
+    std::map<int, std::vector<uint32_t>> byObject;
+    for (const std::pair<int, uint32_t>& m : members) byObject[m.first].push_back(m.second);
+    std::vector<Brick> far;
+    std::vector<uint32_t> scratch;
+    for (uint32_t level = 1; level <= BRICK_FAR_LEVELS; ++level) {
+        reg.first[level] = static_cast<uint32_t>(g.bricks.size());
+        for (std::map<int, std::vector<uint32_t>>::const_iterator o = byObject.begin(); o != byObject.end(); ++o) {
+            const BrickObject& obj = world.objects.at(o->first);
+            std::vector<uint8_t> majority(obj.bricks.size(), BRICK_EMPTY);
+            for (uint32_t m : o->second) majority[m] = brickMajorityPalette(obj.bricks[m]);
+            brickBuildFar(obj.bricks, o->second, majority, level, far);
+            float pitch = obj.voxelSize;
+            for (uint32_t k = 0; k < level; ++k) pitch *= float(BRICK_DIM);
+            for (const Brick& fb : far) brickEmit(g, obj, fb, pitch, paletteOffsets.at(o->first), level, scratch);
+        }
+        reg.count[level] = static_cast<uint32_t>(g.bricks.size()) - reg.first[level];
+    }
+}
+
+///@brief Lays the brick world out for the GPU, region by region: each region's bricks, then its
+///       far bricks level by level (BrickRegion). Bricks of moving objects form one region that is
+///       always drawn in full detail
+///@param dynamicObjects Objects that move (their bricks change place every frame)
+inline BrickGPUData brickFlatten(const BrickWorld& world, const std::unordered_set<int>& dynamicObjects) {
     BrickGPUData g;
     g.voxelSize = world.voxelSize;
     const size_t brickCount = world.totalBricks();
-    g.headers.reserve(brickCount);
-    g.aabbs.reserve(brickCount);
-    g.matWords.resize(brickCount * BRICK_MAT_STRIDE);
-    g.occWords.resize(brickCount * BRICK_OCC_STRIDE);
+    g.bricks.reserve(brickCount + brickCount / 8);
+    g.aabbs.reserve(brickCount + brickCount / 8);
+    g.occWords.reserve((brickCount + brickCount / 8) * BRICK_OCC_STRIDE);
+    std::vector<uint32_t> scratch;
 
     std::vector<int> ids;
     ids.reserve(world.objects.size());
     for (const auto& kv : world.objects) ids.push_back(kv.first);
     std::sort(ids.begin(), ids.end());
 
+    // palettes, and each brick's region (by its centre)
+    std::unordered_map<int, uint32_t> paletteOffsets;
+    std::map<std::array<int32_t, 3>, std::vector<std::pair<int, uint32_t>>> byRegion;
+    std::vector<std::pair<int, uint32_t>> dynamicBricks;
     for (int id : ids) {
         const BrickObject& obj = world.objects.at(id);
-        uint32_t palOff = static_cast<uint32_t>(g.palette.size());
+        paletteOffsets[id] = static_cast<uint32_t>(g.palette.size());
         for (const PaletteEntry& p : obj.palette) {
             g.palette.push_back(GPUPaletteEntry{p.colorRGBA8, p.renderMatIdx, p.physMatIdx, p.flags});
         }
-
-        uint32_t first = static_cast<uint32_t>(g.headers.size());
-        for (const Brick& b : obj.bricks) {
-            uint32_t i = static_cast<uint32_t>(g.headers.size());
-            GPUBrickHeader h;
-            h.bx = b.key.x;
-            h.by = b.key.y;
-            h.bz = b.key.z;
-            h.objectId = static_cast<uint32_t>(obj.objectId);
-            h.matWordOffset = i * BRICK_MAT_STRIDE;
-            h.occWordOffset = i * BRICK_OCC_STRIDE;
-            h.paletteOffset = palOff;
-            h.voxelCount = b.count;
-            h.originX = obj.origin.x();
-            h.originY = obj.origin.y();
-            h.originZ = obj.origin.z();
-            h.pad = 0;
-            g.headers.push_back(h);
-            brickWriteWords(b, &g.matWords[h.matWordOffset], &g.occWords[h.occWordOffset]);
-
-            Vec3 lo = obj.brickMin(b.key);
-            Vec3 hi = obj.brickMax(b.key);
-            g.aabbs.push_back(GPUAabb{lo.x(), lo.y(), lo.z(), hi.x(), hi.y(), hi.z()});
+        g.objectBricks[id].assign(obj.bricks.size(), UINT32_MAX);
+        const bool dynamic = dynamicObjects.count(id) != 0;
+        const float half = obj.voxelSize * BRICK_DIM * 0.5f;
+        for (uint32_t i = 0; i < obj.bricks.size(); ++i) {
+            if (dynamic) {
+                dynamicBricks.push_back({id, i});
+                continue;
+            }
+            const Vec3 c = obj.brickMin(obj.bricks[i].key) + Vec3::Constant(half);
+            const std::array<int32_t, 3> rk = {int32_t(std::floor(c.x() / BRICK_REGION_SIZE)),
+                                               int32_t(std::floor(c.y() / BRICK_REGION_SIZE)),
+                                               int32_t(std::floor(c.z() / BRICK_REGION_SIZE))};
+            byRegion[rk].push_back({id, i});
         }
-        g.objectBrickRange[id] = {first, static_cast<uint32_t>(obj.bricks.size())};
+    }
+    if (!dynamicBricks.empty()) byRegion[{INT32_MAX, INT32_MAX, INT32_MAX}] = dynamicBricks;
+
+    for (std::map<std::array<int32_t, 3>, std::vector<std::pair<int, uint32_t>>>::const_iterator r = byRegion.begin();
+         r != byRegion.end(); ++r) {
+        BrickRegion reg;
+        reg.dynamic = r->first[0] == INT32_MAX;
+        reg.first[0] = static_cast<uint32_t>(g.bricks.size());
+        reg.lo[0] = reg.lo[1] = reg.lo[2] = std::numeric_limits<float>::max();
+        reg.hi[0] = reg.hi[1] = reg.hi[2] = std::numeric_limits<float>::lowest();
+        for (const std::pair<int, uint32_t>& m : r->second) {
+            const BrickObject& obj = world.objects.at(m.first);
+            g.objectBricks[m.first][m.second] = static_cast<uint32_t>(g.bricks.size());
+            brickEmit(g, obj, obj.bricks[m.second], obj.voxelSize, paletteOffsets[m.first], 0, scratch);
+            if (reg.dynamic) brickReserveSlot(g, g.bricks.size() - 1, BRICK_MAT_MAX_WORDS);   // rewritten every frame
+            const GPUAabb& a = g.aabbs.back();
+            reg.lo[0] = std::min(reg.lo[0], a.minX); reg.hi[0] = std::max(reg.hi[0], a.maxX);
+            reg.lo[1] = std::min(reg.lo[1], a.minY); reg.hi[1] = std::max(reg.hi[1], a.maxY);
+            reg.lo[2] = std::min(reg.lo[2], a.minZ); reg.hi[2] = std::max(reg.hi[2], a.maxZ);
+            reg.brickSize = std::max(reg.brickSize, obj.voxelSize * BRICK_DIM);
+        }
+        reg.count[0] = static_cast<uint32_t>(g.bricks.size()) - reg.first[0];
+        for (uint32_t i = reg.first[0]; i < reg.first[0] + reg.count[0]; ++i)
+            reg.fullBytes += sizeof(GPUBrick) + BRICK_OCC_STRIDE * sizeof(uint32_t) + sizeof(GPUAabb)
+                           + uint64_t(g.matCapacity[i]) * sizeof(uint32_t);
+        if (!reg.dynamic) brickEmitRegionFar(g, world, reg, r->second, paletteOffsets);
+        g.regions.push_back(reg);
+        g.regionBricks.push_back(r->second);
     }
     return g;
 }
 
-///@brief Re-flatten only dirty bricks into an existing BrickGPUData (brick set must be unchanged).
-///@return Header indices that were rewritten, for a partial upload.
-inline std::vector<uint32_t> brickFlattenDirty(BrickWorld& world, BrickGPUData& g) {
+///@brief Refreshes the GPU copy of the bricks that changed (and the far bricks of their regions)
+///@param boxGrew Set when a brick's occupied box outgrew the box its BLAS was built with
+///@param farChanged Set when a region's far bricks no longer fit their slots (a new far brick):
+///       the layout has to be built again
+///@param vacated If given, receives the old box of every brick whose box was replaced (a moving
+///       object left it), so the radiance volume can clear what it left behind
+inline std::vector<uint32_t> brickFlattenDirty(BrickWorld& world, BrickGPUData& g, bool& boxGrew, bool& farChanged,
+                                               std::vector<GPUAabb>* vacated = nullptr) {
     std::vector<uint32_t> touched;
+    boxGrew = false;
+    farChanged = false;
+    std::unordered_set<uint32_t> regionsTouched;
+    std::vector<uint32_t> regionOfBrick;   // filled lazily, only if a static brick changed
+    std::vector<uint32_t> scratch;
     for (auto& kv : world.objects) {
-        auto rit = g.objectBrickRange.find(kv.first);
-        if (rit == g.objectBrickRange.end()) continue;
+        auto rit = g.objectBricks.find(kv.first);
+        if (rit == g.objectBricks.end()) continue;
         BrickObject& obj = kv.second;
-        const uint32_t first = rit->second.first;
-        const uint32_t count = std::min<uint32_t>(rit->second.second, static_cast<uint32_t>(obj.bricks.size()));
+        if (!obj.dirty) continue;
+        obj.dirty = false;
+        std::unordered_map<int, uint32_t>::const_iterator oi = g.objectHeaderIndex.find(kv.first);
+        if (oi != g.objectHeaderIndex.end()) {   // a moving object's lattice follows it
+            g.objectHeaders[oi->second].originX = obj.origin.x();
+            g.objectHeaders[oi->second].originY = obj.origin.y();
+            g.objectHeaders[oi->second].originZ = obj.origin.z();
+        }
+        const uint32_t count = std::min<uint32_t>(uint32_t(rit->second.size()), static_cast<uint32_t>(obj.bricks.size()));
         for (uint32_t i = 0; i < count; ++i) {
             Brick& b = obj.bricks[i];
             if (!b.dirty) continue;
-            GPUBrickHeader& h = g.headers[first + i];
-            h.voxelCount = b.count;
-            brickWriteWords(b, &g.matWords[h.matWordOffset], &g.occWords[h.occWordOffset]);
+            const uint32_t hi = rit->second[i];
+            if (hi == UINT32_MAX) continue;
+            GPUAabb box;
+            brickWriteSlot(g, hi, obj, b, obj.voxelSize, box, scratch);
+            if (!brickBoxContains(g.aabbs[hi], box)) {
+                boxGrew = true;
+                if (vacated) vacated->push_back(g.aabbs[hi]);
+                g.aabbs[hi] = box;
+            }
             b.dirty = false;
-            touched.push_back(first + i);
+            touched.push_back(hi);
+            if (regionOfBrick.empty()) {
+                regionOfBrick.assign(g.bricks.size(), UINT32_MAX);
+                for (uint32_t r = 0; r < g.regions.size(); ++r)
+                    for (uint32_t k = 0; k < g.regions[r].count[0]; ++k) regionOfBrick[g.regions[r].first[0] + k] = r;
+            }
+            if (regionOfBrick[hi] != UINT32_MAX && !g.regions[regionOfBrick[hi]].dynamic) regionsTouched.insert(regionOfBrick[hi]);
+        }
+    }
+    // the far bricks of the regions that changed: rebuilt into their slots
+    std::vector<Brick> far;
+    for (uint32_t r : regionsTouched) {
+        const BrickRegion& reg = g.regions[r];
+        std::map<int, std::vector<uint32_t>> byObject;
+        for (const std::pair<int, uint32_t>& m : g.regionBricks[r]) byObject[m.first].push_back(m.second);
+        for (uint32_t level = 1; level <= BRICK_FAR_LEVELS && !farChanged; ++level) {
+            uint32_t slot = reg.first[level];
+            for (std::map<int, std::vector<uint32_t>>::const_iterator o = byObject.begin(); o != byObject.end(); ++o) {
+                const BrickObject& obj = world.objects.at(o->first);
+                const uint32_t record = g.objectHeaderIndex.at(o->first);
+                std::vector<uint8_t> majority(obj.bricks.size(), BRICK_EMPTY);
+                for (uint32_t m : o->second) majority[m] = brickMajorityPalette(obj.bricks[m]);
+                brickBuildFar(obj.bricks, o->second, majority, level, far);
+                float pitch = obj.voxelSize;
+                for (uint32_t k = 0; k < level; ++k) pitch *= float(BRICK_DIM);
+                for (const Brick& fb : far) {
+                    if (slot >= reg.first[level] + reg.count[level] || (g.bricks[slot].object & 0xFFFFFFu) != record
+                        || g.bricks[slot].bx != fb.key.x || g.bricks[slot].by != fb.key.y || g.bricks[slot].bz != fb.key.z) {
+                        farChanged = true;
+                        break;
+                    }
+                    GPUAabb box;
+                    brickWriteSlot(g, slot, obj, fb, pitch, box, scratch);
+                    if (!brickBoxContains(g.aabbs[slot], box)) {
+                        boxGrew = true;
+                        g.aabbs[slot] = box;
+                    }
+                    touched.push_back(slot);
+                    ++slot;
+                }
+                if (farChanged) break;
+            }
+            if (slot != reg.first[level] + reg.count[level]) farChanged = true;   // a far brick went empty
         }
     }
     return touched;
@@ -204,6 +595,8 @@ static constexpr uint32_t WF_COUNTER_SIZE = 16 * sizeof(uint32_t);
 static constexpr VkDeviceSize WF_OFF_EXTEND_ARGS = 16;
 static constexpr VkDeviceSize WF_OFF_SHADE_ARGS  = 32;
 static constexpr VkDeviceSize WF_OFF_SHADOW_ARGS = 48;
+
+static constexpr int MAX_SKY_LIGHTS = 2;   ///< lit sky bodies sampled directly; must match wf_common.glsl
 
 struct alignas(16) GPUCameraData {
     Vec3 origin = Vec3::Zero();
@@ -244,8 +637,8 @@ struct alignas(16) GPUCameraData {
     uint32_t wcCapacity;
     uint32_t wcFrame;
     int wcMaxAge;
-    int wcPad0;
-    int wcPad1;
+    int guideWidth;     ///< full-resolution guide size (0: no guide); base paths aim at its pixels
+    int guideHeight;
     Vec3 wcOrigin = Vec3::Zero();
     float wcInvCellSize;
     Vec3 ddgiOrigin = Vec3::Zero();
@@ -261,7 +654,13 @@ struct alignas(16) GPUCameraData {
     int ddgiScrollX;
     int ddgiScrollY;
     int ddgiScrollZ;
+    int skyLightCount;                                       // lit sky bodies (sun, moon)
+    int pixelListMode = 0;                                   // 1: paths come from the detail pixel list
+    int fogGridCells = 0;                                    // light grid cells over all fog volumes
+    alignas(16) float skyLightDir[MAX_SKY_LIGHTS][4] = {};   // direction, cos of the disc radius
+    alignas(16) float skyLightE[MAX_SKY_LIGHTS][4] = {};     // linear irradiance
 };
+static_assert(offsetof(GPUCameraData, skyLightDir) % 16 == 0);
 static_assert(offsetof(GPUCameraData, origin) % 16 == 0);
 static_assert(offsetof(GPUCameraData, dir) % 16 == 0);
 static_assert(offsetof(GPUCameraData, up) % 16 == 0);
@@ -273,13 +672,30 @@ static_assert(offsetof(GPUCameraData, ddgiOrigin) % 16 == 0);
 static_assert(offsetof(GPUCameraData, ddgiSpacing) % 16 == 0);
 #include "dispatchprobe.inl"
 
+///@brief One cell of the world cache (WorldCacheEntry in world_cache.glsl)
 struct alignas(16) GPUWorldCacheEntry {
     uint32_t key;
     uint32_t frame;
-    uint32_t sampleCount;
-    uint32_t pad0;
-    Vec3 irradiance;
-    float pad1;
+    uint32_t frames;
+    uint32_t sumN;
+    uint32_t sumR;
+    uint32_t sumG;
+    uint32_t sumB;
+    uint32_t pad;
+    float irradiance[4];
+};
+static_assert(sizeof(GPUWorldCacheEntry) == 48);
+
+///@brief World cache parameters (WorldCacheParams in world_cache.glsl)
+struct alignas(16) GPUWorldCacheParams {
+    float origin[3];
+    float invCellSize;
+    uint32_t capacity;
+    uint32_t frame;
+    uint32_t enabled;
+    uint32_t maxAge;
+    uint32_t touchedCapacity;
+    uint32_t pad[3];
 };
 
 struct alignas(16) GPUReservoir {
@@ -305,12 +721,40 @@ struct alignas(16) GPUFogVolume {
     Vec3 minB;
     float density;
     Vec3 maxB;
-    float pad0;
+    float anisotropy;   // Henyey-Greenstein g
     Vec3 scatter;
-    float pad1;
+    float invNoiseScale;   // 1 / wisp size; 0 = uniform
     Vec3 absorb;
-    float pad2;
+    float noiseAmount;
+    Vec3 drift;            // wisp movement per frame
+    float heightScale;     // 0 = no falloff
+    int gridDim[3];        // cells of the volume's light grid per axis
+    int gridOffset;        // its first cell in fogLightBuffer
 };
+
+///@brief A group of nearby light proxies, sampled as one light when choosing what to sample
+struct alignas(16) GPULightCluster {
+    Vec3 center;          // power-weighted centre of the members
+    float radius;         // bounding sphere around the members' boxes
+    Vec3 intensity;       // summed emitted radiance x face area (irradiance x distance^2, roughly)
+    float reach;          // distance past which its light is below the reach threshold
+    uint32_t first;       // first member in the light index list
+    uint32_t count;       // members
+    uint32_t pad0 = 0, pad1 = 0;
+};
+
+static constexpr float LIGHT_CLUSTER_RADIUS = 1.0f;     ///< proxies within this of a cluster's seed join it
+static constexpr float LIGHT_REACH_FRACTION = 0.01f;    ///< reach ends where a light gives this fraction of the sky bodies' irradiance
+static constexpr float LIGHT_REACH_FLOOR = 2e-4f;       ///< lowest reach threshold (dark scenes)
+static constexpr float LIGHT_GRID_MIN_CELL = 1.0f;      ///< light grid cells are at least this size
+static constexpr int LIGHT_GRID_MAX_AXIS = 64;          ///< most light grid cells along one axis
+static constexpr uint32_t LIGHT_GRID_CELL_CAP = 32;     ///< most clusters listed per light grid cell
+static constexpr uint32_t LIGHT_GRID_HEADER = 8;        ///< uints before the cells: origin xyz, cell size, dims xyz, unused
+
+static constexpr float FOG_GRID_CELL = 0.25f;           ///< preferred light grid cell size, world units
+static constexpr int FOG_GRID_MAX_AXIS = 128;           ///< most light grid cells along one axis of a volume
+static constexpr uint32_t FOG_GRID_MAX_CELLS = 262144;  ///< most light grid cells over all volumes
+static constexpr int FOG_GRID_VEC4S = 4;                ///< per cell: sun, moon, sky and bounced light, local light visibility
 
 struct alignas(16) VCTParams {
     Vec3 volMin;
@@ -332,9 +776,16 @@ struct VCTMipPush {
 
 struct VCTRegionPush {
     int offset[3];
-    int pad0;
+    int resolution;   ///< cells per axis (vct_resolve_region)
     int size[3];
     int pad1;
+};
+
+struct VCTVoxelizePush {
+    uint32_t listCount;
+    uint32_t pad0, pad1, pad2;
+    int regionMin[4];   ///< cells outside [regionMin, regionMax] are left alone
+    int regionMax[4];
 };
 
 static uint32_t vctMipCount(uint32_t res) {
@@ -368,7 +819,98 @@ enum class GpuMemory {
     HostCached, ///< host visible, cached when the device offers it, mapped: for reading back
 };
 
+///@property Frames in flight: each slot has its own command buffer, descriptor sets and output buffers.
+///       2 overlaps one frame's readback with the next frame's rendering; 3 leaves room for one more
+///       stage (e.g. physics on a second GPU) without stalling. Any count of 2 or more works
 static constexpr uint32_t GPU_FRAME_SLOTS = 2;
+
+///@brief Unpacks a frame packed by pack_size / pack_scan / pack_write (format in pack_common.glsl)
+///       into top-down 8-bit RGB. Tiles unpack independently, so they are spread over all cores
+///@param words Packed stream
+///@param count Words in it
+///@param rgb Receives width * height * 3 bytes
+///@return False if the stream does not have the length its tile headers give
+inline bool unpackPresentTiles(const uint32_t* words, size_t count, uint32_t width, uint32_t height, uint8_t* rgb) {
+    TIME_FUNCTION;
+    constexpr uint32_t T = 8;
+    const uint32_t tilesX = (width + T - 1) / T;
+    const uint32_t tiles = tilesX * ((height + T - 1) / T);
+    if (count < tiles) return false;
+    for (uint32_t t = 0; t < tiles; ++t) {
+        const size_t o = words[t];
+        if (o < tiles || o + 2 > count) return false;
+        const uint32_t h = words[o];
+        if (o + 2 + 2 * ((h & 15u) + ((h >> 4) & 15u) + ((h >> 8) & 15u)) > count) return false;
+    }
+    // Tiles decode in groups of L, one tile per lane: the predictor's chain runs along each tile's
+    // rows, so lanes (tiles) are independent and the inner loops vectorize across them
+    constexpr uint32_t L = 8;
+    const int64_t groups = int64_t((tiles + L - 1) / L);
+    #pragma omp parallel for schedule(static)
+    for (int64_t g = 0; g < groups; ++g) {
+        const uint32_t t0 = uint32_t(g) * L;
+        const uint32_t n = std::min(L, tiles - t0);
+        alignas(32) int32_t r[3][T * T][L] = {};
+        alignas(32) int32_t v[3][T * T][L];
+        alignas(32) int32_t corner[3][L] = {};
+        for (uint32_t k = 0; k < n; ++k) {
+            const uint32_t* w = words + words[t0 + k];
+            const uint32_t header = w[0], first = w[1];
+            const uint32_t* data = w + 2;
+            for (uint32_t c = 0; c < 3; ++c) {
+                corner[c][k] = int32_t((first >> (8 * c)) & 0xFFu);
+                // residuals: 64 values of b bits, LSB-first, read through a 64-bit window
+                const uint32_t b = (header >> (4 * c)) & 15u;
+                if (b == 0) continue;
+                const uint64_t mask = (uint64_t(1) << b) - 1;
+                for (uint32_t i = 0, pos = 0; i < T * T; ++i, pos += b) {
+                    const uint32_t wi = pos >> 5;
+                    const uint64_t window = uint64_t(data[wi]) | (wi + 1 < 2 * b ? uint64_t(data[wi + 1]) << 32 : 0);
+                    const uint32_t z = uint32_t((window >> (pos & 31u)) & mask);
+                    r[c][i][k] = int32_t(z >> 1) ^ -int32_t(z & 1u);   // zigzag: 0,1,2,3 -> 0,-1,1,-2
+                }
+                data += 2 * b;
+            }
+        }
+        // same in-tile predictor as pack.comp: raw corner, left on the first row, top on the
+        // first column, MED (as a clamp of a + u - d to [min(a,u), max(a,u)]) elsewhere
+        for (uint32_t c = 0; c < 3; ++c) {
+            int32_t (*vc)[L] = v[c];
+            const int32_t (*rc)[L] = r[c];
+            for (uint32_t k = 0; k < L; ++k) vc[0][k] = corner[c][k];
+            for (uint32_t x = 1; x < T; ++x)
+                for (uint32_t k = 0; k < L; ++k) vc[x][k] = (vc[x - 1][k] + rc[x][k]) & 255;
+            for (uint32_t y = 1; y < T; ++y) {
+                const uint32_t i0 = y * T;
+                for (uint32_t k = 0; k < L; ++k) vc[i0][k] = (vc[i0 - T][k] + rc[i0][k]) & 255;
+                for (uint32_t x = 1; x < T; ++x) {
+                    const uint32_t i = i0 + x;
+                    for (uint32_t k = 0; k < L; ++k) {
+                        const int32_t a = vc[i - 1][k], u = vc[i - T][k], d = vc[i - T - 1][k];
+                        const int32_t hi = std::max(a, u), lo = std::min(a, u);
+                        const int32_t p = std::max(lo, std::min(hi, a + u - d));
+                        vc[i][k] = (p + rc[i][k]) & 255;
+                    }
+                }
+            }
+        }
+        for (uint32_t k = 0; k < n; ++k) {
+            const uint32_t t = t0 + k;
+            const uint32_t x0 = (t % tilesX) * T, y0 = (t / tilesX) * T;
+            const uint32_t nx = std::min(T, width - x0), ny = std::min(T, height - y0);
+            for (uint32_t ly = 0; ly < ny; ++ly) {
+                uint8_t* dst = rgb + (size_t(y0 + ly) * width + x0) * 3;
+                for (uint32_t lx = 0; lx < nx; ++lx) {
+                    const uint32_t i = ly * T + lx;
+                    dst[3 * lx] = uint8_t(v[0][i][k]);
+                    dst[3 * lx + 1] = uint8_t(v[1][i][k]);
+                    dst[3 * lx + 2] = uint8_t(v[2][i][k]);
+                }
+            }
+        }
+    }
+    return true;
+}
 struct ComputeLayout {
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -409,14 +951,36 @@ struct GpuContext {
 
     static constexpr uint32_t FRAME_SLOTS = GPU_FRAME_SLOTS;
     uint32_t frameSlot = FRAME_SLOTS - 1;
-    uint64_t slotTicket[FRAME_SLOTS] = {0, 0};
+    uint64_t slotTicket[FRAME_SLOTS] = {};
 
     ComputeLayout fastLayout;
     ComputeLayout smoothLayout;
     ComputeLayout blendLayout;
     ComputeLayout presentLayout;
+    ComputeLayout packLayout;
+    VkPipeline packPipeline = VK_NULL_HANDLE;
+    uint32_t copyQueueFamily = UINT32_MAX;
+    VkQueue copyQueue = VK_NULL_HANDLE;
+    VkCommandPool copyPool = VK_NULL_HANDLE;
+    VkSemaphore copyTimeline = VK_NULL_HANDLE;
+    uint64_t copyValue = 0;
+    GpuBuffer presentDevice[GPU_FRAME_SLOTS];
+    GpuBuffer packedDevice[GPU_FRAME_SLOTS];
+    GpuBuffer packedHost[GPU_FRAME_SLOTS];
+    GpuBuffer packTotal[GPU_FRAME_SLOTS];
+    GpuBuffer packUsed;
+    uint32_t packWidth[GPU_FRAME_SLOTS] = {};
+    uint32_t packHeight[GPU_FRAME_SLOTS] = {};
     ComputeLayout guidedCoeffLayout;
     ComputeLayout samplePlanLayout;
+    ComputeLayout detailImportanceLayout;
+    ComputeLayout detailSelectLayout;
+    ComputeLayout detailAccumLayout;
+    ComputeLayout outputTemporalLayout;
+    ComputeLayout wcResolveLayout;
+    VkPipeline wcResolvePipeline = VK_NULL_HANDLE;
+    GpuBuffer wcTouchedBuffer;   ///< world cache cells touched this frame (count, then slots)
+    GpuBuffer wcParamsBuffer[GPU_FRAME_SLOTS];   ///< GPUWorldCacheParams per frame slot, host mapped (no copy, no wait)
     ComputeLayout wfLayout;
     ComputeLayout svgfReprojectLayout;
     ComputeLayout svgfMomentsLayout;
@@ -426,8 +990,28 @@ struct GpuContext {
     VkPipeline smoothPipeline = VK_NULL_HANDLE;
     VkPipeline blendPipeline = VK_NULL_HANDLE;
     VkPipeline presentPipeline = VK_NULL_HANDLE;
+
+    // Showing frames in a window (naturewalk): the frame goes to displayImage on the GPU and the
+    // window samples it, with no readback. presentInstanceExtensions and presentSurface are set
+    // before init (requestPresentation, createInstance, setPresentSurface)
+    std::vector<const char*> presentInstanceExtensions;   ///< from the window system
+    VkSurfaceKHR presentSurface = VK_NULL_HANDLE;         ///< the render queue must present to it
+    bool displayDirect = false;        ///< superblended / fast frames go to displayImage, not to the host
+    float guideSupersample = 0.0f;     ///< guide: extra colour samples where a voxel covers fewer pixels than this (0: off)
+    VkImage displayImage = VK_NULL_HANDLE;
+    VkDeviceMemory displayMemory = VK_NULL_HANDLE;
+    VkImageView displayView = VK_NULL_HANDLE;
+    uint32_t displayWidth = 0;
+    uint32_t displayHeight = 0;
+    uint64_t displayGeneration = 0;    ///< bumped when displayImage is recreated (the window re-registers it)
+    ComputeLayout displayLayout;
+    VkPipeline displayPipeline = VK_NULL_HANDLE;
     VkPipeline guidedCoeffPipeline = VK_NULL_HANDLE;
     VkPipeline samplePlanPipeline = VK_NULL_HANDLE;
+    VkPipeline detailImportancePipeline = VK_NULL_HANDLE;
+    VkPipeline detailSelectPipeline = VK_NULL_HANDLE;
+    VkPipeline detailAccumPipeline = VK_NULL_HANDLE;
+    VkPipeline outputTemporalPipeline = VK_NULL_HANDLE;
     VkPipeline wfInitPipe = VK_NULL_HANDLE;
     VkPipeline wfArgsPipe = VK_NULL_HANDLE;
     VkPipeline wfExtendPipe = VK_NULL_HANDLE;
@@ -446,17 +1030,86 @@ struct GpuContext {
     GpuBuffer wfShadeBuf;
     GpuBuffer wfShadowBuf;
     GpuBuffer wfCounterBuf;
+    GpuBuffer wfShadowLightBuf;    ///< per path, light from each kind of shadow ray (ShadowLightBuffer)
     GpuBuffer guidedCoeffBuffer;
     GpuBuffer guideBuffer;
+
+    // Detail pass: sparse full-resolution samples where the low-resolution base cannot resolve
+    // the lighting (see planDetail)
+    GpuBuffer detailImportanceBuffer;   ///< per full-resolution pixel
+    GpuBuffer detailStatsBuffer;        ///< [0] sum of importance * 256
+    GpuBuffer detailListBuffer;         ///< [0] count, then the chosen pixels
+    GpuBuffer detailAdaptiveBuffer;     ///< per list entry, 5 floats, as adaptiveBuffer
+    GpuBuffer detailPixelBuffer;        ///< per list entry, 5 floats, as outBuffer
+    GpuBuffer detailGBuffer;            ///< per list entry, written by the path tracer, unused
+    GpuBuffer detailSlotBuffer;         ///< per full-resolution pixel: list entry + 1, 0 = none
+    GpuBuffer detailHistBuffer[2];      ///< per full-resolution pixel: irradiance, count, depth, object, luminance^2
+    VkDescriptorSet wfDetailSet[FRAME_SLOTS] = {};
+    uint32_t detailCapacity = 0;
+    uint32_t detailHistSlot = 0;
+    bool detailHistValid = false;
+    bool detailActive = false;          ///< this frame has detail history for the blend
+    struct {
+        float origin[3] = {0, 0, 0};
+        float invDir[3] = {0, 0, 1};
+        float invRight[3] = {1, 0, 0};
+        float invUp[3] = {0, 1, 0};
+        float tanfovx = 1.0f;
+        float tanfovy = 1.0f;
+    } detailPrevCam;
+
+    // Full-resolution history after the blend (output_temporal.comp)
+    GpuBuffer blendFoundBuffer;       ///< per pixel: the blend found samples on its surface
+    GpuBuffer outputHistBuffer[2];    ///< per pixel: irradiance, frames averaged, depth, object
+    uint32_t outputHistSlot = 0;
+    bool outputHistValid = false;
+    uint32_t outputHistWidth = 0, outputHistHeight = 0;
+    /// the previous frame's camera as a dual basis, for reprojecting a world position into it
+    struct PrevCamera {
+        float origin[3] = {0, 0, 0};
+        float invDir[3] = {0, 0, 1};
+        float invRight[3] = {1, 0, 0};
+        float invUp[3] = {0, 1, 0};
+        float tanfovx = 1.0f;
+        float tanfovy = 1.0f;
+    } outputPrevCam;
+
+    ///@brief Stores a camera's dual basis (rows that turn a world offset into its forward, right
+    ///       and up coordinates) for reprojection next frame
+    ///@return False for a degenerate camera
+    static bool storeDualBasis(const GPUCameraData& c, PrevCamera& out) {
+        const Vec3 d = c.dir, r = c.right, u = c.up;
+        const Vec3 rXu = r.cross(u);
+        const float det = d.dot(rXu);
+        if (std::abs(det) <= 1e-12f) return false;
+        const float inv = 1.0f / det;
+        const Vec3 iD = rXu * inv, iR = u.cross(d) * inv, iU = d.cross(r) * inv;
+        for (int i = 0; i < 3; ++i) {
+            out.origin[i] = c.origin[i];
+            out.invDir[i] = iD[i];
+            out.invRight[i] = iR[i];
+            out.invUp[i] = iU[i];
+        }
+        out.tanfovx = c.tanfovx;
+        out.tanfovy = c.tanfovy;
+        return true;
+    }
     GpuBuffer nodeBuffer;
     GpuBuffer outBuffer;
     GpuBuffer uboBuffer;
     GpuBuffer fastPointBuffer;
     GpuBuffer skyboxBuffer;
+    GpuBuffer skyImportanceBuffer;   ///< sky sampling distribution (buildSkyImportance in grid3render.cpp)
     GpuBuffer lightBuffer;
     GpuBuffer fogBuffer;
+    GpuBuffer lightClusterBuffer;      ///< GPULightCluster per cluster
+    GpuBuffer lightGridBuffer;         ///< light grid: header, (first, count) per cell, cluster lists
+    GpuBuffer lightClusterOfBuffer;    ///< cluster of every light proxy
+    GpuBuffer fogLightBuffer;          ///< fog light grid, two copies (this frame's, last frame's)
+    bool fogGridValid = false;         ///< false: the grid holds nothing usable, start over
+    uint64_t fogGridSignature = 0;     ///< volumes and cells the grid was built for
+    VkPipeline fogLightPipe = VK_NULL_HANDLE;
     GpuBuffer finalOutBuffer[FRAME_SLOTS];
-    GpuBuffer presentBuffer[FRAME_SLOTS];   ///< superblended output as 8-bit sRGB RGB, read by the host
     GpuBuffer finalScratchBuffer;
     GpuBuffer lowResOutBuffer;
     GpuBuffer adaptiveBuffer;
@@ -682,8 +1335,9 @@ struct GpuContext {
     ///@param usage Usage flags
     ///@param kind Memory it lives in; host memory is mapped for the buffer's lifetime
     ///@return True when the buffer was created, so its contents and descriptors are stale
+    ///@param shared Used by the copy queue too (concurrent sharing when it is another family)
     bool ensureBuffer(GpuBuffer& b, VkDeviceSize bytes, VkBufferUsageFlags usage,
-                      GpuMemory kind = GpuMemory::Device) {
+                      GpuMemory kind = GpuMemory::Device, bool shared = false) {
         if (b.buffer && bytes <= b.capacity) return false;
         if (b.buffer) {
             finish();   // recorded or running work may still use the old buffer
@@ -693,6 +1347,12 @@ struct GpuContext {
         bufferInfo.size = bytes;
         bufferInfo.usage = usage;
         bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        const uint32_t families[2] = {queueFamilyIndex, copyQueueFamily};
+        if (shared && copyQueue && copyQueueFamily != queueFamilyIndex) {
+            bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            bufferInfo.queueFamilyIndexCount = 2;
+            bufferInfo.pQueueFamilyIndices = families;
+        }
         vkCreateBuffer(device, &bufferInfo, nullptr, &b.buffer);
 
         VkMemoryRequirements req;
@@ -876,6 +1536,204 @@ struct GpuContext {
     }
 
     ///@brief Makes sure a host-readable buffer can hold a presented frame of this many pixels
+    ///@brief Makes displayImage width x height (8-bit RGBA, storage and sampled, always in GENERAL
+    ///       layout). Recreating it waits for the GPU, since the window may still be drawing the old one
+    void ensureDisplayImage(uint32_t width, uint32_t height) {
+        if (displayImage && displayWidth == width && displayHeight == height) return;
+        if (displayImage) {
+            vkDeviceWaitIdle(device);
+            vkDestroyImageView(device, displayView, nullptr);
+            vkDestroyImage(device, displayImage, nullptr);
+            vkFreeMemory(device, displayMemory, nullptr);
+        }
+        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {width, height, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        vkCreateImage(device, &ii, nullptr, &displayImage);
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(device, displayImage, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = findMemoryType(primaryDevice, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        vkAllocateMemory(device, &ai, nullptr, &displayMemory);
+        vkBindImageMemory(device, displayImage, displayMemory, 0);
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = displayImage;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = ii.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCreateImageView(device, &vi, nullptr, &displayView);
+
+        VkImageMemoryBarrier toGeneral{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toGeneral.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        toGeneral.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toGeneral.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toGeneral.image = displayImage;
+        toGeneral.subresourceRange = vi.subresourceRange;
+        toGeneral.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(rec(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &toGeneral);
+        displayWidth = width;
+        displayHeight = height;
+        ++displayGeneration;
+    }
+
+    ///@brief Records the frame's present into displayImage: linear float colour (stride floats per
+    ///       pixel) to 8-bit sRGB. The window draws it later on the same queue; the barriers order
+    ///       this write after the window's last read and before its next one
+    void recordPresentDisplay(VkCommandBuffer cmd, VkBuffer src, uint32_t stride, uint32_t width, uint32_t height) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = displayImage;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;   // the window's sampling of the previous frame
+        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        passBarrier(cmd);
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &b);
+        VkDescriptorImageInfo img{VK_NULL_HANDLE, displayView, VK_IMAGE_LAYOUT_GENERAL};
+        writeSet(displayLayout, frameSet(displayLayout), {{0, src}, {1, img}});
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, displayPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, displayLayout.layout, 0, 1, &frameSet(displayLayout), 0, nullptr);
+        uint32_t pc[3] = {width, height, stride};
+        vkCmdPushConstants(cmd, displayLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &b);
+    }
+
+    ///@brief Sizes the buffers of a packed present on slot (presentDevice, packing, host copy)
+    void ensurePackTargets(uint32_t slot, uint32_t width, uint32_t height) {
+        const uint32_t tiles = ((width + 7) / 8) * ((height + 7) / 8);
+        ensureBuffer(presentDevice[slot], presentBytes(width * height), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        ensureBuffer(packUsed, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const VkDeviceSize worst = VkDeviceSize(tiles) * (3 + 2 * 24) * 4;   // every residual 8 bits
+        if (copyQueue) {
+            ensureBuffer(packedDevice[slot], worst, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                         GpuMemory::Device, true);
+            ensureBuffer(packedHost[slot], worst, VK_BUFFER_USAGE_TRANSFER_DST_BIT, GpuMemory::HostCached, true);
+        } else {
+            // no queue to copy on alongside the next frame: pack_write writes the packed words straight to
+            // the host, which moves no more bytes than the copy would and needs no copy or wait
+            ensureBuffer(packedDevice[slot], worst, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, GpuMemory::HostCached);
+        }
+        ensureBuffer(packTotal[slot], 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, GpuMemory::Host);
+        packWidth[slot] = width;
+        packHeight[slot] = height;
+    }
+
+    ///@brief Records the packed present: linear float colour to 8-bit sRGB in presentDevice[slot]
+    ///       (in device memory: fast), then the packing passes into packedDevice[slot], with the
+    ///       stream's length in packTotal[slot]. readPackedFrame brings it to the host
+    void recordPresentPacked(VkCommandBuffer cmd, VkBuffer src, uint32_t stride, uint32_t slot) {
+        const uint32_t width = packWidth[slot], height = packHeight[slot];
+        const uint32_t pixels = width * height;
+        writeSet(presentLayout, frameSet(presentLayout), {{0, src}, {1, presentDevice[slot]}});
+        passBarrier(cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentLayout.layout, 0, 1, &frameSet(presentLayout), 0, nullptr);
+        uint32_t ppc[2] = {pixels, stride};
+        vkCmdPushConstants(cmd, presentLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), ppc);
+        vkCmdDispatch(cmd, ((pixels + 3u) / 4u + 63u) / 64u, 1, 1);
+
+        const uint32_t tiles = ((width + 7) / 8) * ((height + 7) / 8);
+        vkCmdFillBuffer(cmd, packUsed, 0, sizeof(uint32_t), tiles);
+        passBarrier(cmd);
+        writeSet(packLayout, frameSet(packLayout), {{0, presentDevice[slot]}, {1, packedDevice[slot]}, {2, packUsed}});
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, packPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, packLayout.layout, 0, 1, &frameSet(packLayout), 0, nullptr);
+        const uint32_t size[2] = {width, height};
+        vkCmdPushConstants(cmd, packLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
+        vkCmdDispatch(cmd, (tiles + 63) / 64, 1, 1);
+        passBarrier(cmd);
+        const VkBufferCopy total{0, 0, sizeof(uint32_t)};
+        vkCmdCopyBuffer(cmd, packUsed, packTotal[slot], 1, &total);
+
+        // packTotal (and, without a copy queue, the packed words) are read by the host
+        VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
+    }
+
+    ///@brief Brings the frame packed on slot to the host and unpacks it. The frame must have
+    ///       finished (awaitSlot). The copy runs on the copy queue when there is one, alongside
+    ///       whatever the render queue is doing (the next frame), and moves only the packed words
+    ///@param rgb Receives the frame as top-down 8-bit RGB
+    ///@return False if there is nothing packed on slot or the stream is damaged
+    bool readPackedFrame(uint32_t slot, std::vector<uint8_t>& rgb) {
+        if (slot >= GPU_FRAME_SLOTS || !packTotal[slot].mapped) return false;
+        invalidateBuffer(packTotal[slot]);
+        const uint32_t words = static_cast<const uint32_t*>(packTotal[slot].mapped)[0];
+        const VkDeviceSize bytes = VkDeviceSize(words) * 4;
+        if (bytes == 0 || bytes > packedDevice[slot].capacity) return false;
+        if (copyQueue) {
+            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ai.commandPool = copyPool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = 1;
+            VkCommandBuffer cmd;
+            vkAllocateCommandBuffers(device, &ai, &cmd);
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(cmd, &bi);
+            VkBufferCopy region{0, 0, bytes};
+            vkCmdCopyBuffer(cmd, packedDevice[slot], packedHost[slot], 1, &region);
+            VkBufferMemoryBarrier toHost{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            toHost.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toHost.buffer = packedHost[slot];
+            toHost.size = VK_WHOLE_SIZE;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &toHost, 0, nullptr);
+            vkEndCommandBuffer(cmd);
+            // waits on the frame's render ticket (already reached): orders the packing's writes before the copy
+            const uint64_t waitValue = slotTicket[slot];
+            const uint64_t signalValue = ++copyValue;
+            VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+            ts.waitSemaphoreValueCount = waitValue ? 1 : 0;
+            ts.pWaitSemaphoreValues = &waitValue;
+            ts.signalSemaphoreValueCount = 1;
+            ts.pSignalSemaphoreValues = &signalValue;
+            const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
+            si.waitSemaphoreCount = waitValue ? 1 : 0;
+            si.pWaitSemaphores = &timeline;
+            si.pWaitDstStageMask = &waitStage;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd;
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &copyTimeline;
+            vkQueueSubmit(copyQueue, 1, &si, VK_NULL_HANDLE);
+            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &copyTimeline;
+            wi.pValues = &signalValue;
+            vkWaitSemaphores(device, &wi, UINT64_MAX);
+            vkFreeCommandBuffers(device, copyPool, 1, &cmd);
+            invalidateBuffer(packedHost[slot]);
+        }
+        const GpuBuffer& packed = copyQueue ? packedHost[slot] : packedDevice[slot];
+        if (!copyQueue) invalidateBuffer(packedDevice[slot]);
+        rgb.resize(size_t(packWidth[slot]) * packHeight[slot] * 3);
+        return unpackPresentTiles(static_cast<const uint32_t*>(packed.mapped), words,
+                                  packWidth[slot], packHeight[slot], rgb.data());
+    }
+
     void ensurePresentTarget(GpuBuffer& dst, uint32_t pixels) {
         ensureBuffer(dst, presentBytes(pixels), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, GpuMemory::HostCached);
     }
@@ -884,6 +1742,8 @@ struct GpuContext {
     ///       to 8-bit sRGB RGB bytes in dst, then makes dst visible to the host. dst must already
     ///       be sized with ensurePresentTarget
     void recordPresent(VkCommandBuffer cmd, VkBuffer src, uint32_t stride, uint32_t pixels, GpuBuffer& dst) {
+        // Written straight into host memory. A device-local copy plus vkCmdCopyBuffer measured
+        // slower on RADV (9.7 vs 7.0 ms at 4K): on this queue the copy is another shader pass
         writeSet(presentLayout, frameSet(presentLayout), {{0, src}, {1, dst}});
         passBarrier(cmd);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentPipeline);
@@ -949,18 +1809,36 @@ struct GpuContext {
     }
     
     ///@brief Creates the instance and a device on the best-scoring GPU; does nothing once done
+    ///@brief Asks for a context that can show frames in a window: the window system's instance
+    ///       extensions now, a surface (setPresentSurface) before init
+    ///@param extensions Instance extensions the window system needs (glfwGetRequiredInstanceExtensions)
+    ///@param count How many
+    void requestPresentation(const char* const* extensions, uint32_t count) {
+        presentInstanceExtensions.assign(extensions, extensions + count);
+    }
+
+    ///@brief Creates the instance if there is none yet (init calls it; a window calls it first to
+    ///       make its surface)
+    void createInstance() {
+        if (instance != VK_NULL_HANDLE) return;
+        VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        appInfo.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo createInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        createInfo.pApplicationInfo = &appInfo;
+        createInfo.enabledExtensionCount = uint32_t(presentInstanceExtensions.size());
+        createInfo.ppEnabledExtensionNames = presentInstanceExtensions.empty() ? nullptr : presentInstanceExtensions.data();
+        vkCreateInstance(&createInfo, nullptr, &instance);
+    }
+
+    ///@brief The surface frames will be shown on: init then picks a render queue that can present
+    ///       to it and enables swapchains. Call before init
+    void setPresentSurface(VkSurfaceKHR surface) { presentSurface = surface; }
+
     void init() {
         uint32_t extCount;
         if (initialized) return;
 
-        if (instance == VK_NULL_HANDLE) {
-            VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-            appInfo.apiVersion = VK_API_VERSION_1_3;
-            vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
-            VkInstanceCreateInfo createInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-            createInfo.pApplicationInfo = &appInfo;
-            vkCreateInstance(&createInfo, nullptr, &instance);
-        }
+        createInstance();
 
         {
             uint32_t deviceCount = 0;
@@ -988,18 +1866,59 @@ struct GpuContext {
         vkGetPhysicalDeviceQueueFamilyProperties(primaryDevice, &queueFamilyCount, nullptr);
         std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
         vkGetPhysicalDeviceQueueFamilyProperties(primaryDevice, &queueFamilyCount, queueFamilies.data());
+        queueFamilyIndex = UINT32_MAX;
         for (uint32_t i = 0; i < queueFamilies.size(); i++) {
-            if (queueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-                queueFamilyIndex = i;
-                break;
+            if (!(queueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+            if (presentSurface) {
+                // a window draws (graphics) and presents on the render queue
+                VkBool32 canPresent = VK_FALSE;
+                vkGetPhysicalDeviceSurfaceSupportKHR(primaryDevice, i, presentSurface, &canPresent);
+                if (!canPresent || !(queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
             }
+            queueFamilyIndex = i;
+            break;
+        }
+        if (queueFamilyIndex == UINT32_MAX) {
+            if (presentSurface) std::fprintf(stderr, "Vulkan: %s cannot present to this window\n", props.deviceName);
+            presentSurface = VK_NULL_HANDLE;
+            for (uint32_t i = 0; i < queueFamilies.size() && queueFamilyIndex == UINT32_MAX; i++)
+                if (queueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT) queueFamilyIndex = i;
         }
 
-        float queuePriority = 1.0f;
-        VkDeviceQueueCreateInfo queueCreateInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-        queueCreateInfo.queueFamilyIndex = queueFamilyIndex;
-        queueCreateInfo.queueCount = 1;
-        queueCreateInfo.pQueuePriorities = &queuePriority;
+        // A queue for copying finished frames to the host while the next one renders: a copy-only
+        // family (the DMA engine) if the driver offers one, else a compute-only family, else a
+        // second queue of the render family. None: copies run on the render queue
+        uint32_t copyIndex = 0;
+        for (uint32_t pass = 0; pass < 2 && copyQueueFamily == UINT32_MAX; ++pass) {
+            for (uint32_t i = 0; i < queueFamilies.size(); i++) {
+                const VkQueueFlags f = queueFamilies[i].queueFlags;
+                if (i == queueFamilyIndex || queueFamilies[i].queueCount == 0) continue;
+                const bool copyOnly = (f & VK_QUEUE_TRANSFER_BIT) && !(f & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT));
+                const bool computeOnly = (f & VK_QUEUE_COMPUTE_BIT) && !(f & VK_QUEUE_GRAPHICS_BIT);
+                if ((pass == 0 && copyOnly) || (pass == 1 && computeOnly)) {
+                    copyQueueFamily = i;
+                    break;
+                }
+            }
+        }
+        if (copyQueueFamily == UINT32_MAX && queueFamilies[queueFamilyIndex].queueCount > 1) {
+            copyQueueFamily = queueFamilyIndex;
+            copyIndex = 1;
+        }
+
+        const float queuePriorities[2] = {1.0f, 1.0f};
+        VkDeviceQueueCreateInfo queueCreateInfos[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO},
+                                                       {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+        uint32_t queueCreateCount = 1;
+        queueCreateInfos[0].queueFamilyIndex = queueFamilyIndex;
+        queueCreateInfos[0].queueCount = copyQueueFamily == queueFamilyIndex ? 2 : 1;
+        queueCreateInfos[0].pQueuePriorities = queuePriorities;
+        if (copyQueueFamily != UINT32_MAX && copyQueueFamily != queueFamilyIndex) {
+            queueCreateInfos[1].queueFamilyIndex = copyQueueFamily;
+            queueCreateInfos[1].queueCount = 1;
+            queueCreateInfos[1].pQueuePriorities = queuePriorities;
+            queueCreateCount = 2;
+        }
         
         vkEnumerateDeviceExtensionProperties(primaryDevice, nullptr, &extCount, nullptr);
         std::vector<VkExtensionProperties> availableExts(extCount);
@@ -1016,6 +1935,7 @@ struct GpuContext {
         deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
         deviceExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
         deviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        if (presentSurface) deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         features12.pNext = &asFeatures;
         asFeatures.pNext = &rqFeatures;
         asFeatures.accelerationStructure = VK_TRUE;
@@ -1025,12 +1945,14 @@ struct GpuContext {
 
         VkDeviceCreateInfo deviceCreateInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         deviceCreateInfo.pNext = &deviceFeatures2;
-        deviceCreateInfo.queueCreateInfoCount = 1;
-        deviceCreateInfo.pQueueCreateInfos = &queueCreateInfo;
+        deviceCreateInfo.queueCreateInfoCount = queueCreateCount;
+        deviceCreateInfo.pQueueCreateInfos = queueCreateInfos;
         deviceCreateInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size());
         deviceCreateInfo.ppEnabledExtensionNames = deviceExtensions.data();
         vkCreateDevice(primaryDevice, &deviceCreateInfo, nullptr, &device);
+
         vkGetDeviceQueue(device, queueFamilyIndex, 0, &queue);
+        if (copyQueueFamily != UINT32_MAX) vkGetDeviceQueue(device, copyQueueFamily, copyIndex, &copyQueue);
 
         pfn_vkGetAccelerationStructureBuildSizesKHR = (PFN_vkGetAccelerationStructureBuildSizesKHR)vkGetDeviceProcAddr(device, "vkGetAccelerationStructureBuildSizesKHR");
         pfn_vkCreateAccelerationStructureKHR = (PFN_vkCreateAccelerationStructureKHR)vkGetDeviceProcAddr(device, "vkCreateAccelerationStructureKHR");
@@ -1047,10 +1969,17 @@ struct GpuContext {
         timelineType.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
         VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timelineType};
         vkCreateSemaphore(device, &semInfo, nullptr, &timeline);
+        if (copyQueue) {
+            vkCreateSemaphore(device, &semInfo, nullptr, &copyTimeline);
+            VkCommandPoolCreateInfo copyPoolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            copyPoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            copyPoolInfo.queueFamilyIndex = copyQueueFamily;
+            vkCreateCommandPool(device, &copyPoolInfo, nullptr, &copyPool);
+        }
 
         VkDescriptorPoolSize poolSizes[] = { 
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 48},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 96},
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 12},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
@@ -1059,7 +1988,7 @@ struct GpuContext {
         VkDescriptorPoolCreateInfo poolCreateInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolCreateInfo.poolSizeCount = 6;
         poolCreateInfo.pPoolSizes = poolSizes;
-        poolCreateInfo.maxSets = 128;
+        poolCreateInfo.maxSets = 256;
         vkCreateDescriptorPool(device, &poolCreateInfo, nullptr, &descriptorPool);
 
         ensureBuffer(placeholderBuffer, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
@@ -1070,14 +1999,21 @@ struct GpuContext {
         const VkDescriptorType SSBO = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         // fast frame and guide: 0-5 scene, 6 TLAS, 7 adaptive, 8 materials, 9-10 radiance volume,
         // 11-15 brick world, 16 guide output
-        fastLayout = makeComputeLayout(17, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
-                                                  {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, {10, UBO}, {15, UBO}}, 0);
+        fastLayout = makeComputeLayout(19, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+                                                  {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, {10, UBO}, {15, UBO}}, sizeof(float));
         smoothLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 8);
-        blendLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 5 + sizeof(float));
+        blendLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 6 + sizeof(float));
+        outputTemporalLayout = makeComputeLayout(8, SSBO, {}, sizeof(float) * 32);
+        wcResolveLayout = makeComputeLayout(3, SSBO, {}, 0);
         presentLayout = makeComputeLayout(2, SSBO, {}, sizeof(uint32_t) * 2);
+        packLayout = makeComputeLayout(3, SSBO, {}, sizeof(uint32_t) * 2);
+        displayLayout = makeComputeLayout(2, SSBO, {{1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}, sizeof(uint32_t) * 3);
         // guided-filter coefficients: guide (full), PT (low), coeff out
-        guidedCoeffLayout = makeComputeLayout(3, SSBO, {}, sizeof(int) * 5);
-        samplePlanLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 7);
+        guidedCoeffLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 5);
+        samplePlanLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 8);
+        detailImportanceLayout = makeComputeLayout(3, SSBO, {}, sizeof(int) * 4);
+        detailSelectLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 5);
+        detailAccumLayout = makeComputeLayout(5, SSBO, {}, sizeof(float) * 32);
         // SVGF reproject: 7 storage buffers and the current camera at binding 7
         svgfReprojectLayout = makeComputeLayout(8, SSBO, {{7, UBO}}, sizeof(float) * 16 + sizeof(int) * 5);
         svgfMomentsLayout = makeComputeLayout(6, SSBO, {}, sizeof(int) * 2 + sizeof(float) * 3);
@@ -1087,8 +2023,15 @@ struct GpuContext {
         smoothPipeline = makeComputePipeline(smoothLayout, "./bin/smooth.spv");
         blendPipeline = makeComputePipeline(blendLayout, "./bin/blend.spv");
         presentPipeline = makeComputePipeline(presentLayout, "./bin/present.spv");
+        packPipeline = makeComputePipeline(packLayout, "./bin/pack.spv");
+        displayPipeline = makeComputePipeline(displayLayout, "./bin/present_image.spv");
         guidedCoeffPipeline = makeComputePipeline(guidedCoeffLayout, "./bin/guided_coeff.spv");
         samplePlanPipeline = makeComputePipeline(samplePlanLayout, "./bin/sample_plan.spv");
+        detailImportancePipeline = makeComputePipeline(detailImportanceLayout, "./bin/detail_importance.spv");
+        detailSelectPipeline = makeComputePipeline(detailSelectLayout, "./bin/detail_select.spv");
+        detailAccumPipeline = makeComputePipeline(detailAccumLayout, "./bin/detail_accum.spv");
+        outputTemporalPipeline = makeComputePipeline(outputTemporalLayout, "./bin/output_temporal.spv");
+        wcResolvePipeline = makeComputePipeline(wcResolveLayout, "./bin/wc_resolve.spv");
         svgfReprojectPipe = makeComputePipeline(svgfReprojectLayout, "./bin/svgf_reproject.spv");
         svgfMomentsPipe = makeComputePipeline(svgfMomentsLayout, "./bin/svgf_moments.spv");
 
@@ -1185,20 +2128,6 @@ struct GpuContext {
         return slice;
     }
 
-    ///@brief 64-bit FNV-1a over the bytes, eight at a time
-    static uint64_t hashBytes(const void* data, size_t size) {
-        const uint8_t* p = static_cast<const uint8_t*>(data);
-        uint64_t h = 1469598103934665603ull ^ uint64_t(size);
-        size_t i = 0;
-        for (; i + 8 <= size; i += 8) {
-            uint64_t w;
-            std::memcpy(&w, p + i, 8);
-            h = (h ^ w) * 1099511628211ull;
-        }
-        for (; i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
-        return h;
-    }
-
     ///@brief Makes sure a device-local buffer exists and holds data. The copy is recorded and
     ///       goes to the GPU with the next submit: a barrier before it lets earlier GPU work
     ///       finish with the old contents, and one after it makes the new contents visible to
@@ -1261,7 +2190,8 @@ struct GpuContext {
     uint32_t submitFastFullFrame(int width, int height) {
         const uint32_t slot = frameSlot;   // beginFrame waited for its previous use
         const uint32_t pixels = uint32_t(width) * uint32_t(height);
-        ensurePresentTarget(frameStaging[slot], pixels);
+        if (displayDirect) ensureDisplayImage(uint32_t(width), uint32_t(height));
+        else ensurePresentTarget(frameStaging[slot], pixels);
         writeFastDescriptors();
         vctPreparePending(slot);
 
@@ -1278,7 +2208,8 @@ struct GpuContext {
         gpuTimerEnd(cmd, fastTimer, "fast frame");
 
         const int presentTimer = gpuTimerBegin(cmd);
-        recordPresent(cmd, outBuffer, 5, pixels, frameStaging[slot]);
+        if (displayDirect) recordPresentDisplay(cmd, outBuffer, 5, uint32_t(width), uint32_t(height));
+        else recordPresent(cmd, outBuffer, 5, pixels, frameStaging[slot]);
         gpuTimerEnd(cmd, presentTimer, "present");
 
         submitFrame();
@@ -1296,14 +2227,14 @@ struct GpuContext {
         return static_cast<const uint8_t*>(frameStaging[slot].mapped);
     }
 
-    ///@brief The superblended frame presented on slot, as 8-bit sRGB RGB bytes
-    const uint8_t* presentedSlot(uint32_t slot) {
-        if (slot >= FRAME_SLOTS || !presentBuffer[slot].mapped) return nullptr;
-        invalidateBuffer(presentBuffer[slot]);
-        return static_cast<const uint8_t*>(presentBuffer[slot].mapped);
-    }
-
     void updateFogBuffer(const std::vector<GPUFogVolume>& vols) { uploadVector(fogBuffer, vols); }
+    ///@brief Uploads the light clusters, the light grid and the cluster of every light proxy
+    void updateLightGrid(const std::vector<GPULightCluster>& clusters, const std::vector<uint32_t>& grid,
+                         const std::vector<uint32_t>& clusterOf) {
+        uploadVector(lightClusterBuffer, clusters);
+        uploadVector(lightGridBuffer, grid);
+        uploadVector(lightClusterOfBuffer, clusterOf);
+    }
     void updateLightBuffer(const std::vector<uint32_t>& lights) { uploadVector(lightBuffer, lights); }
     void updateMaterialBuffer(const std::vector<GPUMaterial>& materials) { uploadVector(materialBuffer, materials); }
 
@@ -1331,6 +2262,13 @@ struct GpuContext {
 
     void updateSkyboxBuffer(const std::vector<Eigen::Vector4f>& skyData) { uploadVector(skyboxBuffer, skyData); }
 
+    ///@brief Uploads the sky's sampling distribution (buildSkyImportance); unchanged ones are skipped
+    void updateSkyImportance(const std::vector<float>& dist) {
+        const bool had = bool(skyImportanceBuffer);
+        uploadVector(skyImportanceBuffer, dist);
+        if (!had) wfDescStale = true;
+    }
+
     ///@brief The fast pipeline's point array only feeds light sampling (emissiveIndices);
     ///       geometry comes from the brick buffers, so no acceleration structure is built here.
     void updateEmissiveProxyBuffer(const std::vector<GPURenderData>& points) { uploadVector(fastPointBuffer, points); }
@@ -1351,6 +2289,7 @@ struct GpuContext {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, guidePipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fastLayout.layout,
                                 0, 1, &frameSet(fastLayout), 0, nullptr);
+        vkCmdPushConstants(cmd, fastLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(float), &guideSupersample);
         vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
         gpuTimerEnd(cmd, timer, "guide");
     }
@@ -1362,12 +2301,13 @@ struct GpuContext {
     ///@param lowH Path tracing height in pixels
     ///@param samplesPerPixel Maximum samples per path traced pixel
     ///@param minSamples Minimum samples per path traced pixel
-    void planSamplesOnGpu(int width, int height, int lowW, int lowH, int samplesPerPixel, int minSamples) {
+    ///@param detail Whether the detail pass covers geometry edges at full resolution this frame
+    void planSamplesOnGpu(int width, int height, int lowW, int lowH, int samplesPerPixel, int minSamples, bool detail) {
         // the history SVGF wrote last frame, if it describes this resolution
         const bool history = svgfEnabled && svgfHistValid && svgfWidth == uint32_t(lowW) && svgfHeight == uint32_t(lowH);
         writeSet(samplePlanLayout, frameSet(samplePlanLayout), {{0, guideBuffer}, {1, adaptiveBuffer}, {2, outBuffer},
                                                                 {3, history ? svgfHistBuffer[1 - svgfHistSlot].buffer : VK_NULL_HANDLE}});
-        int pc[7] = {width, height, lowW, lowH, samplesPerPixel, minSamples, history ? 1 : 0};
+        int pc[8] = {width, height, lowW, lowH, samplesPerPixel, minSamples, history ? 1 : 0, detail ? 1 : 0};
         VkCommandBuffer cmd = rec();
         const int timer = gpuTimerBegin(cmd);
         passBarrier(cmd);
@@ -1377,6 +2317,134 @@ struct GpuContext {
         vkCmdPushConstants(cmd, samplePlanLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
         vkCmdDispatch(cmd, (lowW + 7) / 8, (lowH + 7) / 8, 1);
         gpuTimerEnd(cmd, timer, "sample plan");
+    }
+
+    ///@brief Detail pass planning: rates every full-resolution pixel from the guide and picks this
+    ///       frame's pixels into the pixel list (about budget * width * height of them)
+    ///@param reach One base pixel, in full-resolution pixels
+    ///@param budget Detail samples per full-resolution pixel per frame
+    ///@return List entries available to the path tracer (0 = no detail pass)
+    uint32_t planDetail(int width, int height, int reach, float budget) {
+        const uint32_t pixels = uint32_t(width) * uint32_t(height);
+        const float target = budget * float(pixels);
+        if (target < 1.0f) return 0;
+        if (uint32_t(width) != detailWidth || uint32_t(height) != detailHeight) {
+            detailHistValid = false;   // the history describes another resolution
+            detailWidth = uint32_t(width);
+            detailHeight = uint32_t(height);
+        }
+        detailCapacity = uint32_t(target * 1.5f) + 1024u;
+        const VkBufferUsageFlags store = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bool created = false;
+        created |= ensureBuffer(detailListBuffer, VkDeviceSize(detailCapacity + 1u) * sizeof(uint32_t), store);
+        created |= ensureBuffer(detailAdaptiveBuffer, VkDeviceSize(detailCapacity) * 5 * sizeof(float), store);
+        created |= ensureBuffer(detailPixelBuffer, VkDeviceSize(detailCapacity) * 5 * sizeof(float), store);
+        created |= ensureBuffer(detailGBuffer, VkDeviceSize(detailCapacity) * 8 * sizeof(float), store);
+        ensureBuffer(detailImportanceBuffer, VkDeviceSize(pixels) * sizeof(float), store);
+        ensureBuffer(detailStatsBuffer, 16, store);
+        ensureBuffer(detailSlotBuffer, VkDeviceSize(pixels) * sizeof(uint32_t), store);
+        for (GpuBuffer& h : detailHistBuffer) {
+            if (ensureBuffer(h, VkDeviceSize(pixels) * 7 * sizeof(float), store)) detailHistValid = false;
+        }
+        wfDescStale |= created;
+        if (wfDescStale) {
+            finish();
+            writeWavefrontDescriptors();
+        } else {
+            writeDetailWavefrontSet();
+        }
+
+        writeSet(detailImportanceLayout, frameSet(detailImportanceLayout),
+                 {{0, guideBuffer}, {1, detailImportanceBuffer}, {2, detailStatsBuffer}});
+        writeSet(detailSelectLayout, frameSet(detailSelectLayout),
+                 {{0, detailImportanceBuffer}, {1, detailStatsBuffer}, {2, detailListBuffer}, {3, detailAdaptiveBuffer},
+                  {4, detailPixelBuffer}, {5, detailSlotBuffer}, {6, guideBuffer}});
+
+        VkCommandBuffer cmd = rec();
+        const int timer = gpuTimerBegin(cmd);
+        passBarrier(cmd);
+        vkCmdFillBuffer(cmd, detailStatsBuffer, 0, 16, 0u);
+        vkCmdFillBuffer(cmd, detailListBuffer, 0, sizeof(uint32_t), 0u);
+        VkMemoryBarrier fill{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        fill.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        fill.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &fill, 0, nullptr, 0, nullptr);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, detailImportancePipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, detailImportanceLayout.layout,
+                                0, 1, &frameSet(detailImportanceLayout), 0, nullptr);
+        struct { int w, h, reach; float floorImp; } ipc = {width, height, reach, 0.02f};
+        vkCmdPushConstants(cmd, detailImportanceLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ipc), &ipc);
+        vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
+        passBarrier(cmd);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, detailSelectPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, detailSelectLayout.layout,
+                                0, 1, &frameSet(detailSelectLayout), 0, nullptr);
+        struct { int w, h; float target; uint32_t capacity, frame; } spc = {width, height, target, detailCapacity, detailFrame++};
+        vkCmdPushConstants(cmd, detailSelectLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
+        vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
+        gpuTimerEnd(cmd, timer, "detail plan");
+        return detailCapacity;
+    }
+
+    uint32_t detailFrame = 0;
+    uint32_t detailWidth = 0, detailHeight = 0;
+
+    ///@brief Folds this frame's detail samples into the full-resolution detail history
+    ///@param camData This frame's camera (only its basis and field of view are used)
+    void accumulateDetail(int width, int height, const GPUCameraData& camData) {
+        const uint32_t out = 1u - detailHistSlot;
+        writeSet(detailAccumLayout, frameSet(detailAccumLayout),
+                 {{0, guideBuffer}, {1, detailSlotBuffer}, {2, detailPixelBuffer},
+                  {3, detailHistBuffer[detailHistSlot]}, {4, detailHistBuffer[out]}});
+        float pc[32] = {
+            detailPrevCam.origin[0], detailPrevCam.origin[1], detailPrevCam.origin[2],
+            detailPrevCam.invDir[0], detailPrevCam.invDir[1], detailPrevCam.invDir[2],
+            detailPrevCam.invRight[0], detailPrevCam.invRight[1], detailPrevCam.invRight[2],
+            detailPrevCam.invUp[0], detailPrevCam.invUp[1], detailPrevCam.invUp[2],
+            detailPrevCam.tanfovx, detailPrevCam.tanfovy,
+            camData.origin[0], camData.origin[1], camData.origin[2],
+            camData.dir[0], camData.dir[1], camData.dir[2],
+            camData.right[0], camData.right[1], camData.right[2],
+            camData.up[0], camData.up[1], camData.up[2],
+            camData.tanfovx, camData.tanfovy, 0, 0, 0, 0};
+        int ints[3] = {width, height, detailHistValid ? 1 : 0};
+        std::memcpy(&pc[28], ints, sizeof(ints));
+        pc[31] = 16.0f;   // most samples a pixel's detail history averages over
+
+        VkCommandBuffer cmd = rec();
+        const int timer = gpuTimerBegin(cmd);
+        passBarrier(cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, detailAccumPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, detailAccumLayout.layout,
+                                0, 1, &frameSet(detailAccumLayout), 0, nullptr);
+        vkCmdPushConstants(cmd, detailAccumLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
+        gpuTimerEnd(cmd, timer, "detail history");
+
+        // keep this camera's dual basis for reprojecting next frame
+        const Vec3 d = camData.dir, r = camData.right, u = camData.up;
+        const Vec3 rXu = r.cross(u);
+        const float det = d.dot(rXu);
+        if (std::abs(det) > 1e-12f) {
+            const float inv = 1.0f / det;
+            const Vec3 iD = rXu * inv, iR = u.cross(d) * inv, iU = d.cross(r) * inv;
+            for (int i = 0; i < 3; ++i) {
+                detailPrevCam.origin[i] = camData.origin[i];
+                detailPrevCam.invDir[i] = iD[i];
+                detailPrevCam.invRight[i] = iR[i];
+                detailPrevCam.invUp[i] = iU[i];
+            }
+            detailPrevCam.tanfovx = camData.tanfovx;
+            detailPrevCam.tanfovy = camData.tanfovy;
+            detailHistValid = true;
+        } else {
+            detailHistValid = false;
+        }
+        detailHistSlot = out;
+        detailActive = true;
     }
 
     void ensureLowResBuffer(uint32_t size) {
@@ -1397,7 +2465,12 @@ struct GpuContext {
             finalTarget = finalScratchBuffer;
         } else {
             ensureFinalOutSlot(postSlot, finalSize);
-            ensurePresentTarget(presentBuffer[postSlot], uint32_t(width) * uint32_t(height));
+            // only a pass that presents sizes the present's targets (the sizing-only call before
+            // SVGF runs at the path tracing resolution and would resize them every frame)
+            if (toFinal && iters > 0) {
+                if (displayDirect) ensureDisplayImage(uint32_t(width), uint32_t(height));
+                else ensurePackTargets(postSlot, uint32_t(width), uint32_t(height));
+            }
             finalTarget = finalOutBuffer[postSlot];
         }
 
@@ -1437,7 +2510,8 @@ struct GpuContext {
             gpuTimerEnd(cmd, timer, "denoise filter");
 
             if (finalPass && !intermediate) {
-                recordPresent(cmd, finalTarget, 3, uint32_t(width) * uint32_t(height), presentBuffer[postSlot]);
+                if (displayDirect) recordPresentDisplay(cmd, finalTarget, 3, uint32_t(width), uint32_t(height));
+                else recordPresentPacked(cmd, finalTarget, 3, postSlot);
                 if (deferFinalWait) submitFrame();
                 else finish();
             }
@@ -1471,7 +2545,12 @@ struct GpuContext {
     }
 
     ///@brief Drops the temporal history, e.g. on a scene or camera cut.
-    void resetSVGF() { svgfHistValid = false; }
+    void resetSVGF() {
+        svgfHistValid = false;
+        fogGridValid = false;
+        detailHistValid = false;
+        outputHistValid = false;
+    }
 
     ///@brief Records one SVGF compute pass
     void runSVGFPass(VkPipeline pipe, VkPipelineLayout layout, VkDescriptorSet set,
@@ -1568,18 +2647,57 @@ struct GpuContext {
 
     ///@brief Guided-filter blend of the PT and guide buffers into finalOutBuffer.
     ///@param deferWait Return before the pass completes; collect with awaitPostPass
+    ///@param camData This frame's camera (its basis and field of view), for the full-resolution history
+    ///@param reuseLighting No path trace this frame: the full-resolution history carries the last
+    ///       lighting over onto this frame's guide, the blend only fills pixels the history and the
+    ///       world cache have nothing for (from the last path trace, a frame out of place)
     void dispatchBlend(int width, int height, int lowW, int lowH, float pbrScale, int samples,
-                       bool deferWait = false) {
+                       const GPUCameraData& camData, bool deferWait = false, bool reuseLighting = false) {
         uint32_t finalSize = width * height * 3 * sizeof(float);
         const uint32_t postSlot = frameSlot;
         ensureFinalOutSlot(postSlot, finalSize);
-        ensurePresentTarget(presentBuffer[postSlot], uint32_t(width) * uint32_t(height));
+        if (displayDirect) ensureDisplayImage(uint32_t(width), uint32_t(height));
+        else ensurePackTargets(postSlot, uint32_t(width), uint32_t(height));
 
         ensureBuffer(guidedCoeffBuffer, VkDeviceSize(lowW) * lowH * 24 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        const VkDeviceSize pixels = VkDeviceSize(width) * height;
+        ensureBuffer(blendFoundBuffer, pixels * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        for (GpuBuffer& h : outputHistBuffer) {
+            if (ensureBuffer(h, pixels * 6 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) outputHistValid = false;
+        }
+        if (uint32_t(width) != outputHistWidth || uint32_t(height) != outputHistHeight) {
+            outputHistValid = false;   // the history describes another resolution
+            outputHistWidth = uint32_t(width);
+            outputHistHeight = uint32_t(height);
+        }
+        const uint32_t histIn = outputHistSlot, histOut = 1u - outputHistSlot;
+        // world cache: every pixel can list at most one cell a frame
+        ensureZeroedBuffer(wcTouchedBuffer, (pixels + 1) * sizeof(uint32_t));
+        GPUWorldCacheParams wcp{};
+        wcp.origin[0] = camData.wcOrigin.x();
+        wcp.origin[1] = camData.wcOrigin.y();
+        wcp.origin[2] = camData.wcOrigin.z();
+        wcp.invCellSize = camData.wcInvCellSize;
+        wcp.capacity = worldCacheBuffer ? uint32_t(worldCacheBuffer.capacity / sizeof(GPUWorldCacheEntry)) : 0u;
+        wcp.frame = camData.wcFrame;
+        wcp.enabled = (camData.wcEnabled != 0 && worldCacheBuffer) ? 1u : 0u;
+        wcp.maxAge = uint32_t(std::max(0, camData.wcMaxAge));
+        wcp.touchedCapacity = uint32_t(pixels);
+        ensureBuffer(wcParamsBuffer[postSlot], 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, GpuMemory::Host);
+        std::memcpy(wcParamsBuffer[postSlot].mapped, &wcp, sizeof(wcp));
+        VkBuffer wcCache = worldCacheBuffer ? worldCacheBuffer.buffer : outputHistBuffer[histOut].buffer;
+        writeSet(outputTemporalLayout, frameSet(outputTemporalLayout), {
+            {0, guideBuffer}, {1, finalOutBuffer[postSlot]}, {2, blendFoundBuffer},
+            {3, outputHistBuffer[histIn]}, {4, outputHistBuffer[histOut]},
+            {5, wcCache}, {6, wcTouchedBuffer}, {7, wcParamsBuffer[postSlot]}});
+        writeSet(wcResolveLayout, frameSet(wcResolveLayout), {{0, wcCache}, {1, wcTouchedBuffer}, {2, wcParamsBuffer[postSlot]}});
 
-        writeSet(guidedCoeffLayout, frameSet(guidedCoeffLayout), {{0, guideBuffer}, {1, lowResOutBuffer}, {2, guidedCoeffBuffer}});
+        // the path tracer's albedo per low-resolution pixel: the guide's colour at the pixel its paths aimed at
+        VkBuffer pathAlbedo = gbufferBuffer ? gbufferBuffer.buffer : adaptiveBuffer.buffer;
+        writeSet(guidedCoeffLayout, frameSet(guidedCoeffLayout), {{0, guideBuffer}, {1, lowResOutBuffer}, {2, guidedCoeffBuffer}, {3, pathAlbedo}});
         writeSet(blendLayout, frameSet(blendLayout), {
-            {0, guideBuffer}, {1, lowResOutBuffer}, {2, finalOutBuffer[postSlot]}, {3, guidedCoeffBuffer}});
+            {0, guideBuffer}, {1, lowResOutBuffer}, {2, finalOutBuffer[postSlot]}, {3, guidedCoeffBuffer},
+            {4, detailActive ? detailHistBuffer[detailHistSlot].buffer : VK_NULL_HANDLE}, {5, blendFoundBuffer}, {6, pathAlbedo}});
 
         VkCommandBuffer cmd = rec();
         const int blendTimer = gpuTimerBegin(cmd);
@@ -1602,12 +2720,61 @@ struct GpuContext {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blendPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blendLayout.layout, 0, 1, &frameSet(blendLayout), 0, nullptr);
         
-        struct { int w, h, lw, lh; float ps; int s; } pc = {width, height, lowW, lowH, pbrScale, samples};
+        struct { int w, h, lw, lh; float ps; int s; int detail; } pc = {width, height, lowW, lowH, pbrScale, samples, detailActive ? 1 : 0};
         vkCmdPushConstants(cmd, blendLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
+
+        // Pass 3: full-resolution history (keeps thin voxels the low-resolution samples missed),
+        // started from the world cache where there is none; the frame's cells listed afresh
+        VkMemoryBarrier toFill{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        toFill.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        toFill.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &toFill, 0, nullptr, 0, nullptr);
+        vkCmdFillBuffer(cmd, wcTouchedBuffer, 0, sizeof(uint32_t), 0u);
+        // carried-over lighting: no pixel has samples of its own this frame, so the history is kept
+        // as it is (and nothing is added to the world cache)
+        if (reuseLighting) vkCmdFillBuffer(cmd, blendFoundBuffer, 0, VK_WHOLE_SIZE, 0u);
+        VkMemoryBarrier fromFill{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        fromFill.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        fromFill.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fromFill, 0, nullptr, 0, nullptr);
+        float tpc[32] = {
+            outputPrevCam.origin[0], outputPrevCam.origin[1], outputPrevCam.origin[2],
+            outputPrevCam.invDir[0], outputPrevCam.invDir[1], outputPrevCam.invDir[2],
+            outputPrevCam.invRight[0], outputPrevCam.invRight[1], outputPrevCam.invRight[2],
+            outputPrevCam.invUp[0], outputPrevCam.invUp[1], outputPrevCam.invUp[2],
+            outputPrevCam.tanfovx, outputPrevCam.tanfovy,
+            camData.origin[0], camData.origin[1], camData.origin[2],
+            camData.dir[0], camData.dir[1], camData.dir[2],
+            camData.right[0], camData.right[1], camData.right[2],
+            camData.up[0], camData.up[1], camData.up[2],
+            camData.tanfovx, camData.tanfovy, 0, 0, 0, 0};
+        const int tints[3] = {width, height, outputHistValid ? 1 : 0};
+        std::memcpy(&tpc[28], tints, sizeof(tints));
+        tpc[31] = OUTPUT_HISTORY_FRAMES;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, outputTemporalPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, outputTemporalLayout.layout, 0, 1,
+                                &frameSet(outputTemporalLayout), 0, nullptr);
+        vkCmdPushConstants(cmd, outputTemporalLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tpc), tpc);
+        vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
+        // fold the frame's sums into the cells' long-term values
+        VkMemoryBarrier toResolve{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        toResolve.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        toResolve.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &toResolve, 0, nullptr, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wcResolvePipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wcResolveLayout.layout, 0, 1,
+                                &frameSet(wcResolveLayout), 0, nullptr);
+        vkCmdDispatch(cmd, std::min<uint32_t>(uint32_t((pixels + 63) / 64), 4096u), 1, 1);
+        outputHistValid = storeDualBasis(camData, outputPrevCam);
+        outputHistSlot = histOut;
         gpuTimerEnd(cmd, blendTimer, "blend");
         const int presentTimer = gpuTimerBegin(cmd);
-        recordPresent(cmd, finalOutBuffer[postSlot], 3, uint32_t(width) * uint32_t(height), presentBuffer[postSlot]);
+        if (displayDirect) recordPresentDisplay(cmd, finalOutBuffer[postSlot], 3, uint32_t(width), uint32_t(height));
+        else recordPresentPacked(cmd, finalOutBuffer[postSlot], 3, postSlot);
         gpuTimerEnd(cmd, presentTimer, "present");
         if (deferWait) submitFrame();
         else finish();
@@ -1615,6 +2782,14 @@ struct GpuContext {
 
 ///@brief Extra extend/shade rounds per sample for refraction and internal reflection
 static constexpr int WF_TRANSPARENT_ROUNDS = 12;
+static constexpr float OUTPUT_HISTORY_FRAMES = 8.0f;
+static constexpr VkDeviceSize WF_SHADOW_KINDS = 3;
+
+///@brief Path tracer stages timed by the stage timers (dispatchWavefront)
+enum WfStage : uint32_t { WF_ST_INIT, WF_ST_EXTEND_PRIMARY, WF_ST_EXTEND_BOUNCE, WF_ST_SHADE, WF_ST_SHADOW,
+                          WF_ST_FINALIZE };
+static constexpr const char* WF_STAGE_LABELS[16] = {   // GPU_STAGE_MAX entries
+    "pt init", "pt extend primary", "pt extend bounce", "pt shade", "pt shadow", "pt finalize"};
 
 struct WFPushConstants {
     int parity;
@@ -1625,8 +2800,10 @@ struct WFPushConstants {
 
 
 void initWavefront() {
-    // 0..21 wavefront buffers, 22..26 brick world (headers, mat words, occupancy, palette, params)
-    wfLayout = makeComputeLayout(27, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    // 0..21 wavefront buffers, 22..26 brick world (bricks, mat words, occupancy, palette, params),
+    // 27 detail pixel list, 28 sky importance, 29 shadow light per path, 30 guide, 31 fog light grid,
+    // 32 light clusters, 33 light grid, 34 cluster of each light proxy, 35 object headers
+    wfLayout = makeComputeLayout(36, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                  {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC},
                                   {5, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
                                   {26, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}},
@@ -1637,7 +2814,9 @@ void initWavefront() {
     wfShadePipe = makeComputePipeline(wfLayout, "./bin/wf_shade.spv");
     wfShadowPipe = makeComputePipeline(wfLayout, "./bin/wf_shadow.spv");
     wfFinalizePipe = makeComputePipeline(wfLayout, "./bin/wf_finalize.spv");
+
     ddgiUpdatePipe = makeComputePipeline(wfLayout, "./bin/ddgi_update.spv");
+    fogLightPipe = makeComputePipeline(wfLayout, "./bin/fog_light.spv");
 }
 
 ///@brief Makes sure a buffer exists and, when it was just created, fills it with zeros
@@ -1663,9 +2842,16 @@ void ensureWorldCache(uint32_t capacity) {
 
 void clearWorldCache() {
     if (!worldCacheBuffer) return;
-    executeSingleTimeCommands([&](VkCommandBuffer cmd) {
-        vkCmdFillBuffer(cmd, worldCacheBuffer, 0, worldCacheBuffer.capacity, 0u);
-    });
+    VkCommandBuffer cmd = rec();
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
+    vkCmdFillBuffer(cmd, worldCacheBuffer, 0, worldCacheBuffer.capacity, 0u);
+    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
 }
 
 void ensureReservoirs(uint32_t capacity) {
@@ -1717,6 +2903,44 @@ void dispatchDDGIUpdate(uint32_t probeCount) {
     gpuTimerEnd(cmd, timer, "probe update");
 }
 
+///@brief Sizes the fog light grid for the volumes' cells (two copies); starts it over when the
+///       volumes or their cells changed
+///@param cells     Cells over all volumes
+///@param signature Hash of the volumes' bounds and cells
+void ensureFogGrid(uint32_t cells, uint64_t signature) {
+    if (cells == 0) return;
+    const VkDeviceSize bytes = VkDeviceSize(cells) * 2 * FOG_GRID_VEC4S * 4 * sizeof(float);
+    if (ensureBuffer(fogLightBuffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+        wfDescStale = true;
+        fogGridValid = false;
+    }
+    if (signature != fogGridSignature) fogGridValid = false;
+    fogGridSignature = signature;
+}
+
+///@brief Refreshes the fog light grid (fog_light.comp): every cell gets one more sample of its
+///       transmittance to the sky bodies and of its sky and bounced light, averaged over frames.
+///       Runs after the probe update (its rays are lit from the probes)
+///@param cells Cells over all volumes
+void dispatchFogLight(uint32_t cells) {
+    if (!fogLightPipe || cells == 0 || !fogLightBuffer) return;
+    if (wfDescStale) {
+        finish();
+        writeWavefrontDescriptors();
+    }
+    VkCommandBuffer cmd = rec();
+    const int timer = gpuTimerBegin(cmd);
+    passBarrier(cmd);
+    const uint32_t cameraOffset = 0;   // the frame camera
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fogLightPipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wfLayout.layout, 0, 1, &frameSet(wfLayout), 1, &cameraOffset);
+    WFPushConstants pc{fogGridValid ? 0 : 1, 0, 0, 0};   // parity 1: start over
+    vkCmdPushConstants(cmd, wfLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd, (cells + 63u) / 64u, 1, 1);
+    fogGridValid = true;
+    gpuTimerEnd(cmd, timer, "fog light");
+}
+
 void ensureWavefrontBuffers(uint32_t maxPaths) {
     const VkBufferUsageFlags store = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const VkDeviceSize n = maxPaths;
@@ -1726,9 +2950,19 @@ void ensureWavefrontBuffers(uint32_t maxPaths) {
     created |= ensureBuffer(wfExtendABuf, n * sizeof(uint32_t), store);
     created |= ensureBuffer(wfExtendBBuf, n * sizeof(uint32_t), store);
     created |= ensureBuffer(wfShadeBuf, n * sizeof(uint32_t), store);
-    created |= ensureBuffer(wfShadowBuf, n * WF_SHADOW_STRIDE, store);
+    created |= ensureBuffer(wfShadowBuf, 2 * n * WF_SHADOW_STRIDE, store);   // a surface queues emissive and sky (body or sky dome) rays
+    created |= ensureBuffer(wfShadowLightBuf, n * WF_SHADOW_KINDS * 4 * sizeof(float), store);
     created |= ensureBuffer(wfCounterBuf, WF_COUNTER_SIZE, store | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
     wfDescStale |= created;
+}
+
+///@brief Makes transfer writes (fills, copies) visible to the compute shaders that follow
+void transferToCompute(VkCommandBuffer cmd) {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
 void writeWavefrontDescriptors() {
@@ -1742,8 +2976,32 @@ void writeWavefrontDescriptors() {
         {15, orMaterials(sellmeierBuffer)}, {16, orMaterials(fogBuffer)}, {17, orMaterials(worldCacheBuffer)},
         {18, orMaterials(ddgiIrradianceBuffer)}, {19, orMaterials(ddgiDepthBuffer)},
         {20, orMaterials(reservoirBuffer)}, {21, orMaterials(gbufferBuffer)},
-        {22, brickHeaders}, {23, brickMats}, {24, brickOccs}, {25, brickPalette}, {26, brickParamBuffer}});
+        {22, gpuBricks}, {23, brickMats}, {24, brickOccs}, {25, brickPalette}, {26, brickParamBuffer},
+        {27, orMaterials(detailListBuffer)}, {28, orMaterials(skyImportanceBuffer)}, {29, wfShadowLightBuf}, {30, orMaterials(guideBuffer)},
+        {31, orMaterials(fogLightBuffer)}, {32, orMaterials(lightClusterBuffer)}, {33, orMaterials(lightGridBuffer)},
+        {34, orMaterials(lightClusterOfBuffer)}, {35, gpuObjectHeaders}});
+    if (detailListBuffer) writeDetailWavefrontSet();
     wfDescStale = false;
+}
+
+///@brief The wavefront set for the detail pass: the same scene, with the per-pixel buffers swapped
+///       for the detail pass's per-entry ones and the pixel list bound
+void writeDetailWavefrontSet() {
+    auto orMaterials = [&](const GpuBuffer& b) { return b ? b.buffer : materialBuffer.buffer; };
+    VkDescriptorSet& set = wfDetailSet[frameSlot];
+    if (!set) set = allocateDescriptorSet(wfLayout.setLayout);
+    writeSet(wfLayout, set, {
+        {0, ptCameraBuffer, sizeof(GPUCameraData)}, {1, fastPointBuffer}, {2, materialBuffer}, {3, skyboxBuffer}, {4, lightBuffer},
+        {5, &brickTlas}, {6, detailPixelBuffer}, {7, detailAdaptiveBuffer},
+        {8, wfPathBuf}, {9, wfExtendABuf}, {10, wfExtendBBuf}, {11, wfShadeBuf}, {12, wfShadowBuf},
+        {13, wfCounterBuf}, {14, wfPathHitBuf},
+        {15, orMaterials(sellmeierBuffer)}, {16, orMaterials(fogBuffer)}, {17, orMaterials(worldCacheBuffer)},
+        {18, orMaterials(ddgiIrradianceBuffer)}, {19, orMaterials(ddgiDepthBuffer)},
+        {20, orMaterials(reservoirBuffer)}, {21, detailGBuffer},
+        {22, gpuBricks}, {23, brickMats}, {24, brickOccs}, {25, brickPalette}, {26, brickParamBuffer},
+        {27, detailListBuffer}, {28, orMaterials(skyImportanceBuffer)}, {29, wfShadowLightBuf}, {30, orMaterials(guideBuffer)},
+        {31, orMaterials(fogLightBuffer)}, {32, orMaterials(lightClusterBuffer)}, {33, orMaterials(lightGridBuffer)},
+        {34, orMaterials(lightClusterOfBuffer)}, {35, gpuObjectHeaders}});
 }
 
 void wfBufBarrier(VkCommandBuffer cmd,
@@ -1788,12 +3046,12 @@ void wfBarrierArgs(VkCommandBuffer cmd) {
 }
 
 void wfBarrierData(VkCommandBuffer cmd) {
-    const VkBuffer bufs[9] = {
+    const VkBuffer bufs[10] = {
         wfPathBuf,  wfPathHitBuf,  wfExtendABuf, wfExtendBBuf,
         wfShadeBuf, wfShadowBuf,   gbufferBuffer,
-        outBuffer,  adaptiveBuffer
+        outBuffer,  adaptiveBuffer, wfShadowLightBuf
     };
-    wfBufBarrier(cmd, bufs, 9,
+    wfBufBarrier(cmd, bufs, 10,
         VK_ACCESS_SHADER_WRITE_BIT,
         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -1831,8 +3089,9 @@ void wfPush(VkCommandBuffer cmd, int parity, int stage, int sampleIndex) {
 ///@param sampleStart First sample index
 ///@param cameraIndex Path tracing camera record this tile reads (see setPathTraceCamera)
 ///@param wait True to wait for the GPU before returning
+///@param detailList Trace the detail pass's pixel list (the tile is a range of list entries)
 void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel, int sampleStart = 0,
-                       uint32_t cameraIndex = 0, bool wait = true) {
+                       uint32_t cameraIndex = 0, bool wait = true, bool detailList = false) {
     // TIME_FUNCTION;
     uint32_t maxPaths = uint32_t(tileW) * uint32_t(tileH);
     if (maxPaths == 0 || samplesPerPixel <= 0) return;
@@ -1862,9 +3121,11 @@ void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel
         int s1 = std::min(s0 + samplesPerSubmit, sampleEnd);
         VkCommandBuffer cmd = rec();
         if (s0 == sampleStart) ptTimer = gpuTimerBegin(cmd);
+        GpuStageRun* stages = gpuStageBegin(cmd, uint32_t(s1 - s0) * uint32_t(2 + 3 * maxIters));
         passBarrier(cmd);
+        VkDescriptorSet set = detailList ? wfDetailSet[frameSlot] : frameSet(wfLayout);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                wfLayout.layout, 0, 1, &frameSet(wfLayout), 1, &cameraOffset);
+                                wfLayout.layout, 0, 1, &set, 1, &cameraOffset);
 
         for (int s = s0; s < s1; ++s) {
             wfBind(cmd, wfArgsPipe);
@@ -1879,6 +3140,7 @@ void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel
             wfPush(cmd, 0, 0, s);
             vkCmdDispatch(cmd, 1, 1, 1);
             wfBarrierArgs(cmd);
+            gpuStageMark(cmd, stages, WF_ST_INIT);
 
             int parity = 0;
             for (int it = 0; it < maxIters; ++it) {
@@ -1886,6 +3148,7 @@ void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel
                 wfPush(cmd, parity, 0, s);
                 vkCmdDispatchIndirect(cmd, wfCounterBuf, WF_OFF_EXTEND_ARGS);
                 wfBarrierData(cmd);
+                gpuStageMark(cmd, stages, it == 0 ? WF_ST_EXTEND_PRIMARY : WF_ST_EXTEND_BOUNCE);
                 wfBind(cmd, wfArgsPipe);
                 wfPush(cmd, parity, 1, s);
                 vkCmdDispatch(cmd, 1, 1, 1);
@@ -1894,6 +3157,7 @@ void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel
                 wfPush(cmd, parity, 0, s);
                 vkCmdDispatchIndirect(cmd, wfCounterBuf, WF_OFF_SHADE_ARGS);
                 wfBarrierData(cmd);
+                gpuStageMark(cmd, stages, WF_ST_SHADE);
                 wfBind(cmd, wfArgsPipe);
                 wfPush(cmd, parity, 5, s);
                 vkCmdDispatch(cmd, 1, 1, 1);
@@ -1902,6 +3166,7 @@ void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel
                 wfPush(cmd, parity, 0, s);
                 vkCmdDispatchIndirect(cmd, wfCounterBuf, WF_OFF_SHADOW_ARGS);
                 wfBarrierData(cmd);
+                gpuStageMark(cmd, stages, WF_ST_SHADOW);
                 parity ^= 1;
             }
 
@@ -1909,8 +3174,10 @@ void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel
             wfPush(cmd, parity, 0, s);
             vkCmdDispatch(cmd, pathGroups, 1, 1);
             wfBarrierData(cmd);
+            gpuStageMark(cmd, stages, WF_ST_FINALIZE);
         }
 
+        gpuStageEnd(stages, WF_STAGE_LABELS);
         if (s1 >= sampleEnd) gpuTimerEnd(cmd, ptTimer, "path trace");
         submit();
     }
