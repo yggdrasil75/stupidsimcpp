@@ -736,6 +736,7 @@ void Octree<T>::rebuildBricks(float voxelSize) {
         obj = BrickObject();
         obj.objectId = kv.first;
         obj.voxelSize = kv.second.voxelSize;
+        obj.smoothness = objectSmoothness(kv.first);
         brickWorld_.voxelSize = std::min(brickWorld_.voxelSize, kv.second.voxelSize);
         layOutMovingObject(obj, kv.second, true);
     }

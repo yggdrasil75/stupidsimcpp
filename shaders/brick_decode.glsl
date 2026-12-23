@@ -14,6 +14,7 @@ struct GPUBrickInfo {
     uint objectId;
     uint paletteOffset;
     uint matWordOffset;
+    uint normalOffset;
 };
 
 struct GPUPaletteEntry {

@@ -7,8 +7,8 @@
 //   - terrain        meadow soil with grass, a dirt path, gravel, sand, wet sand and mud
 //   - water          a pond (Sellmeier water, blue-green absorption) over a sand and mud bed,
 //                    with lily pads floating on it
-//   - stone          a layered outcrop with moss on top, a quartz crystal cluster (dispersive)
-//                    and a gold vein, plus a glassy obsidian boulder
+//   - stone          a dirt mound with moss and a gold vein, a quartz crystal cluster (dispersive)
+//                    and a glassy obsidian boulder
 //   - plants         a broadleaf tree with translucent leaves, a conifer, berry bushes,
 //                    grass tufts and flowers
 //   - wood and fungi a fallen log with a cut face, mushrooms beside it
@@ -224,7 +224,7 @@ static void placeHorse(Octree& octree, Character::BoxHorse& horse, const std::ve
     octree.setMovingObject(cfg::OID_HORSE, horse.voxel, horse.position, lo, hi, horse.voxels(), coat);
 }
 
-///@brief Where the noon to night camera passes, evenly spaced in time: round the pond, to the outcrop,
+///@brief Where the noon to night camera passes, evenly spaced in time: round the pond, to the mound,
 ///       under the trees, to the west shore for the sunset, and round the campfire at night
 static std::vector<View> dayNightRoute(const Vec3& pondCentre, const Vec3& crystals, const Vec3& fire) {
     const Vec3 canopy = aboveGround(site::broadleaf.x(), site::broadleaf.y(), 4.0f);

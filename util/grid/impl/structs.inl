@@ -30,6 +30,8 @@ static constexpr uint8_t SAVEDQUEUED = 1 << 4;
 static constexpr uint8_t KEEPLOADED_BIT = 1 << 5;
 
 static constexpr uint8_t OBJ_ALLOW_PARTIAL_UNLOAD_BIT = 1 << 0;
+static constexpr uint8_t OBJ_SMOOTH_SHIFT = 2;
+static constexpr uint8_t OBJ_SMOOTH_MAX = 63;
 
 static constexpr uint8_t REUSE_SETTLE_FRAMES = 3;
 
@@ -70,6 +72,7 @@ static constexpr float DDGI_NORMAL_BIAS = 0.25f;
 
 static constexpr int SELL_LUT_WAVELENGTHS = 32;
 static constexpr int SELL_LUT_SECONDARY   = 8;
+static constexpr size_t SELL_MAX_CURVES   = 256;
 static constexpr float SELL_LMIN = 0.380f; // um
 static constexpr float SELL_LMAX = 0.720f; // um
 
@@ -214,11 +217,11 @@ static inline Vec3 unpackExtent(uint32_t e) {
                 static_cast<float>(((e >> 20) & 0x3FFu) + 1u));
 }
 
-static inline uint32_t packMaterialProps(float roughness, float metallic, uint32_t sellmeierRow) {
+static inline uint32_t packMaterialProps(float roughness, float metallic, uint32_t sellmeierCurve, float sheen) {
     uint32_t r8 = static_cast<uint32_t>(std::clamp(roughness, 0.0f, 1.0f) * 255.0f);
     uint32_t m8 = static_cast<uint32_t>(std::clamp(metallic, 0.0f, 1.0f) * 255.0f);
-    uint32_t row16 = sellmeierRow & 0xFFFFu;
-    return r8 | (m8 << 8) | (row16 << 16);
+    uint32_t s8 = static_cast<uint32_t>(std::clamp(sheen, 0.0f, 1.0f) * 255.0f);
+    return r8 | (m8 << 8) | ((sellmeierCurve & 0xFFu) << 16) | (s8 << 24);
 }
 
 inline float srgbToLinear(float c) {
@@ -492,9 +495,9 @@ static inline void sellmeierFromConstant(float n, v3half& B, v3half& C) {
 
 struct alignas(16) GPUMaterial {
     uint32_t chromaticity; //RBG9E5
-    uint32_t materialProps; //8 bits for roughness. 8 for metallicity. 8 for ior. 8 for ???
+    uint32_t materialProps; //8 bits for roughness. 8 for metallicity. 8 for sellmeier curve. 8 for sheen
     uint32_t absorption; //RBG9E5
-    uint32_t look; //8 bits for sheen. 8 for translucency. 16 for ???
+    uint32_t look; //8 bits for translucency. 24 for ???
 };
 
 struct RenderMaterial {
@@ -571,6 +574,13 @@ static inline void buildGPUMaterialCache(const std::vector<Grid::RenderMaterial>
             k.v[3 + j] = static_cast<float>(m.sellC[j]);
         }
         std::map<SellmeierKey, uint32_t>::iterator it = curves.find(k);
+        if (it == curves.end() && firstMaterial.size() == SELL_MAX_CURVES) {
+            uint32_t nearest = 0;
+            for (uint32_t c = 1; c < SELL_MAX_CURVES; ++c)
+                if (std::abs(mats[firstMaterial[c]].iorGreen() - m.iorGreen()) < std::abs(mats[firstMaterial[nearest]].iorGreen() - m.iorGreen())) nearest = c;
+            curveOf[mi] = nearest;
+            continue;
+        }
         if (it == curves.end()) {
             it = curves.emplace(k, uint32_t(firstMaterial.size())).first;
             firstMaterial.push_back(mi);
@@ -582,12 +592,11 @@ static inline void buildGPUMaterialCache(const std::vector<Grid::RenderMaterial>
     outGpu.reserve(mats.size() + 1);
     for (size_t mi = 0; mi < mats.size(); ++mi) {
         const auto& m = mats[mi];
-        const uint32_t sellRow = std::min<uint32_t>(curveOf[mi] * SELL_LUT_SECONDARY, 0xFFFFu);
         outGpu.push_back({
             m.chromaticity,
-            packMaterialProps(m.roughness, m.metallic, sellRow),
+            packMaterialProps(m.roughness, m.metallic, curveOf[mi], m.sheen),
             packRGB9E5(m.absorption),
-            packMaterialProps(m.sheen, m.translucency, 0u)
+            static_cast<uint32_t>(std::clamp(m.translucency, 0.0f, 1.0f) * 255.0f)
         });
     }
     outGpu.push_back(GPUMaterial{});
@@ -900,6 +909,13 @@ struct GridObject_ {
     void setPartialUnloadAllowed(bool v) {
         if (v) objectFlags |= OBJ_ALLOW_PARTIAL_UNLOAD_BIT;
         else objectFlags &= ~OBJ_ALLOW_PARTIAL_UNLOAD_BIT;
+    }
+    float smoothness() const {
+        return float(objectFlags >> OBJ_SMOOTH_SHIFT) / float(OBJ_SMOOTH_MAX);
+    }
+    void setSmoothness(float v) {
+        const uint8_t amount = uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f) * float(OBJ_SMOOTH_MAX)));
+        objectFlags = uint8_t((objectFlags & ((1 << OBJ_SMOOTH_SHIFT) - 1)) | (amount << OBJ_SMOOTH_SHIFT));
     }
 
     uint16_t getOrAddPhysicsMaterial(const PhysicsMaterial_& pmat) {
@@ -1911,6 +1927,7 @@ struct BrickObject {
     uint64_t voxelCount = 0;
     uint32_t paletteOverflowHits = 0;
     bool dirty = true;
+    float smoothness = 0.0f;
 
     BrickObject() {
         palette.push_back(PaletteEntry{});

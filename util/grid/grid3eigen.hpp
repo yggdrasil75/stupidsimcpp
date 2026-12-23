@@ -2382,11 +2382,6 @@ public:
         return n;
     }
 
-    ///@param hasLook Whether the file stores sheen and translucency
-    static void readMaterial(std::ifstream& in, RenderMaterial& m, bool hasLook) {
-        in.read(reinterpret_cast<char*>(&m), hasLook ? sizeof(m) : offsetof(RenderMaterial, sheen));
-    }
-
     ///@brief Serializes one object's geometry and inlined materials to a stream.
     ///@param out Open binary output stream.
     bool serializeObject(std::ofstream& out, int id) {
@@ -2467,7 +2462,7 @@ public:
             readVal(in, size);
             readVec4(in, color);
             readVal(in, f);
-            readMaterial(in, rmat, omagic == 0x6f626a31);
+            readVal(in, rmat);
             readVal(in, pmat);
 
             uint32_t rIdx = getOrAddRenderMaterial(rmat);
@@ -3090,7 +3085,7 @@ public:
             readVal(in, numRMat);
             renderMaterials_.materials.resize(numRMat);
             for (uint32_t j = 0; j < numRMat; ++j) {
-                readMaterial(in, renderMaterials_.materials[j], magic == 0x79676733);
+                readVal(in, renderMaterials_.materials[j]);
                 renderMaterials_.matMap[renderMaterials_.materials[j]] = j;
             }
             ++renderMaterials_.version;
@@ -3445,6 +3440,17 @@ public:
         pointData->color.w() = std::clamp(1.0f - transmission, 0.0f, 1.0f);
         brickRefreshVoxel(pointData);
         return true;
+    }
+
+    ///@param amount How round an object is shaded: 0 shows every voxel's faces, 1 only its overall shape
+    void setObjectSmoothness(int objectId, float amount) {
+        getOrCreateObject(objectId)->setSmoothness(amount);
+        bricksDirty_ = true;
+    }
+
+    float objectSmoothness(int objectId) const {
+        const std::shared_ptr<GridObject> obj = getObject(objectId);
+        return obj ? obj->smoothness() : 0.0f;
     }
 
     void setMaterialByObjectId(int objectId, float emittance, float roughness, float metallic) {
@@ -3852,7 +3858,10 @@ private:
             for (const auto& kv : objects_) setBrickPitch(world, kv.first, kv.second->smallestVoxel.load());
         }
         insertBrickVoxels(root_, world);
-        for (auto& kv : world.objects) kv.second.pruneEmpty();
+        for (auto& kv : world.objects) {
+            kv.second.pruneEmpty();
+            kv.second.smoothness = objectSmoothness(kv.first);
+        }
         if (voxelSize <= 0.0f) {
             for (const auto& kv : world.objects) lowerPitch(world.voxelSize, kv.second.voxelSize);
             if (world.objects.empty()) {

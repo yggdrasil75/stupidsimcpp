@@ -361,7 +361,8 @@ void copyBricks(const BrickGPUData& g, size_t index, uint32_t k, uint32_t count,
     const uint32_t first = slotFirst(index) + k;
     for (uint32_t i = 0; i < count; ++i) {
         infos[i] = g.infos[first + i];
-        if (g.matSize[first + i] > 0) infos[i].matWordOffset = slot.matAt[k + i];
+        if ((g.bricks[first + i].coarse[2] >> BRICK_PAL_SHIFT & 7u) != 0u) infos[i].matWordOffset = slot.matAt[k + i];
+        if (infos[i].normalOffset != BRICK_NO_NORMALS) infos[i].normalOffset += slot.matAt[k + i];
     }
     const BrickPool::Bank& bank = brickPool.bankOf(slot.bricks.at);
     const VkDeviceSize at = slot.bricks.at - bank.base + k, occBytes = BRICK_OCC_FINE_WORDS * sizeof(uint32_t);

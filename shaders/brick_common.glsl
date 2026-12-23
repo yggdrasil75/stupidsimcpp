@@ -49,6 +49,40 @@ void brickOccupiedBox(GPUBrick h, out vec3 lo, out vec3 hi) {
     hi = base + vec3(float(((o >> 9) & 7u) + 1u), float(((o >> 12) & 7u) + 1u), float(((o >> 15) & 7u) + 1u)) * h.pitch;
 }
 
+int normalCellSlot(GPUBrick h, ivec3 c, int level) {
+    if (level <= 1) return brickCellSlot(level == 0 ? c >> 1 : c, 1);
+    int span = 1 << (level - 1);
+    for (int i = 0; i < span * span * span; ++i) {
+        int s = brickCellSlot(c * span + ivec3(i % span, (i / span) % span, i / (span * span)), 1);
+        if (((h.coarse[s >> 5] >> uint(s & 31)) & 1u) != 0u) return s;
+    }
+    return 0;
+}
+
+vec3 smoothNormal(uint b, ivec3 c, int level, vec3 face, vec3 dir) {
+    uint at = BRICK_INFO(b).normalOffset;
+    if (at == 0xFFFFFFFFu) return face;
+    GPUBrick h = BRICK(b);
+    int slot = normalCellSlot(h, c, level);
+    uint i = slot < 32 ? brickLowBits(h.coarse[0], slot) : bitCount(h.coarse[0]) + brickLowBits(h.coarse[1], slot - 32);
+    uint packed = (brickMatWord(at + 1u + (i >> 1u)) >> ((i & 1u) * 16u)) & 0xFFFFu;
+    if (packed == 0xFFFFu) return face;
+    vec2 e = vec2(float(packed & 0xFFu) / 127.0, float((packed >> 8u) & 0x7Fu) / 63.0) - 1.0;
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(n.xy, vec2(0.0)));
+    n = normalize(n);
+
+    float along = (packed >> 15u) != 0u ? 1.0 : dot(n, face);
+    if (abs(along) < 0.35) along = -dot(n, dir);
+    if (abs(along) < 0.4) {
+        along = dot(n, cam.up);
+        if (abs(along) < 0.5 * length(cam.up)) return face;
+    }
+    n = normalize(mix(face, along < 0.0 ? -n : n, uintBitsToFloat(brickMatWord(at))));
+    float toward = -dot(n, dir);
+    return toward < 0.05 ? normalize(n - dir * (0.05 - toward)) : n;
+}
+
 struct BrickHit {
     float t;
     float tExit;
@@ -168,8 +202,6 @@ bool brickDDANext(GPUBrick g, uint b, inout BrickDDA s, float tMax, out BrickHit
             hit.level = s.level;
             hit.pal = brickCellPalette(g, b, s.level, brickCellSlot(s.cell, s.level));
             hit.objectId = BRICK_INFO(b).objectId;
-            // extend over following cells of the same palette entry; opaque hits never
-            // need their exit distance, so skip the walk for them
             bool opaque = (palette[hit.pal].colorRGBA8 >> 24) >= 254u;
             for (int run = 0; run < 3 * BRICK_DIM && !opaque; ++run) {
                 BrickDDA peek = s;

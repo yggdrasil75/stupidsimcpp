@@ -413,16 +413,18 @@ float sampleIor(uint row, float lambdaUm) {
 void unpackMaterial(uint m, out float roughness, out float metallic, out uint sellRow) {
     roughness = float(m & 0xFF) / 255.0;
     metallic  = float((m >> 8) & 0xFF) / 255.0;
-    sellRow   = (m >> 16) & 0xFFFFu;
+    sellRow   = ((m >> 16) & 0xFFu) * uint(cam.sellSecondary);
 }
 
 vec3 translucentColor(uint look, vec3 albedo) {
-    float strength = float((look >> 8) & 0xFFu) / 255.0;
+    float strength = float(look & 0xFFu) / 255.0;
     if (strength == 0.0) return vec3(0.0);
     return strength * min(albedo * sqrt(albedo / max(1e-4, max(albedo.r, max(albedo.g, albedo.b)))), vec3(1.0) - albedo);
 }
 
-float sheenAt(uint look, float VdotH) { return float(look & 0xFFu) / 255.0 * pow(1.0 - min(1.0, VdotH), 5.0); }
+vec3 sheenAt(uint props, vec3 albedo, float VdotH) {
+    return albedo * (float(props >> 24) / 255.0 * pow(1.0 - min(1.0, VdotH), 5.0) / max(1e-4, max(albedo.r, max(albedo.g, albedo.b))));
+}
 
 float heroLambda(int hero) {
     if (hero == 1) return HERO_LAMBDA_R;

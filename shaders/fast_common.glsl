@@ -15,7 +15,7 @@ const float LARGE = 1e30;
 
 struct GPUMaterial {
     uint chromaticity;   // RGB9E5
-    uint materialProps;  // roughness (8) | metallic (8) | ior (8) | 8 spare
+    uint materialProps;  // roughness (8) | metallic (8) | ior (8) | sheen (8)
     uint absorption;     // RGB9E5
     uint look;
 };
@@ -182,12 +182,12 @@ GPURenderData brickHitPoint(BrickHit h) {
     return p;
 }
 
-HitData hitFromBrick(BrickHit h) {
+HitData hitFromBrick(BrickHit h, vec3 dir) {
     HitData d;
     d.id = int(h.brick);
     d.t = h.t;
     d.tExit = h.tExit;
-    d.normal = h.normal;
+    d.normal = smoothNormal(h.brick, h.cell, h.level, h.normal, dir);
     d.pt = brickHitPoint(h);
     return d;
 }
@@ -195,7 +195,7 @@ HitData hitFromBrick(BrickHit h) {
 bool nearestVoxel(Ray ray, out HitData hit) {
     BrickHit h;
     if (!brickTrace(ray.origin, ray.dir, ray.invDir, cam.maxDist, -1, h)) return false;
-    hit = hitFromBrick(h);
+    hit = hitFromBrick(h, ray.dir);
     return true;
 }
 
@@ -222,6 +222,6 @@ bool nextLayer(Ray ray, inout LayerWalk w) {
     if (!brickTraceAfter(ray.origin, ray.dir, ray.invDir, after, cam.maxDist, -1, h)) return false;
     bool same = int(h.objectId) == w.hit.pt.objectId && abs(h.t - w.hit.tExit) <= 1e-3 * max(1.0, h.t);
     if (!same && ++w.index >= w.budget) return false;
-    w.hit = hitFromBrick(h);
+    w.hit = hitFromBrick(h, ray.dir);
     return true;
 }

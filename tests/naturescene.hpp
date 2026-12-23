@@ -6,8 +6,8 @@
 //   - water          a pond (Sellmeier water, blue-green absorption) over a sand and mud bed,
 //                    with lily pads floating on it; a stream that runs down into it from the
 //                    north-east and out of it to the south-east, a path along its north bank
-//   - stone          a layered outcrop with moss on top, a quartz crystal cluster (dispersive)
-//                    and a gold vein, plus a glassy obsidian boulder
+//   - stone          a dirt mound with moss and a gold vein, a quartz crystal cluster (dispersive)
+//                    and a glassy obsidian boulder
 //   - plants         broadleaf trees with translucent leaves and conifers over the hills, berry
 //                    bushes, grass tufts and flowers in the meadow
 //   - wood and fungi a fallen log with a cut face, mushrooms beside it
@@ -51,7 +51,6 @@ namespace cfg {
     constexpr int OID_MUD      = 4;
     constexpr int OID_GRAVEL   = 5;
     constexpr int OID_WATER    = 6;
-    constexpr int OID_ROCK     = 7;
     constexpr int OID_MOSS     = 8;
     constexpr int OID_QUARTZ   = 9;
     constexpr int OID_GOLD     = 10;
@@ -75,8 +74,11 @@ namespace cfg {
 }
 
 namespace site {
-    const Vec3 pond(5.0f, -4.0f, 0.0f);       constexpr float pondRadius = 8.0f;
-    const Vec3 outcrop(-7.0f, 6.0f, 0.0f);    constexpr float outcropRadius = 3.6f;  constexpr float outcropHeight = 3.2f;
+    const Vec3 pond(5.0f, -4.0f, 0.0f);
+    constexpr float pondRadius = 8.0f;
+    const Vec3 mound(-7.0f, 6.0f, 0.0f);
+    constexpr float moundRadius = 4.5f;
+    constexpr float moundHeight = 3.2f;
     const Vec3 broadleaf(-6.0f, -14.0f, 0.0f);
     const Vec3 conifer(-12.0f, -4.0f, 0.0f);
     const Vec3 campfire(4.5f, 11.0f, 0.0f);
@@ -362,6 +364,14 @@ static float streamEdgeDistance(float x, float y) {
     return best;
 }
 
+///@brief How far the dirt mound raises the ground at (x, y)
+static float moundRise(float x, float y) {
+    const float r2 = (Eigen::Vector2f(x, y) - site::mound.head<2>()).squaredNorm() / (site::moundRadius * site::moundRadius);
+    if (r2 >= 1.0f) return 0.0f;
+    const float lumps = noise.normalizedNoise(Vec3(x * 0.7f, y * 0.7f, 1.0f)) + 0.5f * noise.normalizedNoise(Vec3(x * 1.9f, y * 1.9f, 5.0f));
+    return site::moundHeight * (1.0f - r2) * (1.0f - r2) * (0.65f + 0.4f * lumps);
+}
+
 ///@brief Unsnapped ground height at (x, y), z-up: a rolling meadow with a bowl carved for the pond,
 ///       hills that grow away from the middle, and the streams' valleys and channels
 static float rawGroundHeight(float x, float y) {
@@ -384,7 +394,7 @@ static float rawGroundHeight(float x, float y) {
     const bool inStream = streamAt(x, y, bed, surface, valley, valleyHeight);
     if (valley > 0.0f && d >= 1.0f) h = h + (valleyHeight - h) * valley;
     if (inStream) h = std::min(h, bed);
-    return h;
+    return h + moundRise(x, y);
 }
 
 ///@brief Centre of the top ground voxel at (x, y). Heights sit on the same 0.1 lattice as the
@@ -441,6 +451,25 @@ static VoxelMat groundMaterial(float x, float y, float h, int& oid) {
     if (pathDistance(x, y) < 0.7f + 0.2f * t || streamPathDistance(x, y) < 0.8f + 0.25f * t) {
         oid = cfg::OID_PATH;
         return mat::make(Vec3(0.45f, 0.34f, 0.22f), 0.95f);
+    }
+    const float rise = moundRise(x, y);
+    if (rise > 0.3f) {
+        const float e = cfg::step;
+        const float slope = std::hypot(moundRise(x + e, y) - moundRise(x - e, y), moundRise(x, y + e) - moundRise(x, y - e)) / (2.0f * e);
+        if (y < site::mound.y() - 0.5f && std::abs(rise - 1.4f - 0.3f * std::sin(x * 1.7f)) < 0.06f) {
+            oid = cfg::OID_GOLD;
+            return mat::make(Vec3(1.0f, 0.77f, 0.33f), 0.3f, 1.0f);
+        }
+        if (noise.normalizedNoise(Vec3(x * 0.9f, y * 0.9f, 11.0f)) > 0.6f) {
+            oid = cfg::OID_MOSS;
+            VoxelMat moss = mat::make(Vec3(0.12f, 0.26f, 0.07f), 0.98f);
+            moss.sheen = 0.3f;
+            return moss;
+        }
+        if (slope > 0.65f + 0.3f * t) {
+            oid = cfg::OID_PATH;
+            return mat::make(Vec3(0.34f, 0.24f, 0.15f), 0.97f);
+        }
     }
     oid = cfg::OID_SOIL;   // meadow: grassy soil
     // the grass tint changes by region, in a few shades (a colour per voxel would fill every brick's palette)
@@ -504,53 +533,6 @@ static size_t buildTerrain(Octree& octree, float half = cfg::groundHalf) {
     return count;
 }
 
-
-///@brief Rock surface height at (x, y) relative to the outcrop's centre, or -1e9 outside it
-static float outcropTop(float x, float y) {
-    const float r = std::sqrt(x * x + y * y) / site::outcropRadius;
-    if (r > 1.0f) return -1e9f;
-    const float wx = site::outcrop.x() + x, wy = site::outcrop.y() + y;
-    return groundHeight(wx, wy) - 0.2f + site::outcropHeight * std::pow(1.0f - r * r, 0.6f)
-         * (0.8f + 0.35f * noise.normalizedNoise(Vec3(wx * 0.7f, wy * 0.7f, 1.0f)));
-}
-
-static void buildOutcrop(Octree& octree) {
-    const float s = cfg::step;
-    const Vec3 c = site::outcrop;
-    const float R = site::outcropRadius;
-    // sandstone strata: colour bands by height, warped by noise
-    const Vec3 bands[4] = {Vec3(0.62f, 0.50f, 0.38f), Vec3(0.72f, 0.60f, 0.45f),
-                           Vec3(0.55f, 0.43f, 0.33f), Vec3(0.80f, 0.71f, 0.56f)};
-    for (float x = -R; x <= R; x += s)
-        for (float y = -R; y <= R; y += s) {
-            float r = std::sqrt(x * x + y * y) / R;
-            if (r > 1.0f) continue;
-            float wx = c.x() + x, wy = c.y() + y;
-            float base = groundHeight(wx, wy) - 0.2f;
-            float top = outcropTop(x, y);
-            float shape = top - base;
-            // only the shell is visible: each column reaches down to its lowest neighbour
-            float lowest = std::min(std::min(outcropTop(x - s, y), outcropTop(x + s, y)),
-                                    std::min(outcropTop(x, y - s), outcropTop(x, y + s)));
-            float from = std::max(base, std::min(top - 2.0f * s, lowest));
-            for (float z = from; z <= top; z += s) {
-                Vec3 p(wx, wy, z);
-                float warp = z + 0.25f * noise.normalizedNoise(Vec3(wx * 0.4f, wy * 0.4f, 7.0f));
-                int band = int(std::floor(warp / 0.45f)) & 3;
-                bool mossy = z > top - 1.5f * s && shape > 0.6f
-                          && noise.normalizedNoise(Vec3(wx * 0.9f, wy * 0.9f, 11.0f)) > 0.45f;
-                bool vein = std::abs(z - (base + 1.1f + 0.3f * std::sin(wx * 1.7f))) < 0.06f
-                         && wy < c.y() - 0.5f && frand(0.0f, 1.0f) < 0.7f;
-                if (mossy)
-                    octree.addVoxel(p, cfg::OID_MOSS, s, mat::make(Vec3(0.12f, 0.26f, 0.07f), 0.98f));
-                else if (vein)
-                    octree.addVoxel(p, cfg::OID_GOLD, s, mat::make(Vec3(1.0f, 0.77f, 0.33f), 0.3f, 1.0f));
-                else
-                    octree.addVoxel(p, cfg::OID_ROCK, s, mat::make(bands[band], 0.88f));
-            }
-        }
-}
-
 ///@brief One hexagonal quartz prism with a pyramid tip, growing from base along axis
 static void quartzPrism(Octree& octree, const Vec3& base, Vec3 axis, float radius, float length, bool amethyst) {
     axis.normalize();
@@ -571,10 +553,10 @@ static void quartzPrism(Octree& octree, const Vec3& base, Vec3 axis, float radiu
     }
 }
 
-///@brief Where the quartz cluster grows: the outcrop's south flank, facing the pond and the sun
+///@brief Where the quartz cluster grows: the mound's south flank, facing the pond and the sun
 static Vec3 quartzAnchor() {
-    Vec3 anchor = site::outcrop + Vec3(0.6f, -site::outcropRadius * 0.8f, 0.0f);
-    anchor.z() = groundHeight(anchor.x(), anchor.y()) + 0.35f;
+    Vec3 anchor = site::mound + Vec3(0.6f, -site::moundRadius * 0.7f, 0.0f);
+    anchor.z() = groundHeight(anchor.x(), anchor.y());
     return anchor;
 }
 
@@ -611,7 +593,7 @@ static void buildObsidian(Octree& octree) {
 
 
 static VoxelMat leafMat(const Vec3& albedo) {
-    return mat::plant(albedo, 0.5f, 0.8f, 0.15f);
+    return mat::plant(albedo, 0.85f, 0.8f, 0.15f);
 }
 
 static void leafCluster(Octree& octree, const Vec3& center, float radius, float s = cfg::leafStep, int oid = cfg::OID_LEAF) {
@@ -707,7 +689,7 @@ static void coniferAt(Octree& octree, float x, float y, float size, const TreeSt
             float ang = frand(0.0f, 6.2832f);
             Vec3 p = base + Vec3(r * std::cos(ang), r * std::sin(ang), z0 + h);
             octree.addVoxel(p, st.needleOid, ls,
-                            mat::plant(Vec3(0.07f, 0.20f, 0.09f), 0.6f, 0.3f, 0.1f));
+                            mat::plant(Vec3(0.07f, 0.20f, 0.09f), 0.85f, 0.3f, 0.1f));
         }
     }
 }
@@ -717,12 +699,12 @@ static void buildConifer(Octree& octree) {
 }
 
 ///@brief Whether a plant of the given reach can stand at (x, y): clear of the pond, the streams,
-///       the paths, the outcrop, the campfire and the world's edge
+///       the paths, the mound, the campfire and the world's edge
 static bool clearForPlant(float x, float y, float reach) {
     if (std::abs(x) > cfg::groundHalf - 10.0f || std::abs(y) > cfg::groundHalf - 10.0f) return false;
     const Eigen::Vector2f q(x, y);
     if ((q - site::pond.head<2>()).norm() < site::pondRadius * 1.45f + reach) return false;
-    if ((q - site::outcrop.head<2>()).norm() < site::outcropRadius + 1.0f + reach) return false;
+    if ((q - site::mound.head<2>()).norm() < site::moundRadius + 1.0f + reach) return false;
     if ((q - site::campfire.head<2>()).norm() < 5.0f + reach) return false;
     if ((q - site::obsidian.head<2>()).norm() < 2.0f + reach) return false;
     const std::vector<StreamPoint>* streams[2] = {&inletStream(), &outletStream()};
@@ -794,15 +776,14 @@ static void buildGrassAndFlowers(Octree& octree) {
         int oid = 0;
         groundMaterial(x, y, h, oid);
         if (oid != cfg::OID_SOIL) continue;   // grass only grows in the meadow
-        if ((Eigen::Vector2f(x, y) - site::outcrop.head<2>()).norm() < site::outcropRadius + 0.2f) continue;
         Vec3 col = Vec3(0.24f, 0.48f, 0.12f) * (0.8f + 0.2f * float(int(frand(0.0f, 3.0f))));   // three shades per tuft
         int blades = 3 + int(rng() % 3);
         for (int b = 0; b < blades; ++b) {
-            Vec3 root(x + frand(-0.06f, 0.06f), y + frand(-0.06f, 0.06f), h + cfg::step * 0.5f);
+            Vec3 root(x + frand(-0.06f, 0.06f), y + frand(-0.06f, 0.06f), h + (cfg::step + s) * 0.5f);
             Vec3 lean(frand(-0.15f, 0.15f), frand(-0.15f, 0.15f), 1.0f);
             float len = frand(0.12f, 0.3f);
             for (float t = 0.0f; t < len; t += s)
-                octree.addVoxel(root + lean.normalized() * t, cfg::OID_GRASS, s, mat::plant(col, 0.6f, 0.7f, 0.15f));
+                octree.addVoxel(root + lean.normalized() * t, cfg::OID_GRASS, s, mat::plant(col, 0.85f, 0.7f, 0.15f));
         }
         if (i % 9 == 0) {   // a flower: stem plus a petal disc
             const Vec3 petals[3] = {Vec3(0.95f, 0.82f, 0.10f), Vec3(0.55f, 0.25f, 0.75f), Vec3(0.95f, 0.95f, 0.92f)};
@@ -860,7 +841,7 @@ static void buildCampfire(Octree& octree) {
         float r = frand(0.12f, 0.18f), g = frand(0.35f, 0.5f);
         for (float x = -r; x <= r; x += s)
             for (float y = -r; y <= r; y += s)
-                for (float z = 0.0f; z <= r * 1.4f; z += s) {
+                for (float z = -r * 0.6f; z <= r * 1.4f; z += s) {
                     if (Vec3(x / r, y / r, (z - r * 0.4f) / r).squaredNorm() > 1.0f) continue;
                     octree.addVoxel(sc + Vec3(x, y, z), cfg::OID_STONE, s, mat::make(Vec3(g, g, g * 1.02f), 0.85f));
                 }
@@ -981,7 +962,7 @@ static Vec3 aboveGround(float x, float y, float height) {
 static std::vector<LightingPass> lightingPasses() {
 return {
     {"day",    Vec3(0.40f, -0.35f, 0.85f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.0f},
-    {"sunset", Vec3(0.85f, -0.45f, 0.14f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.35f},
+    {"sunset", Vec3(0.574f, -0.819f, 0.045f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.35f},
     {"night",  -Vec3::UnitZ(), 0.0f, Vec3(-0.35f, 0.25f, 0.75f).normalized(), 0.02f, 0.15f},
 };
 }
@@ -997,12 +978,18 @@ static void setupWorldPhysics(Octree& octree) {
 }
 
 ///@brief Builds the whole world into octree, printing what it is building
+static void smoothSurfaces(Octree& octree) {
+    const int ground[] = {cfg::OID_SOIL, cfg::OID_PATH, cfg::OID_SAND, cfg::OID_MUD, cfg::OID_GRAVEL, cfg::OID_MOSS, cfg::OID_GOLD};
+    for (int id : ground) octree.setObjectSmoothness(id, 0.6f);
+    octree.setObjectSmoothness(cfg::OID_BARK, 1.0f);
+    octree.setObjectSmoothness(cfg::OID_LOG, 1.0f);
+}
+
 static void buildWorld(Octree& octree) {
     std::cout << "Terrain and pond..." << std::endl;
     size_t terrain = buildTerrain(octree);
     std::cout << "  ground and water voxels: " << terrain << std::endl;
     std::cout << "Stone..." << std::endl;
-    buildOutcrop(octree);
     buildQuartzCluster(octree);
     buildObsidian(octree);
     std::cout << "Plants..." << std::endl;
@@ -1016,4 +1003,5 @@ static void buildWorld(Octree& octree) {
     std::cout << "Campfire..." << std::endl;
     buildCampfire(octree);
     buildLogAndMushrooms(octree);
+    smoothSurfaces(octree);
 }

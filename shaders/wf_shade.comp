@@ -4,6 +4,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "wf_common.glsl"
 
+///@property How far above a smooth surface its light rays start, in voxels, clear of the steps around the hit
+const float SMOOTH_LIFT = 1.5;
 
 const float SHADOW_FULL_SKYLIGHT = 0.2;
 const float SHADOW_MIN_CHANCE = 0.1;
@@ -113,6 +115,21 @@ void main() {
         normal = exitNormal;
         entering = 0;
         offsetNorm = -normal;
+    }
+
+    if (entering == 1 && BRICK_INFO(hitId.brick).normalOffset != 0xFFFFFFFFu) {
+        ivec3 cell;
+        int level;
+        brickIdCell(hitId, cell, level);
+        offsetNorm = smoothNormal(hitId.brick, cell, level, normal, dir);
+        if (offsetNorm != normal) {
+            vec3 lifted = hitPoint + offsetNorm * hitData.size * SMOOTH_LIFT;
+            GPUBrick g = BRICK(hitId.brick);
+            ivec3 over = ivec3(floor((lifted - brickMin(g)) / hitData.size));
+            bool inBrick = over == clamp(over, ivec3(0), ivec3(brickLevelDim(level) - 1));
+            if (inBrick && brickOccupied(g, hitId.brick, over, level)) offsetNorm = normal;
+            else hitPoint = lifted;
+        }
     }
 
     bool continuePath = true;
@@ -404,7 +421,7 @@ void main() {
                     float NdotH_nee = max(0.0, dot(offsetNorm, H_nee));
                     float VdotH_nee = max(0.0, dot(V, H_nee));
                     vec3 F_nee = F0 + (vec3(1.0) - F0) * pow(1.0 - min(1.0, VdotH_nee), 5.0);
-                    vec3 diffuseBRDF = albedo.rgb * (vec3(1.0) - F_nee) / PI + sheenAt(surfaceMat.look, VdotH_nee);
+                    vec3 diffuseBRDF = albedo.rgb * (vec3(1.0) - F_nee) / PI + sheenAt(surfaceMat.materialProps, albedo.rgb, VdotH_nee);
                     float Dn = ggxD(NdotH_nee, alpha2);
                     float Gn = smith(NdotV, alpha2) * smith(NdotL, alpha2);
                     vec3 specBRDF = F_nee * (Dn * Gn / max(1e-5, 4.0 * NdotV * NdotL));
@@ -468,7 +485,7 @@ void main() {
                 float NdotHs = max(0.0, dot(offsetNorm, Hs));
                 float VdotHs = max(0.0, dot(V, Hs));
                 vec3 Fs = F0 + (vec3(1.0) - F0) * pow(1.0 - min(1.0, VdotHs), 5.0);
-                vec3 diffuseBRDF = albedo.rgb * (vec3(1.0) - Fs) / PI + sheenAt(surfaceMat.look, VdotHs);
+                vec3 diffuseBRDF = albedo.rgb * (vec3(1.0) - Fs) / PI + sheenAt(surfaceMat.materialProps, albedo.rgb, VdotHs);
                 float Gs = smith(NdotV, alpha2) * smith(NdotL, alpha2);
                 vec3 specBRDF = Fs * (ggxD(NdotHs, alpha2) * Gs / max(1e-5, 4.0 * NdotV * NdotL));
                 vec3 evalBRDF = diffuseBRDF * opacity * (1.0 - metallic) + specBRDF;
@@ -539,7 +556,7 @@ void main() {
                 weight = through / (pdiff - pfront);
             } else {
                 newOrigin = hitPoint + offsetNorm * DIST_EPSILON;
-                weight = (albedo.rgb * (vec3(1.0) - F) + PI * sheenAt(surfaceMat.look, dot(V, normalize(V + newDir)))) * opacity / pfront;
+                weight = (albedo.rgb * (vec3(1.0) - F) + PI * sheenAt(surfaceMat.materialProps, albedo.rgb, dot(V, normalize(V + newDir)))) * opacity / pfront;
             }
             lastBounceSpecular = false;
         } else {
