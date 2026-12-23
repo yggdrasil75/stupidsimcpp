@@ -1,8 +1,25 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 #include "wf_common.glsl"
 
+
+const float SHADOW_FULL_SKYLIGHT = 0.2;
+const float SHADOW_MIN_CHANCE = 0.1;
+
+///@brief Russian roulette: shadow rays that are dim next to the skylight are traced only some of the time, and
+///       count for more when they are
+///@param thp Throughput the ray carries, raised to make up for the rays dropped
+bool keepShadowRay(vec3 contrib, inout vec3 thp, inout uint rng) {
+    float lum = dot(contrib * thp, vec3(0.2126, 0.7152, 0.0722));
+    float full = SHADOW_FULL_SKYLIGHT * dot(cam.skylight, vec3(0.2126, 0.7152, 0.0722));
+    if (lum >= full) return true;
+    float chance = max(lum / full, SHADOW_MIN_CHANCE);
+    if (nextFloat(rng) >= chance) return false;
+    thp /= chance;
+    return true;
+}
 
 void main() {
     uint gid = gl_GlobalInvocationID.x;
@@ -25,11 +42,11 @@ void main() {
     int transp = PC_GET_TRANS(p.u0.w);
     int volum  = PC_GET_VOLUM(p.u0.w);
     int mediumObjId    = p.i1.x;
-    int mediumVoxelIdx = p.i1.y;
+    int mediumPal      = p.i1.y;
     bool lastBounceSpecular = (p.i1.w & FLAG_SPECULAR) != 0;
 
     float t = pathsHit[slot].t;
-    uint hitIndexU = pathsHit[slot].hitIndex;
+    VoxelId hitId = VoxelId(pathsHit[slot].hitIndex, GET_HIT_CELL(p.i1.w));
     float prevPdf = pathsHit[slot].misc;
     uint prevSlot = pathsHit[slot].neeSlot;
     float prevVarL = pathsHit[slot].varLight;
@@ -41,12 +58,11 @@ void main() {
     uint outSlot = WF_NO_SLOT;
     float outVarL = 0.0;
     float outVarB = 0.0;
-    if (hitIndexU == WF_NO_HIT) return;
-    int hitIndex = int(hitIndexU);
+    if ((p.i1.w & FLAG_HITFOUND) == 0) return;
 
     remainingMaxDist -= t;
 
-    GPURenderData hitData = brickPoint(hitIndex);
+    GPURenderData hitData = brickPoint(hitId);
     vec3 invD = safe_invDir(dir);
     float tExit;
     vec3 normal;
@@ -59,7 +75,7 @@ void main() {
     bool isTransmissionInteraction = false;
 
     if (mediumObjId != -1 && hitData.objectId == mediumObjId) {
-        int curIdx = hitIndex;
+        VoxelId cur = hitId;
         vec3 exitPoint = hitPoint;
         vec3 exitNormal = normal;
         float walked = 0.0;
@@ -72,30 +88,31 @@ void main() {
             exitNormal = n2;
         }
         for (int w = 0; w < MEDIUM_WALK_MAX; ++w) {
-            int nextIdx = nextMediumVoxel(exitPoint, exitNormal, mediumObjId, curIdx);
-            if (nextIdx == -1) break;
-            curIdx = nextIdx;
-            uint nb = uint(curIdx) / uint(BRICK_ID_STRIDE);
-            if (bricks[nb].uniformPal != 0u) {
-                walked += crossUniformBrick(nb, dir, invD, exitPoint, exitNormal, curIdx);
+            VoxelId next = nextMediumVoxel(exitPoint, exitNormal, mediumObjId, cur);
+            if (next.cell < 0) break;
+            cur = next;
+            uint nb = cur.brick;
+            GPUBrick solid = BRICK(nb);
+            if (brickSolidPalette(solid) != 0u) {
+                walked += crossUniformBrick(solid, nb, dir, invD, exitPoint, exitNormal, cur);
                 continue;
             }
             float tIn2, tOut2;
             vec3 n2, p2;
-            rayCubeIntersect(exitPoint + dir * DIST_EPSILON, dir, invD, brickPoint(curIdx), tIn2, n2, p2, tOut2);
+            rayCubeIntersect(exitPoint + dir * DIST_EPSILON, dir, invD, brickPoint(cur), tIn2, n2, p2, tOut2);
             walked += tIn2;
             exitPoint = p2;
             exitNormal = n2;
         }
-        mediumSegment(curIdx, walked, throughput, radiance);
+        mediumPal = int(brickIdPalette(cur));
+        mediumSegment(mediumPal, walked, throughput, radiance);
         remainingMaxDist -= walked;
-        hitIndex = curIdx;
-        hitData = brickPoint(curIdx);
+        hitId = cur;
+        hitData = brickPoint(cur);
         hitPoint = exitPoint;
         normal = exitNormal;
         entering = 0;
         offsetNorm = -normal;
-        mediumVoxelIdx = curIdx;
     }
 
     bool continuePath = true;
@@ -155,7 +172,8 @@ void main() {
             if (prevPdf > 0.0 && cam.emissiveCount > 0) {
                 vec3 faceN;
                 uint hitLight = lightProxyIndexAt(hitPoint, hitData);
-                GPURenderData hitProxy = hitLight != 0xFFFFFFFFu ? points[hitLight] : hitData;
+                GPURenderData hitProxy = hitData;
+                if (hitLight != 0xFFFFFFFFu) hitProxy = points[hitLight];
                 float area = lightFaceArea(hitProxy, prevVertex, faceN);
                 float cosAtLight = dot(faceN, -dir);
                 bool sameFace = dot(faceN, normal) > 0.5;
@@ -261,11 +279,6 @@ void main() {
                 uint cl = lightGrid[lightCell.x + min(uint(nextFloat(grng) * float(lightCell.y)), lightCell.y - 1u)];
                 LightCluster lc = lightClusters[cl];
                 uint cIdx = emissiveIndices[lc.first + min(uint(nextFloat(grng) * float(lc.count)), lc.count - 1u)];
-                if (cIdx == uint(hitIndex)) {
-                    res.M += 1.0;
-                    continue;
-                }
-
                 float pHat = reservoirTargetAt(cs, cIdx);
                 if (pHat <= 0.0) {
                     res.M += 1.0;
@@ -410,8 +423,10 @@ void main() {
                     sr.lightIdx = emissivePtIdx;
                     sr.thp      = throughput;
                     sr.kind     = SHADOW_KIND_LIGHT;
-                    uint si = atomicAdd(ctr.shadowCount, 1u);
-                    shadowQueue[si] = sr;
+                    if (keepShadowRay(sr.contrib, sr.thp, grng)) {
+                        uint si = atomicAdd(ctr.shadowCount, 1u);
+                        shadowQueue[si] = sr;
+                    }
                 }
             }
         }
@@ -428,8 +443,9 @@ void main() {
             vec3 L;
             vec3 E;          // light over the sample's density, MIS included
             if (pickBody) {
-                int li = min(int(nextFloat(rng) * float(cam.skyLightCount)), cam.skyLightCount - 1);
-                E = sampleSkyLight(li, nextFloat(rng), nextFloat(rng), L) * (float(cam.skyLightCount) / pBody);
+                float pLight;
+                int li = pickSkyLight(nextFloat(rng), pLight);
+                E = sampleSkyLight(li, nextFloat(rng), nextFloat(rng), L) / (pLight * pBody);
             } else {
                 // mirrored about the normal as wf_extend will see it (packed), so both get the same density
                 outSkyNormal = packNormalOct(offsetNorm);
@@ -459,8 +475,10 @@ void main() {
                 sr.lightIdx = 0xFFFFFFFFu;   // the sky: no light voxel to skip, no distance fog
                 sr.thp      = throughput;
                 sr.kind     = SHADOW_KIND_SKY;
-                uint si = atomicAdd(ctr.shadowCount, 1u);
-                shadowQueue[si] = sr;
+                if (keepShadowRay(sr.contrib, sr.thp, grng)) {
+                    uint si = atomicAdd(ctr.shadowCount, 1u);
+                    shadowQueue[si] = sr;
+                }
             }
         }
 
@@ -548,10 +566,10 @@ void main() {
                     }
                     if (entering == 1) {
                         mediumObjId = hitData.objectId;
-                        mediumVoxelIdx = hitIndex;
+                        mediumPal = int(brickIdPalette(hitId));
                     } else {
                         mediumObjId = -1;
-                        mediumVoxelIdx = -1;
+                        mediumPal = -1;
                     }
                 }
             }
@@ -602,7 +620,7 @@ void main() {
     p.u0.z = grng;
     p.u0.w = PC_PACK(bounce, transp, volum);
     p.i1.x = mediumObjId;
-    p.i1.y = mediumVoxelIdx;
+    p.i1.y = mediumPal;
     p.i1.w = (p.i1.w & ~FLAG_SPECULAR) | (lastBounceSpecular ? FLAG_SPECULAR : 0);
     p.i1.w &= ~FLAG_HITFOUND;
 

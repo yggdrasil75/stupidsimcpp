@@ -1,43 +1,83 @@
-const uint BRICK_OCC_STRIDE = 19u;
+#define BRICK_DIM 8
+#define BRICK_VOXELS 512
 
-uint brickObject(uint b) { return bricks[b].object & 0xFFFFFFu; }
-uint brickFarLevel(uint b) { return bricks[b].object >> 24u; }
-uint brickObjectId(uint b) { return objectHeaders[brickObject(b)].objectId; }
-uint brickPaletteBase(uint b) { return objectHeaders[brickObject(b)].paletteOffset; }
-float brickPitch(uint b) { return objectHeaders[brickObject(b)].voxelSize * float(1u << (3u * brickFarLevel(b))); }
-vec3 brickOrigin(uint b) {
-    uint o = brickObject(b);
-    return vec3(objectHeaders[o].originX, objectHeaders[o].originY, objectHeaders[o].originZ);
+struct GPUBrick {
+    float x;
+    float y;
+    float z;
+    float pitch;
+    uint bounds;
+    uint coarse[3];
+};
+
+struct GPUBrickInfo {
+    uint objectId;
+    uint paletteOffset;
+    uint matWordOffset;
+};
+
+struct GPUPaletteEntry {
+    uint colorRGBA8;
+    uint renderMatIdx;
+    uint physMatIdx;
+    uint flags;
+};
+
+layout(constant_id = 0) const uint BRICK_BANKS = 1u;
+layout(constant_id = 1) const uint BRICK_BANK_BITS = 25u;
+layout(constant_id = 2) const uint BRICK_MAT_BANK_BITS = 29u;
+const uint BRICK_MAX_BANKS = 16u;
+const uint BRICK_OCC_STRIDE = 16u;
+layout(std430, binding = BRICK_BINDING_BASE + 0) readonly buffer BrickBuffer { GPUBrick bricks[]; } brickBanks[BRICK_MAX_BANKS];
+layout(std430, binding = BRICK_BINDING_BASE + 1) readonly buffer BrickMats { uint words[]; } matBanks[BRICK_MAX_BANKS];
+layout(std430, binding = BRICK_BINDING_BASE + 2) readonly buffer BrickOcc { uint occ[]; } occBanks[BRICK_MAX_BANKS];
+layout(std430, binding = BRICK_INFO_BINDING) readonly buffer BrickInfos { GPUBrickInfo infos[]; } infoBanks[BRICK_MAX_BANKS];
+layout(std430, binding = BRICK_BINDING_BASE + 3) readonly buffer BrickPalette { GPUPaletteEntry palette[]; };
+
+uint brickBank(uint b) { return BRICK_BANKS == 1u ? 0u : b >> BRICK_BANK_BITS; }
+uint brickInBank(uint b) { return BRICK_BANKS == 1u ? b : b & ((1u << BRICK_BANK_BITS) - 1u); }
+
+#define BRICK(b) brickBanks[nonuniformEXT(brickBank(b))].bricks[brickInBank(b)]
+#define BRICK_INFO(b) infoBanks[nonuniformEXT(brickBank(b))].infos[brickInBank(b)]
+
+uint brickOccWord(uint b, uint word) {
+    return occBanks[nonuniformEXT(brickBank(b))].occ[brickInBank(b) * BRICK_OCC_STRIDE + word];
 }
-uint brickOccBase(uint b) { return b * BRICK_OCC_STRIDE; }
+uint brickMatWord(uint i) {
+    if (BRICK_BANKS == 1u) return matBanks[0].words[i];
+    return matBanks[nonuniformEXT(i >> BRICK_MAT_BANK_BITS)].words[i & ((1u << BRICK_MAT_BANK_BITS) - 1u)];
+}
+
+vec3 brickMin(GPUBrick h) { return vec3(h.x, h.y, h.z); }
+uint brickSolidPalette(GPUBrick h) { return (h.bounds >> 18u) & 0x1FFu; }
+uint brickFarLevel(GPUBrick h) { return (h.coarse[2] >> 22u) & 3u; }
 
 uint brickLowBits(uint word, int n) { return n <= 0 ? 0u : bitCount(word & (0xFFFFFFFFu >> uint(32 - n))); }
 
-uint brickRank(uint b, int level, int slot) {
-    uint base = brickOccBase(b);
+uint brickRank(GPUBrick h, uint b, int level, int slot) {
     if (level == 0) {
         uint r = 0u;
         int w = slot >> 5;
-        for (int k = 0; k < w; ++k) r += bitCount(brickOccWords[base + uint(k)]);
-        return r + brickLowBits(brickOccWords[base + uint(w)], slot & 31);
+        for (int k = 0; k < w; ++k) r += bitCount(brickOccWord(b, uint(k)));
+        return r + brickLowBits(brickOccWord(b, uint(w)), slot & 31);
     }
-    uint r = bricks[b].voxelCount;
-    uint l1lo = brickOccWords[base + 16u];
-    uint l1hi = brickOccWords[base + 17u];
-    if (level == 1) return slot < 32 ? r + brickLowBits(l1lo, slot) : r + bitCount(l1lo) + brickLowBits(l1hi, slot - 32);
-    r += bitCount(l1lo) + bitCount(l1hi);
-    uint l23 = brickOccWords[base + 18u] & 0xFFu;
+    uint r = (h.coarse[2] >> 9u) & 0x3FFu;
+    if (level == 1) return slot < 32 ? r + brickLowBits(h.coarse[0], slot) : r + bitCount(h.coarse[0]) + brickLowBits(h.coarse[1], slot - 32);
+    r += bitCount(h.coarse[0]) + bitCount(h.coarse[1]);
+    uint l23 = h.coarse[2] & 0xFFu;
     if (level == 2) return r + brickLowBits(l23, slot);
     return r + bitCount(l23);
 }
 
-uint brickLocalEntry(uint b, int level, int slot) {
-    uint code = (bricks[b].occBounds >> 18u) & 7u;
-    uint off = bricks[b].matWordOffset;
-    if (code == 0u) return off;
+///@brief Index in palette of the entry a cell uses
+uint brickCellPalette(GPUBrick h, uint b, int level, int slot) {
+    uint code = (h.coarse[2] >> 19u) & 7u;
+    GPUBrickInfo info = BRICK_INFO(b);
+    if (code == 0u) return info.paletteOffset + info.matWordOffset;
+    uint off = info.matWordOffset;
     uint bits = 1u << (code - 1u);
     uint paletteWords = max(1u, (1u << bits) >> 2u);
-    uint bit = brickRank(b, level, slot) * bits;
-    uint idx = (brickMatWords[off + paletteWords + (bit >> 5u)] >> (bit & 31u)) & ((1u << bits) - 1u);
-    return (brickMatWords[off + (idx >> 2u)] >> ((idx & 3u) * 8u)) & 0xFFu;
+    uint bit = brickRank(h, b, level, slot) * bits;
+    uint idx = (brickMatWord(off + paletteWords + (bit >> 5u)) >> (bit & 31u)) & ((1u << bits) - 1u);
+    return info.paletteOffset + ((brickMatWord(off + (idx >> 2u)) >> ((idx & 3u) * 8u)) & 0xFFu);
 }

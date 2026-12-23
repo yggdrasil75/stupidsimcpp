@@ -20,6 +20,9 @@
 #include <mutex>
 #include <shared_mutex>
 #include <map>
+#include <tuple>
+#include <bit>
+#include <numeric>
 #include <unordered_set>
 #include <unordered_map>
 #include <cstring>
@@ -348,7 +351,7 @@ private:
     ///@brief One object of a size scan
     struct VoxelSizeScan {
         std::shared_ptr<GridObject> object;
-        float smallest = 0.0f;   ///< smallest voxel seen, 0 for none
+        float smallest = 0.0f;
     };
 
     ///@brief Finds the smallest voxel of each object in scans, over the loaded part of a subtree
@@ -416,23 +419,27 @@ private:
     mutable size_t skyDataCacheW_ = 0;
     mutable size_t skyDataCacheH_ = 0;
     mutable uint64_t skyDataCacheVersion_ = ~0ull;
-    std::vector<float> skyImportance_;              ///< sky sampling distribution (buildSkyImportance)
-    uint64_t skyImportanceVersion_ = ~0ull;         ///< skyboxVersion_ it was built for
+    mutable uint64_t skyDataId_ = 0;
+    static inline std::atomic<uint64_t> skyDataIds_{0};
+    ///@property A sky turning further than this at once (2 degrees) drops the temporal history
+    static constexpr float SKY_JUMP_ANGLE = 0.035f;
+    std::vector<float> skyImportance_;
+    uint64_t skyImportanceVersion_ = ~0ull;
     std::atomic<uint64_t> skyboxVersion_{0};
 
     // Temporal history cuts: the superblended renderer drops its history by itself when the
     // camera jumps or the lighting changes abruptly, so callers never have to
-    std::atomic<uint64_t> lightingCutVersion_{0};   ///< bumped by abrupt lighting edits only
-    uint64_t historyLightingVersion_ = ~0ull;        ///< lightingCutVersion_ the history was built under
-    Camera historyCamera_;                           ///< camera of the last superblended frame
+    std::atomic<uint64_t> lightingCutVersion_{0};
+    uint64_t historyLightingVersion_ = ~0ull;
+    Camera historyCamera_;
     bool historyCameraValid_ = false;
-    float cutDistance_ = 1.0f;                       ///< camera move per frame that counts as a cut
-    float detailSamples_ = 0.0f;                     ///< detail pass budget, samples per output pixel (0 = off)
-    int lightingInterval_ = 1;                       ///< superblended frames per path traced lighting update
-    int framesSinceLighting_ = 0;                    ///< superblended frames since the last path trace
-    int lightingLowW_ = 0;                           ///< path tracing size of the last path trace
+    float cutDistance_ = 1.0f;
+    float detailSamples_ = 0.0f;
+    int lightingInterval_ = 1;
+    int framesSinceLighting_ = 0;
+    int lightingLowW_ = 0;
     int lightingLowH_ = 0;
-    float cutCosAngle_ = 0.9659258f;                 ///< cos of the turn per frame that counts as a cut (15 degrees)
+    float cutCosAngle_ = 0.9659258f;
 
     ///@brief Queue storing background tasks
     mutable std::queue<std::function<void()>> taskQueue_;
@@ -863,6 +870,7 @@ public:
             skyDataCacheW_ = skyW;
             skyDataCacheH_ = skyH;
             skyDataCacheVersion_ = ver;
+            skyDataId_ = ++skyDataIds_;
         }
         outW = skyDataCacheW_;
         outH = skyDataCacheH_;
@@ -913,6 +921,38 @@ public:
         skybox_.bakeBody(id);
         skyboxVersion_++;
         lightingCutVersion_++;
+    }
+
+    ///@brief Turns the whole sky, with its bodies and their light. The baked texture stays as it is
+    ///@param rotation A body added at direction d is seen at rotation * d
+    void setSkyRotation(const Eigen::Quaternionf& rotation) {
+        const Eigen::Quaternionf turned = rotation.normalized().conjugate();
+        if (turned.angularDistance(skybox_.skyRotation) > SKY_JUMP_ANGLE) lightingCutVersion_++;
+        skybox_.skyRotation = turned;
+    }
+    Eigen::Quaternionf getSkyRotation() const { return skybox_.skyRotation.conjugate(); }
+
+    ///@brief Colors and dims the sky and skylight without rebuilding the sky, for gradual changes
+    ///@param tint Linear factor, 1 for the sky as it was made
+    void setSkyTint(const Vec3& tint) { skybox_.tint = tint.cwiseMax(0.0f); }
+
+    ///@brief Changes a lit body's color and light without rebuilding the sky, for gradual changes
+    ///@param irradiance As in addSkyBody, above 0
+    void setSkyBodyLight(int id, uint8_t r, uint8_t g, uint8_t b, float irradiance) {
+        const std::map<int, CelestialBody>::iterator it = skybox_.bodies.find(id);
+        if (it == skybox_.bodies.end() || it->second.irradiance <= 0.0f) return;
+        it->second.r = r;
+        it->second.g = g;
+        it->second.b = b;
+        it->second.irradiance = std::max(irradiance, 1e-6f);
+    }
+
+    ///@brief Stops bodies that have set from lighting a flat world. Leave it off for planets
+    ///@param up Up over the whole world, or zero to turn it off
+    ///@param degreesBelow How far below level a body's top edge still gives light
+    void setSkyHorizon(const Vec3& up, float degreesBelow = 1.0f) {
+        skybox_.horizonUp = up.squaredNorm() > 0.0f ? Vec3(up.normalized()) : Vec3(Vec3::Zero());
+        skybox_.horizonAngle = degreesBelow * float(M_PI) / 180.0f;
     }
 
     ///@brief Blocks thread until all background task queues run empty
@@ -976,6 +1016,7 @@ private:
     float lodMinDistance_ = 100.0f;
     ///@property Bytes of full-detail brick data allowed (setBrickMemoryBudget), 0 for none
     uint64_t brickMemoryBudget_ = 0;
+    uint64_t brickLoadLimit_ = 0;
     ///@brief Precalculated square of lodMinDistance_
     float lodMinDistanceSq = 100 * 100;
     ///@brief Strict clipping boundary for rendering calculations
@@ -1970,11 +2011,13 @@ public:
         lodMinDistanceSq = dist * dist;
     }
 
-    ///@brief Memory for full-detail bricks: regions nearest the camera draw in full while their
-    ///       bricks fit, farther ones use far bricks, so the full-detail distance follows memory
-    ///       (the planet sim's memory-driven LOD distance). Replaces setLODMinDistance for bricks
-    ///@param megabytes Budget in MB, 0 to go back to the fixed LOD distance
+    ///@brief GPU memory for bricks. The nearest regions draw in full while they fit, the rest use far bricks
+    ///@param megabytes 0 for automatic: most of the GPU's memory, full detail out to setLODMinDistance
     void setBrickMemoryBudget(uint64_t megabytes) { brickMemoryBudget_ = megabytes * 1048576ull; }
+    ///@brief Most brick data to send to the GPU per frame, 0 to load everything a frame needs before drawing it
+    void setBrickLoadLimit(uint64_t megabytes) { brickLoadLimit_ = megabytes * 1048576ull; }
+    uint64_t getBrickLoadedBytes() const { return Grid::vkCtx.brickLoadedBytes; }
+    uint32_t getBrickRegionsWaiting() const { return Grid::vkCtx.brickRegionsWaiting; }
     uint64_t getBrickMemoryBudget() const { return brickMemoryBudget_ / 1048576ull; }
 
     ///@brief Distance out to which bricks drew in full detail last frame
@@ -3697,13 +3740,14 @@ private:
     BrickGPUData brickGpu_;
     ///@brief Emissive voxels of the brick world as light proxies, in the point-array format
     std::vector<GPURenderData> brickLightPoints_;
-    uint64_t lightsVersion_ = 1;                     ///< bumped by rebuildBrickLights
-    uint64_t uploadedLightsVersion_ = 0;             ///< lightsVersion_ last uploaded to the GPU
-    uint64_t uploadedMaterialVersion_ = ~0ull;       ///< material store version last uploaded
+    uint64_t lightsVersion_ = 1;
+    uint64_t uploadedLightsVersion_ = 0;
+    uint64_t uploadedMaterialVersion_ = ~0ull;
     std::vector<uint32_t> brickLightIndices_;
-    std::vector<GPULightCluster> brickLightClusters_;   ///< groups of nearby proxies (members contiguous in brickLightIndices_)
-    std::vector<uint32_t> brickLightClusterOf_;         ///< cluster of every proxy in brickLightPoints_
+    std::vector<GPULightCluster> brickLightClusters_;
+    std::vector<uint32_t> brickLightClusterOf_;
     uint64_t uploadedLightGridKey_ = 0;
+    float lightGridThreshold_ = 0.0f;
     ///@brief Rebuilds the light grid when the lights or the reach threshold changed: every
     ///       cluster's reach, and per world cell the clusters that reach it (see LIGHT_REACH_FRACTION)
     ///@param skyIrradiance Luminance of the sky bodies' irradiance (sets the reach threshold)
@@ -3715,7 +3759,7 @@ private:
     ///@brief What the last ensureBricksUploaded changed, for the radiance volume update
     bool brickUploadWasFull_ = false;
     std::vector<uint32_t> brickUploadTouched_;
-    std::vector<GPUAabb> brickUploadVacated_;   ///< boxes moving bricks left in the last upload
+    std::vector<GPUAabb> brickUploadVacated_;
     ///@property Bounds of every full-detail brick box, kept between frames (widened by changed boxes,
     ///       recomputed on a full upload)
     Vec3 brickBoundsMin_ = Vec3::Zero();
@@ -3841,8 +3885,8 @@ private:
     ///@brief An object drawn from a voxel list each frame instead of from the tree (setMovingObject)
     struct MovingObject {
         float voxelSize = 0.0f;
-        Vec3 anchor = Vec3::Zero();        ///< where the object is this frame
-        Vec3 extentMin = Vec3::Zero();     ///< box around the anchor its voxels stay in
+        Vec3 anchor = Vec3::Zero();
+        Vec3 extentMin = Vec3::Zero();
         Vec3 extentMax = Vec3::Zero();
         std::vector<ObjectVoxel> voxels;
         uint32_t renderMatIdx = 0;

@@ -25,19 +25,19 @@ public:
     ///@brief Colours of the parts: a bay with a white blaze
     struct Palette {
         Vec3 coat = Vec3(0.42f, 0.24f, 0.12f);
-        Vec3 points = Vec3(0.07f, 0.05f, 0.04f);    ///< mane, tail and lower legs
+        Vec3 points = Vec3(0.07f, 0.05f, 0.04f);
         Vec3 muzzle = Vec3(0.24f, 0.15f, 0.09f);
         Vec3 blaze = Vec3(0.90f, 0.88f, 0.84f);
         Vec3 hoof = Vec3(0.16f, 0.15f, 0.14f);
         Vec3 eye = Vec3(0.03f, 0.03f, 0.03f);
     };
 
-    Vec3 position = Vec3::Zero();   ///< on the ground, under the middle of the barrel
-    float yaw = 0.0f;               ///< heading, radians from +x toward +y
-    float pitch = 0.0f;             ///< body slope, radians, positive nose up
-    float scale = 1.0f;             ///< 1: about 1.6 m at the withers
-    float voxel = 0.05f;            ///< edge of the voxels it is built from
-    float stride = 3.2f;            ///< ground covered per gallop cycle at scale 1
+    Vec3 position = Vec3::Zero();
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    float scale = 1.0f;
+    float voxel = 0.05f;
+    float stride = 3.2f;
     Palette colors;
 
     ///@brief Advances the gallop for a distance travelled
@@ -116,7 +116,7 @@ public:
     }
 
 private:
-    float phase_ = 0.0f;   ///< gallop cycle, 0..1
+    float phase_ = 0.0f;
 
     ///@brief Rotation that tips the forward axis up by angle (radians) about the left axis
     static Mat3 pitchUp(float angle) {

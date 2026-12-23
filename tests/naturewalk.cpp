@@ -44,9 +44,10 @@ struct RenderSettings {
     int samplesPerPixel = 2;
     int minSamplesPerPixel = 1;
     int maxBounces = 4;
-    int lightingInterval = 1;   ///< frames per path traced lighting update (Octree::setLightingInterval)
-    bool supersampleFar = false;   ///< guide supersampling of small far voxels (Octree::setGuideSupersample)
-    int brickMemoryMB = 0;   ///< memory for full-detail bricks, 0 for the fixed LOD distance (Octree::setBrickMemoryBudget)
+    int lightingInterval = 1;
+    bool supersampleFar = false;
+    int brickMemoryMB = 0;
+    int brickLoadMB = 32;
     bool globalIllumination = true;
     bool useLod = true;
 };
@@ -60,10 +61,12 @@ public:
         setupWorldPhysics(octree);
         buildWorld(octree);
         octree.setLODMinDistance(1024);
+        octree.setBrickLoadLimit(uint64_t(rs.brickLoadMB));
         octree.setLODFalloff(0.01f);
         octree.setMaxDistance(4096);
         passes = lightingPasses();
         applyLighting(octree, passes[passIndex]);
+        octree.setSkyHorizon(Vec3::UnitZ());
 
         person.placeAt(octree, site::obsidian.x() + 3.0f, site::obsidian.y() - 3.0f, passThrough);
         person.yaw = std::atan2(site::pond.y() - person.position.y(), site::pond.x() - person.position.x());
@@ -74,7 +77,7 @@ public:
         cloth.roughness = 0.9f;
     }
 
-    VulkanWindow* window = nullptr;   ///< shows the frames (set by main)
+    VulkanWindow* window = nullptr;   
 
     void renderUI() {
         ImGuiIO& io = ImGui::GetIO();
@@ -92,6 +95,7 @@ public:
 private:
     Octree octree;
     std::vector<LightingPass> passes;
+    float skyTurn = 0.0f;
     int passIndex = 0;
 
     Character::BoxPerson person;
@@ -105,11 +109,11 @@ private:
     CameraMode cameraMode = CameraMode::WALK;
 
     // walk camera: orbits the character's head
-    float viewYaw = 0.0f;       ///< radians from +x toward +y, the way the camera looks
-    float viewPitch = -0.15f;   ///< radians, negative looks down
-    float viewDistance = 0.0f;  ///< from the head; 0 looks out of the eyes (first person)
-    float turnSpeed = 1.5f;     ///< Q/E, radians per second
-    float lookSpeed = 0.006f;   ///< MB3 drag, radians per pixel
+    float viewYaw = 0.0f;       
+    float viewPitch = -0.15f;   
+    float viewDistance = 0.0f;  
+    float turnSpeed = 1.5f;     
+    float lookSpeed = 0.006f;   
 
     // free camera, as in the editor
     float moveSpeed = 4.0f;
@@ -120,7 +124,7 @@ private:
     float orbitRadius = 6.0f;
     bool orbitInit = false;
 
-    float frameMs = 0.0f;             ///< CPU time to record and submit a frame
+    float frameMs = 0.0f;             
 
     // ---- walking ----
 
@@ -268,6 +272,8 @@ private:
                 applyLighting(octree, passes[passIndex]);
             }
         }
+        if (ImGui::SliderFloat("Turn the sky", &skyTurn, -180.0f, 180.0f, "%.1f deg"))
+            octree.setSkyRotation(Eigen::Quaternionf(Eigen::AngleAxisf(skyTurn * float(M_PI) / 180.0f, Vec3::UnitY())));
     }
 
     void drawRenderTab() {
@@ -294,10 +300,15 @@ private:
             ImGui::Checkbox("Global illumination", &rs.globalIllumination);
             ImGui::Checkbox("Use LOD", &rs.useLod);
         }
-        if (numI("Brick memory MB (0: off)", &rs.brickMemoryMB, 256)) {
+        if (numI("Brick memory MB (0: automatic)", &rs.brickMemoryMB, 256)) {
             rs.brickMemoryMB = std::max(rs.brickMemoryMB, 0);
             octree.setBrickMemoryBudget(uint64_t(rs.brickMemoryMB));
         }
+        if (numI("Brick load MB per frame (0: all)", &rs.brickLoadMB, 8)) {
+            rs.brickLoadMB = std::max(rs.brickLoadMB, 0);
+            octree.setBrickLoadLimit(uint64_t(rs.brickLoadMB));
+        }
+        ImGui::Text("Bricks on the GPU: %.0f MB, %u regions waiting", double(octree.getBrickLoadedBytes()) / 1048576.0, octree.getBrickRegionsWaiting());
         if (rs.brickMemoryMB > 0) {
             const float d = octree.getBrickFullDetailDistance();
             if (std::isinf(d)) ImGui::Text("Full detail everywhere");

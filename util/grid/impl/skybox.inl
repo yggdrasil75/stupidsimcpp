@@ -21,7 +21,13 @@ struct CelestialBody {
 struct Skybox {
     frame skybox;
     std::map<int, CelestialBody> bodies;
+    ///@property Turns a world direction into the sky's own space, where the texture and the bodies are
     Eigen::Quaternionf skyRotation;
+    ///@property Up over a flat world, zero where there is no one horizon
+    Vec3 horizonUp = Vec3::Zero();
+    float horizonAngle = 0.0f;
+    ///@property Linear factor on the sky's light, everywhere but on lit bodies
+    Vec3 tint = Vec3::Ones();
 
     Skybox(size_t w = 1024, size_t h = 1024) : skybox(w, h, frame::colormap::RGBA), skyRotation(Eigen::Quaternionf::Identity()) { }
 
@@ -41,18 +47,27 @@ struct Skybox {
         return Vec3(x, y, z);
     }
     
+    ///@brief Where a body is in the world as the sky is turned now
+    Vec3 bodyDirection(const CelestialBody& body) const { return skyRotation.conjugate() * body.direction; }
+
+    ///@brief Whether a body's whole disc is further below the horizon than horizonAngle
+    bool bodyHasSet(const CelestialBody& body) const {
+        if (horizonUp.squaredNorm() < 0.5f) return false;
+        return std::asin(std::clamp(bodyDirection(body).dot(horizonUp), -1.0f, 1.0f)) < -(horizonAngle + body.angularRadius);
+    }
+
+    ///@param dir Direction in the sky's own space
     std::vector<uint8_t> sample(const Vec3& dir) {
-        Vec3 rotatedDir = skyRotation * dir;
         for (auto it = bodies.rbegin(); it != bodies.rend(); ++it) {
             if (!it->second.baked) {
-                if (rotatedDir.dot(it->second.direction) >= it->second.cosAngularRadius) {
+                if (dir.dot(it->second.direction) >= it->second.cosAngularRadius) {
                     return {it->second.r, it->second.g, it->second.b, it->second.emittance};
                 }
             }
         }
 
         float u, v;
-        dirToUV(rotatedDir, u, v);
+        dirToUV(dir, u, v);
 
         u = std::clamp(u, 0.0f, 0.9999f);
         v = std::clamp(v, 0.0f, 0.9999f);

@@ -31,18 +31,18 @@ public:
         Vec3 shoes = Vec3(0.30f, 0.18f, 0.10f);
     };
 
-    Vec3 position = Vec3::Zero();   ///< between the feet, on the ground
-    float yaw = 0.0f;               ///< facing, radians from +x toward +y
-    float height = 1.8f;            ///< standing height
-    float voxel = 0.05f;            ///< edge of the voxels it is built from
-    bool drawHead = true;           ///< off for a camera looking out of the head
+    Vec3 position = Vec3::Zero();
+    float yaw = 0.0f;
+    float height = 1.8f;
+    float voxel = 0.05f;
+    bool drawHead = true;
     Palette colors;
 
-    float walkSpeed = 1.6f;         ///< metres per second
+    float walkSpeed = 1.6f;
     float runSpeed = 4.0f;
-    float turnRate = 10.0f;         ///< radians per second toward the direction of travel
+    float turnRate = 10.0f;
 
-    float stepHeight = 0.45f;       ///< highest ledge it steps up onto, for a 1.8 m person
+    float stepHeight = 0.45f;
     float gravity = 9.81f;
 
     ///@brief Top of the solid ground below a point
@@ -194,9 +194,9 @@ public:
 private:
     enum class Part { LEG, TORSO, ARM, HEAD };
 
-    float phase_ = 0.0f;       ///< walk cycle, radians
-    float stride_ = 0.0f;      ///< 0 standing, 1 running
-    float fallSpeed_ = 0.0f;   ///< metres per second, downward
+    float phase_ = 0.0f;
+    float stride_ = 0.0f;
+    float fallSpeed_ = 0.0f;
 
     ///@brief Colour of a part at a point given in the part's frame (x forward, z up, origin at
     ///       the box centre)

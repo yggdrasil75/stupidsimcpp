@@ -303,23 +303,29 @@ const std::vector<float>& Octree<T>::getSkyImportance() {
     return skyImportance_;
 }
 
-///@brief Puts the lit sky bodies (irradiance > 0) into the camera data as directional lights
+///@brief Puts the sky's rotation, tint and lit bodies (irradiance > 0) into the camera data
 static void fillSkyLights(const Skybox& sky, GPUCameraData& camData) {
     camData.skyLightCount = 0;
     for (std::map<int, CelestialBody>::const_iterator it = sky.bodies.begin(); it != sky.bodies.end(); ++it) {
         const CelestialBody& body = it->second;
-        if (body.irradiance <= 0.0f || camData.skyLightCount >= MAX_SKY_LIGHTS) continue;
+        if (body.irradiance <= 0.0f || camData.skyLightCount >= MAX_SKY_LIGHTS || sky.bodyHasSet(body)) continue;
+        const Vec3 dir = sky.bodyDirection(body);
         const int i = camData.skyLightCount++;
         const Vec3 colour = srgbToLinear(Vec3(body.r, body.g, body.b) / 255.0f) * body.irradiance;
-        camData.skyLightDir[i][0] = body.direction.x();
-        camData.skyLightDir[i][1] = body.direction.y();
-        camData.skyLightDir[i][2] = body.direction.z();
+        camData.skyLightDir[i][0] = dir.x();
+        camData.skyLightDir[i][1] = dir.y();
+        camData.skyLightDir[i][2] = dir.z();
         camData.skyLightDir[i][3] = body.cosAngularRadius;
         camData.skyLightE[i][0] = colour.x();
         camData.skyLightE[i][1] = colour.y();
         camData.skyLightE[i][2] = colour.z();
         camData.skyLightE[i][3] = 0.0f;
+        Eigen::Map<Vec3>(camData.skyLightDisc[i]) = srgbToLinear(Vec3(body.r, body.g, body.b) / 255.0f * (body.emittance / 255.0f));
     }
+    Eigen::Map<Eigen::Vector4f>(camData.skyRotation) = sky.skyRotation.coeffs();
+    Eigen::Map<Vec3>(camData.skyTint) = sky.tint;
+    camData.skylight = camData.skylight.cwiseProduct(sky.tint);
+    camData.bgColor = camData.bgColor.cwiseProduct(sky.tint);
 }
 
 ///@brief Path traces the low-resolution frame in tiles. Every tile reads its own camera
@@ -387,7 +393,7 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& cam, int heigh
     prepareBrickFrame(cam, emissiveCount);
     // distant bricks trace at coarser levels once a pixel covers two or more voxels
     vkCtx.setBrickLod(2.0f * std::tan(cam.fovRad() * 0.5f) / float(height), BRICK_LOD_LEVELS);
-    vkCtx.selectBrickRegions(cam.origin, lodMinDistance_, brickMemoryBudget_);
+    vkCtx.selectBrickRegions(brickGpu_, cam.origin, lodMinDistance_, brickMemoryBudget_, brickLoadLimit_);
 
     size_t skyW, skyH;
     const std::vector<Eigen::Vector4f>& skyData = getCachedSkyData(skyW, skyH);
@@ -403,9 +409,10 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& cam, int heigh
         0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, 1
     };
     size_t outSize = width * height * 5 * sizeof(float);
+    fillSkyLights(skybox_, camData);
     vkCtx.updateCommonBuffers(outSize, camData);
     vkCtx.updateCameraData(camData);
-    vkCtx.updateSkyboxBuffer(skyData);
+    vkCtx.updateSkyboxBuffer(skyData, skyDataId_);
 
     InFlightFrame pending;
     pending.width = width;
@@ -506,7 +513,7 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
 
     size_t skyW, skyH;
     const std::vector<Eigen::Vector4f>& skyData = getCachedSkyData(skyW, skyH);
-    vkCtx.updateSkyboxBuffer(skyData);
+    vkCtx.updateSkyboxBuffer(skyData, skyDataId_);
     vkCtx.updateSkyImportance(getSkyImportance());
 
     int lowW = std::max(1, static_cast<int>(width * ptScale));
@@ -520,11 +527,12 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
         width, height, 1, useLod ? 1 : 0, invFogRange, frameCounter_, (int)skyW, (int)skyH, 0, 1, 2,
         0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, 1
     };
+    fillSkyLights(skybox_, guideCamData);
     guideCamData.fogVolumeCount = int(fogVolumes_.size());   // uploaded below, before the guide runs
 
     vkCtx.updateCameraData(guideCamData);
     vkCtx.setBrickLod(2.0f * tanHalfFov / float(height), useLod ? BRICK_LOD_LEVELS : 0u);
-    vkCtx.selectBrickRegions(cam.origin, lodMinDistance_, brickMemoryBudget_);
+    vkCtx.selectBrickRegions(brickGpu_, cam.origin, lodMinDistance_, brickMemoryBudget_, brickLoadLimit_);
     const int minS = std::clamp(minSamplesPerPixel, 1, samplesPerPixel);
 
     GPUCameraData pbrCamData = {
@@ -681,7 +689,7 @@ void Octree<T>::rebuildBricks(float voxelSize) {
     brickGpu_ = brickFlatten(brickWorld_, dynamicObjects);
     markReusablePalette(brickGpu_);
     vkCtx.init();
-    vkCtx.uploadBricksFull(brickGpu_);
+    vkCtx.uploadBricksFull(brickGpu_, brickMemoryBudget_);
     for (auto& kv : brickWorld_.objects) {
         for (auto& b : kv.second.bricks) b.dirty = false;
         kv.second.dirty = false;
@@ -712,7 +720,7 @@ bool Octree<T>::touchedBricksCanEmit(const std::vector<uint32_t>& touched) const
     }
     int lastObject = INT32_MIN;
     for (uint32_t i : touched) {
-        const int oid = int(brickGpu_.objectHeaders[brickGpu_.bricks[i].object & 0xFFFFFFu].objectId);
+        const int oid = int(brickGpu_.infos[i].objectId);
         if (oid == lastObject) continue;
         lastObject = oid;
         auto it = brickWorld_.objects.find(oid);
@@ -812,7 +820,9 @@ static void clusterLights(const std::vector<GPURenderData>& points, const std::v
 
 template<typename T>
 void Octree<T>::updateLightGrid(float skyIrradiance, const Vec3& sceneMin, const Vec3& sceneMax) {
-    const float threshold = std::max(LIGHT_REACH_FLOOR, LIGHT_REACH_FRACTION * skyIrradiance);
+    float threshold = std::max(LIGHT_REACH_FLOOR, LIGHT_REACH_FRACTION * skyIrradiance);
+    if (threshold > lightGridThreshold_ * 0.8f && threshold < lightGridThreshold_ * 1.25f) threshold = lightGridThreshold_;
+    lightGridThreshold_ = threshold;
     uint32_t tbits;
     std::memcpy(&tbits, &threshold, sizeof(tbits));
     const uint64_t key = (lightsVersion_ << 32) ^ tbits;

@@ -15,7 +15,7 @@
 
 namespace ffv1 {
 
-static constexpr int CONTEXT_SIZE = 32;   ///< range coder states per context (RFC 9043 4.2)
+static constexpr int CONTEXT_SIZE = 32;   
 
 ///@brief The range coder's state transition tables, from the RFC's default_state_transition
 struct StateTables {
@@ -270,7 +270,7 @@ public:
     }
 
 private:
-    static constexpr int QUANT_LEVELS = 6;   ///< |difference| classes 0..5 per context input
+    static constexpr int QUANT_LEVELS = 6;   
 
     ///@brief The first half (0..127) of one context input's quantisation, as run lengths of
     ///       consecutive levels 0, 1, 2, ...: 0 | 1 | 2-3 | 4-6 | 7-11 | 12+
@@ -309,7 +309,7 @@ private:
     ///       samples on the left and one on the right (RFC 9043 3.1)
     struct PlaneRows {
         std::vector<int> storage;
-        int* row[3];   ///< 0 current, 1 above, 2 two above
+        int* row[3];   
         uint32_t width;
 
         explicit PlaneRows(uint32_t w) : storage(size_t(w + 3) * 3, 0), width(w) {

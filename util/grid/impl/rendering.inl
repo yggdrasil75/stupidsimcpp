@@ -25,35 +25,47 @@ struct alignas(16) GPURenderData {
 };
 
 struct alignas(16) GPUBrick {
-    int32_t bx;
-    int32_t by;
-    int32_t bz;
-    uint32_t object;
-    uint32_t matWordOffset;
-    uint32_t occBounds;
-    uint32_t uniformPal;
-    uint32_t voxelCount;
+    float x;
+    float y;
+    float z;
+    float pitch;
+    uint32_t bounds;
+    uint32_t coarse[3];
 };
 
-struct GPUObjectHeader {
-    float originX;
-    float originY;
-    float originZ;
-    float voxelSize;
+struct GPUBrickInfo {
     uint32_t objectId;
     uint32_t paletteOffset;
+    uint32_t matWordOffset;
 };
 
-///@property Palette codes (GPUBrickHeader::occBounds bits 18-20): bits per occupied cell 0, 1, 2, 4, 8
-static constexpr uint32_t BRICK_PAL_SHIFT = 18;
+static constexpr uint32_t BRICK_SOLID_SHIFT = 18;
+static constexpr uint32_t BRICK_COUNT_SHIFT = 9;
+static constexpr uint32_t BRICK_FAR_SHIFT = 22;
+///@property Palette codes (GPUBrick::coarse): bits per occupied cell 0, 1, 2, 4, 8
+static constexpr uint32_t BRICK_PAL_SHIFT = 19;
 inline uint32_t brickPaletteBits(uint32_t code) { return code == 0 ? 0u : (1u << (code - 1)); }
 inline uint32_t brickPaletteWords(uint32_t code) { 
     return code == 0 ? 0u : std::max(1u, (1u << brickPaletteBits(code)) / 4u);
 }
-inline uint32_t brickFarLevelOf(const GPUBrick& h) { return h.object >> 24; }
+inline uint32_t brickFarLevelOf(const GPUBrick& h) { return (h.coarse[2] >> BRICK_FAR_SHIFT) & 3u; }
 
-static constexpr float BRICK_REGION_SIZE = 32.0f;
-static constexpr uint32_t BRICK_FAR_LEVELS = 3;
+static constexpr uint32_t BRICK_FAR_LEVELS = 2;
+static constexpr uint32_t BRICK_LEVELS = BRICK_FAR_LEVELS + 1;
+static constexpr uint32_t BRICK_MAX_BANKS = 16;
+static constexpr uint32_t BRICK_OCC_FINE_WORDS = BRICK_OCC_WORDS * 2;
+static constexpr uint64_t BRICK_GPU_BYTES = sizeof(GPUBrick) + sizeof(GPUBrickInfo) + BRICK_OCC_FINE_WORDS * sizeof(uint32_t);
+static constexpr float BRICK_REGION_VOXELS = 512.0f;
+static constexpr float BRICK_REGION_PITCHES = 8.0f;
+
+///@brief A cube of space, `size` on a side
+struct BrickRegionKey {
+    float size;
+    int32_t x, y, z;
+    bool operator<(const BrickRegionKey& o) const {
+        return std::tie(size, x, y, z) < std::tie(o.size, o.x, o.y, o.z);
+    }
+};
 
 struct BrickRegion {
     float lo[3] = {0.0f, 0.0f, 0.0f};
@@ -63,6 +75,9 @@ struct BrickRegion {
     uint64_t fullBytes = 0;
     uint32_t first[BRICK_FAR_LEVELS + 1] = {};
     uint32_t count[BRICK_FAR_LEVELS + 1] = {};
+
+    ///@brief Whether its full detail comes and goes; moving objects and regions with no far bricks always keep theirs
+    bool streams() const { return !dynamic && count[1] > 0; }
 };
 
 struct alignas(16) GPUPaletteEntry {
@@ -84,9 +99,7 @@ struct GPUAabb {
 struct BrickGPUData {
     float voxelSize = 0.0f;
     std::vector<GPUBrick> bricks;
-    std::vector<GPUObjectHeader> objectHeaders;
-    ///@property objectId -> index of its GPUObjectHeader
-    std::unordered_map<int, uint32_t> objectHeaderIndex;
+    std::vector<GPUBrickInfo> infos;
     ///@property Per brick: words of palette data it uses and words its slot holds (an edit that
     ///       needs more moves the brick's data to the end of matWords)
     std::vector<uint32_t> matSize;
@@ -104,7 +117,7 @@ struct BrickGPUData {
 
     size_t bytes() const {
         return bricks.size() * sizeof(GPUBrick)
-             + objectHeaders.size() * sizeof(GPUObjectHeader)
+             + infos.size() * sizeof(GPUBrickInfo)
              + matWords.size() * sizeof(uint32_t)
              + occWords.size() * sizeof(uint32_t)
              + palette.size() * sizeof(GPUPaletteEntry)
@@ -151,11 +164,7 @@ inline void brickWriteOcc(const Brick& b, uint32_t* occOut, uint8_t coarse[73]) 
     }
 }
 
-///@brief Encodes a brick's palette data: the palette entry of each occupied cell (level 0 in cell
-///       order, then the occupied coarse cells level by level), as indices into a small palette
-///       of the entries the brick uses, at 1, 2, 4 or 8 bits each; nothing when it uses one entry.
-///       Layout: the brick palette (one byte per entry, brickPaletteWords words), then the indices, packed
-///       from the low bits of each word. A cell's index sits at its rank among occupied cells
+///@brief Encodes a brick's palette data: the palette entry of each occupied cell 
 ///@param occ The brick's occupancy words (brickWriteOcc)
 ///@param coarse The coarse cells' entries (brickWriteOcc)
 ///@param words Receives the data
@@ -201,13 +210,18 @@ inline uint32_t brickEncodePalette(const Brick& b, const uint32_t* occ, const ui
     return code;
 }
 
+///@brief World position of a brick's lowest corner
+inline Vec3 brickMinAt(const Vec3& origin, float pitch, const Brick& b) {
+    return origin + Vec3(float(b.key.x), float(b.key.y), float(b.key.z)) * (pitch * BRICK_DIM);
+}
+
 ///@brief A brick's occupied box for a lattice with the given origin and pitch
 ///@param box Receives the world-space box of the occupied cells
 ///@return lo xyz in bits 0-8, hi - 1 xyz in bits 9-17 (3 bits each)
 inline uint32_t brickOccupiedBoxAt(const Vec3& origin, float pitch, const Brick& b, GPUAabb& box) {
     int lo[3], hi[3];
     b.occupiedBounds(lo, hi);
-    const Vec3 base = origin + Vec3(float(b.key.x), float(b.key.y), float(b.key.z)) * (pitch * BRICK_DIM);
+    const Vec3 base = brickMinAt(origin, pitch, b);
     box = GPUAabb{base.x() + lo[0] * pitch, base.y() + lo[1] * pitch, base.z() + lo[2] * pitch,
                   base.x() + hi[0] * pitch, base.y() + hi[1] * pitch, base.z() + hi[2] * pitch};
     return uint32_t(lo[0]) | (uint32_t(lo[1]) << 3) | (uint32_t(lo[2]) << 6)
@@ -265,9 +279,31 @@ inline uint8_t brickMajorityPalette(const Brick& b) {
     return best;
 }
 
-///@brief The far bricks of some of one object's bricks at far level `level`: a far brick covers
-///       8^level cubed bricks, each of its cells 8^(level-1) cubed of them. A cell is occupied when
-///       any brick under it holds a voxel and shows the palette entry most of their voxels use
+///@brief Share of a brick's 64 columns along each axis that hold a voxel
+inline Vec3 brickCoverage(const Brick& b) {
+    uint64_t along[3] = {};
+    for (int z = 0; z < BRICK_DIM; ++z)
+        for (int y = 0; y < BRICK_DIM; ++y)
+            for (int x = 0; x < BRICK_DIM; ++x) {
+                if (!b.get(x, y, z)) continue;
+                along[0] |= 1ull << (y * BRICK_DIM + z);
+                along[1] |= 1ull << (x * BRICK_DIM + z);
+                along[2] |= 1ull << (x * BRICK_DIM + y);
+            }
+    return Vec3(float(std::popcount(along[0])), float(std::popcount(along[1])), float(std::popcount(along[2]))) / 64.0f;
+}
+
+///@brief Whether a far cell is drawn: always for surfaces, by chance for sparse things like grass
+inline bool brickKeepFarCell(float coverage, int32_t x, int32_t y, int32_t z) {
+    if (coverage >= 0.5f) return true;
+    const float chance = coverage < 0.25f ? coverage : 0.25f + 3.0f * (coverage - 0.25f);
+    const int32_t key[3] = {x, y, z};
+    uint64_t h = hashBytes(key, sizeof(key));
+    h ^= h >> 32;
+    return float(h & 0xFFFFu) < chance * 65536.0f;
+}
+
+///@brief Builds one object's far bricks at a level: each spans 8^level bricks per axis, colored by majority
 ///@param bricks The object's bricks
 ///@param members Indices into bricks of the ones to cover
 ///@param majority Each brick's majority palette entry (brickMajorityPalette), by index
@@ -281,6 +317,7 @@ inline void brickBuildFar(const std::vector<Brick>& bricks, const std::vector<ui
     std::unordered_map<BrickKey, uint32_t, BrickKeyHash> index;
     // per far brick and cell: votes of palette entries, weighted by voxel count
     std::vector<std::unordered_map<uint32_t, uint32_t>> votes;
+    std::vector<std::array<Vec3, BRICK_VOXELS>> covered;
     for (uint32_t m : members) {
         const Brick& c = bricks[m];
         if (c.count == 0) continue;
@@ -291,12 +328,15 @@ inline void brickBuildFar(const std::vector<Brick>& bricks, const std::vector<ui
             out.emplace_back();
             out.back().key = fk;
             votes.emplace_back();
+            covered.emplace_back();
+            covered.back().fill(Vec3::Zero());
         }
         const int cx = brickFloorDiv(c.key.x, cellSpan) - fk.x * BRICK_DIM;
         const int cy = brickFloorDiv(c.key.y, cellSpan) - fk.y * BRICK_DIM;
         const int cz = brickFloorDiv(c.key.z, cellSpan) - fk.z * BRICK_DIM;
         const uint32_t cell = uint32_t(Brick::idx(cx, cy, cz));
         votes[it->second][cell * 256u + majority[m]] += c.count;
+        covered[it->second][cell] += brickCoverage(c) / float(cellSpan * cellSpan);
     }
     for (size_t f = 0; f < out.size(); ++f) {
         Brick& fb = out[f];
@@ -310,51 +350,58 @@ inline void brickBuildFar(const std::vector<Brick>& bricks, const std::vector<ui
         fb.count = 0;
         for (int i = 0; i < BRICK_VOXELS; ++i) {
             if (bestCount[i] == 0) continue;
+            const int32_t cx = fb.key.x * BRICK_DIM + i % BRICK_DIM, cy = fb.key.y * BRICK_DIM + (i / BRICK_DIM) % BRICK_DIM;
+            const int32_t cz = fb.key.z * BRICK_DIM + i / (BRICK_DIM * BRICK_DIM);
+            if (!brickKeepFarCell(covered[f][i].maxCoeff(), cx, cy, cz)) continue;
             fb.occ[i >> 6] |= 1ull << (i & 63);
             ++fb.count;
         }
         fb.dirty = false;
     }
-}
-
-///@brief The GPUObjectHeader index of an object, adding its header the first time
-inline uint32_t brickObjectHeader(BrickGPUData& g, const BrickObject& obj, uint32_t paletteOffset) {
-    std::unordered_map<int, uint32_t>::const_iterator it = g.objectHeaderIndex.find(obj.objectId);
-    if (it != g.objectHeaderIndex.end()) return it->second;
-    const uint32_t idx = static_cast<uint32_t>(g.objectHeaders.size());
-    g.objectHeaders.push_back(GPUObjectHeader{obj.origin.x(), obj.origin.y(), obj.origin.z(), obj.voxelSize,
-                                       static_cast<uint32_t>(obj.objectId), paletteOffset});
-    g.objectHeaderIndex.emplace(obj.objectId, idx);
-    return idx;
+    size_t kept = 0;
+    for (size_t f = 0; f < out.size(); ++f) {
+        if (out[f].count == 0) continue;
+        if (kept != f) out[kept] = out[f];
+        ++kept;
+    }
+    out.resize(kept);
 }
 
 ///@brief Writes brick b's occupancy, palette data, box and header fields into header slot hi. The
 ///       palette data goes into the slot's words if it fits, otherwise to the end of matWords
 ///@param box Receives the brick's occupied box
 inline void brickWriteSlot(BrickGPUData& g, uint32_t hi, const BrickObject& obj, const Brick& b, float pitch,
-                           GPUAabb& box, std::vector<uint32_t>& scratch) {
+                           uint32_t farLevel, GPUAabb& box, std::vector<uint32_t>& scratch) {
     GPUBrick& h = g.bricks[hi];
+    GPUBrickInfo& info = g.infos[hi];
     uint8_t coarse[73];
-    uint32_t* occ = &g.occWords[size_t(hi) * BRICK_OCC_STRIDE];
+    uint32_t occ[BRICK_OCC_STRIDE];
     brickWriteOcc(b, occ, coarse);
+    std::memcpy(&g.occWords[size_t(hi) * BRICK_OCC_FINE_WORDS], occ, BRICK_OCC_FINE_WORDS * sizeof(uint32_t));
     uint32_t single = 0;
     const uint32_t code = brickEncodePalette(b, occ, coarse, scratch, single);
     const uint32_t size = static_cast<uint32_t>(scratch.size());
     if (code == 0) {
-        h.matWordOffset = single;
+        info.matWordOffset = single;
     } else {
         if (size > g.matCapacity[hi]) {
             g.matCapacity[hi] = size;
             g.matSlot[hi] = static_cast<uint32_t>(g.matWords.size());
             g.matWords.resize(g.matWords.size() + size);
         }
-        h.matWordOffset = g.matSlot[hi];
-        std::memcpy(&g.matWords[h.matWordOffset], scratch.data(), size * sizeof(uint32_t));
+        info.matWordOffset = g.matSlot[hi];
+        std::memcpy(&g.matWords[g.matSlot[hi]], scratch.data(), size * sizeof(uint32_t));
     }
     g.matSize[hi] = size;
-    h.voxelCount = b.count;
-    h.occBounds = brickOccupiedBoxAt(obj.origin, pitch, b, box) | (code << BRICK_PAL_SHIFT);
-    h.uniformPal = brickUniformPalette(obj, b);
+    const Vec3 base = brickMinAt(obj.origin, pitch, b);
+    h.x = base.x();
+    h.y = base.y();
+    h.z = base.z();
+    h.pitch = pitch;
+    h.bounds = brickOccupiedBoxAt(obj.origin, pitch, b, box) | (brickUniformPalette(obj, b) << BRICK_SOLID_SHIFT);
+    h.coarse[0] = occ[BRICK_OCC_FINE_WORDS];
+    h.coarse[1] = occ[BRICK_OCC_FINE_WORDS + 1];
+    h.coarse[2] = occ[BRICK_OCC_FINE_WORDS + 2] | (b.count << BRICK_COUNT_SHIFT) | (code << BRICK_PAL_SHIFT) | (farLevel << BRICK_FAR_SHIFT);
 }
 
 ///@brief Words of palette data a brick can need: 255 palette bytes and 8 bits for each of its
@@ -369,7 +416,7 @@ inline void brickReserveSlot(BrickGPUData& g, size_t hi, uint32_t words) {
     g.matWords.resize(g.matWords.size() + words, 0u);
     if (g.matSize[hi] > 0) {
         std::memmove(&g.matWords[slot], &g.matWords[g.matSlot[hi]], g.matSize[hi] * sizeof(uint32_t));
-        g.bricks[hi].matWordOffset = slot;
+        g.infos[hi].matWordOffset = slot;
     }
     g.matSlot[hi] = slot;
     g.matCapacity[hi] = words;
@@ -379,18 +426,14 @@ inline void brickReserveSlot(BrickGPUData& g, size_t hi, uint32_t words) {
 inline void brickEmit(BrickGPUData& g, const BrickObject& obj, const Brick& b, float pitch,
                             uint32_t paletteOffset, uint32_t farLevel, std::vector<uint32_t>& scratch) {
     const uint32_t i = static_cast<uint32_t>(g.bricks.size());
-    GPUBrick h{};
-    h.bx = b.key.x;
-    h.by = b.key.y;
-    h.bz = b.key.z;
-    h.object = brickObjectHeader(g, obj, paletteOffset) | (farLevel << 24);
-    g.bricks.push_back(h);
+    g.bricks.push_back(GPUBrick{});
+    g.infos.push_back(GPUBrickInfo{static_cast<uint32_t>(obj.objectId), paletteOffset, 0u});
     g.matSize.push_back(0u);
     g.matCapacity.push_back(0u);
     g.matSlot.push_back(0u);
-    g.occWords.resize(g.occWords.size() + BRICK_OCC_STRIDE);
+    g.occWords.resize(g.occWords.size() + BRICK_OCC_FINE_WORDS);
     GPUAabb box;
-    brickWriteSlot(g, i, obj, b, pitch, box, scratch);
+    brickWriteSlot(g, i, obj, b, pitch, farLevel, box, scratch);
     g.aabbs.push_back(box);
 }
 
@@ -418,6 +461,46 @@ inline void brickEmitRegionFar(BrickGPUData& g, const BrickWorld& world, BrickRe
     }
 }
 
+///@brief Region size for each voxel pitch: 512 voxels of the coarsest pitch no more than 8 times its own
+inline std::map<float, float> brickRegionSizes(const BrickWorld& world, const std::unordered_set<int>& dynamicObjects) {
+    std::map<float, float> sizes;
+    for (const std::pair<const int, BrickObject>& o : world.objects)
+        if (!dynamicObjects.count(o.first)) sizes[o.second.voxelSize] = 0.0f;
+    float coarsest = 0.0f;
+    for (std::map<float, float>::reverse_iterator s = sizes.rbegin(); s != sizes.rend(); ++s) {
+        if (s->first * BRICK_REGION_PITCHES < coarsest * 0.999f || coarsest == 0.0f) coarsest = s->first;
+        s->second = coarsest * BRICK_REGION_VOXELS;
+    }
+    return sizes;
+}
+
+///@brief Spreads the low 21 bits of v so each is followed by two zeros
+inline uint64_t mortonSpread(uint64_t v) {
+    v &= 0x1FFFFF;
+    v = (v | v << 32) & 0x1F00000000FFFFull;
+    v = (v | v << 16) & 0x1F0000FF0000FFull;
+    v = (v | v << 8) & 0x100F00F00F00F00Full;
+    v = (v | v << 4) & 0x10C30C30C30C30C3ull;
+    return (v | v << 2) & 0x1249249249249249ull;
+}
+
+///@brief Orders a region's bricks along a Morton curve, so bricks near each other are near in memory
+inline void brickSortRegion(const BrickWorld& world, const BrickRegionKey& key, std::vector<std::pair<int, uint32_t>>& members) {
+    const Vec3 corner = Vec3(float(key.x), float(key.y), float(key.z)) * key.size;
+    const float cells = BRICK_REGION_VOXELS / key.size;
+    std::vector<std::pair<uint64_t, std::pair<int, uint32_t>>> order;
+    order.reserve(members.size());
+    for (const std::pair<int, uint32_t>& m : members) {
+        const BrickObject& obj = world.objects.at(m.first);
+        const Vec3 c = (obj.brickMin(obj.bricks[m.second].key) + Vec3::Constant(obj.voxelSize * BRICK_DIM * 0.5f) - corner) * cells;
+        const uint64_t code = mortonSpread(uint64_t(std::max(c.x(), 0.0f))) | mortonSpread(uint64_t(std::max(c.y(), 0.0f))) << 1
+                            | mortonSpread(uint64_t(std::max(c.z(), 0.0f))) << 2;
+        order.push_back({code, m});
+    }
+    std::sort(order.begin(), order.end());
+    for (size_t i = 0; i < order.size(); ++i) members[i] = order[i].second;
+}
+
 ///@brief Lays the brick world out for the GPU, region by region: each region's bricks, then its
 ///       far bricks level by level (BrickRegion). Bricks of moving objects form one region that is
 ///       always drawn in full detail
@@ -427,8 +510,9 @@ inline BrickGPUData brickFlatten(const BrickWorld& world, const std::unordered_s
     g.voxelSize = world.voxelSize;
     const size_t brickCount = world.totalBricks();
     g.bricks.reserve(brickCount + brickCount / 8);
+    g.infos.reserve(brickCount + brickCount / 8);
     g.aabbs.reserve(brickCount + brickCount / 8);
-    g.occWords.reserve((brickCount + brickCount / 8) * BRICK_OCC_STRIDE);
+    g.occWords.reserve((brickCount + brickCount / 8) * BRICK_OCC_FINE_WORDS);
     std::vector<uint32_t> scratch;
 
     std::vector<int> ids;
@@ -436,10 +520,10 @@ inline BrickGPUData brickFlatten(const BrickWorld& world, const std::unordered_s
     for (const auto& kv : world.objects) ids.push_back(kv.first);
     std::sort(ids.begin(), ids.end());
 
-    // palettes, and each brick's region (by its centre)
     std::unordered_map<int, uint32_t> paletteOffsets;
-    std::map<std::array<int32_t, 3>, std::vector<std::pair<int, uint32_t>>> byRegion;
+    std::map<BrickRegionKey, std::vector<std::pair<int, uint32_t>>> byRegion;
     std::vector<std::pair<int, uint32_t>> dynamicBricks;
+    const std::map<float, float> regionSizes = brickRegionSizes(world, dynamicObjects);
     for (int id : ids) {
         const BrickObject& obj = world.objects.at(id);
         paletteOffsets[id] = static_cast<uint32_t>(g.palette.size());
@@ -448,25 +532,26 @@ inline BrickGPUData brickFlatten(const BrickWorld& world, const std::unordered_s
         }
         g.objectBricks[id].assign(obj.bricks.size(), UINT32_MAX);
         const bool dynamic = dynamicObjects.count(id) != 0;
+        const float size = dynamic ? 1.0f : regionSizes.at(obj.voxelSize);
         const float half = obj.voxelSize * BRICK_DIM * 0.5f;
         for (uint32_t i = 0; i < obj.bricks.size(); ++i) {
             if (dynamic) {
                 dynamicBricks.push_back({id, i});
                 continue;
             }
-            const Vec3 c = obj.brickMin(obj.bricks[i].key) + Vec3::Constant(half);
-            const std::array<int32_t, 3> rk = {int32_t(std::floor(c.x() / BRICK_REGION_SIZE)),
-                                               int32_t(std::floor(c.y() / BRICK_REGION_SIZE)),
-                                               int32_t(std::floor(c.z() / BRICK_REGION_SIZE))};
+            const Vec3 c = (obj.brickMin(obj.bricks[i].key) + Vec3::Constant(half)) / size;
+            const BrickRegionKey rk{size, int32_t(std::floor(c.x())), int32_t(std::floor(c.y())), int32_t(std::floor(c.z()))};
             byRegion[rk].push_back({id, i});
         }
     }
-    if (!dynamicBricks.empty()) byRegion[{INT32_MAX, INT32_MAX, INT32_MAX}] = dynamicBricks;
+    const float DYNAMIC = std::numeric_limits<float>::max();
+    if (!dynamicBricks.empty()) byRegion[BrickRegionKey{DYNAMIC, 0, 0, 0}] = dynamicBricks;
 
-    for (std::map<std::array<int32_t, 3>, std::vector<std::pair<int, uint32_t>>>::const_iterator r = byRegion.begin();
+    for (std::map<BrickRegionKey, std::vector<std::pair<int, uint32_t>>>::iterator r = byRegion.begin();
          r != byRegion.end(); ++r) {
         BrickRegion reg;
-        reg.dynamic = r->first[0] == INT32_MAX;
+        reg.dynamic = r->first.size == DYNAMIC;
+        if (!reg.dynamic) brickSortRegion(world, r->first, r->second);
         reg.first[0] = static_cast<uint32_t>(g.bricks.size());
         reg.lo[0] = reg.lo[1] = reg.lo[2] = std::numeric_limits<float>::max();
         reg.hi[0] = reg.hi[1] = reg.hi[2] = std::numeric_limits<float>::lowest();
@@ -483,8 +568,7 @@ inline BrickGPUData brickFlatten(const BrickWorld& world, const std::unordered_s
         }
         reg.count[0] = static_cast<uint32_t>(g.bricks.size()) - reg.first[0];
         for (uint32_t i = reg.first[0]; i < reg.first[0] + reg.count[0]; ++i)
-            reg.fullBytes += sizeof(GPUBrick) + BRICK_OCC_STRIDE * sizeof(uint32_t) + sizeof(GPUAabb)
-                           + uint64_t(g.matCapacity[i]) * sizeof(uint32_t);
+            reg.fullBytes += BRICK_GPU_BYTES + uint64_t(g.matCapacity[i]) * sizeof(uint32_t);
         if (!reg.dynamic) brickEmitRegionFar(g, world, reg, r->second, paletteOffsets);
         g.regions.push_back(reg);
         g.regionBricks.push_back(r->second);
@@ -512,12 +596,6 @@ inline std::vector<uint32_t> brickFlattenDirty(BrickWorld& world, BrickGPUData& 
         BrickObject& obj = kv.second;
         if (!obj.dirty) continue;
         obj.dirty = false;
-        std::unordered_map<int, uint32_t>::const_iterator oi = g.objectHeaderIndex.find(kv.first);
-        if (oi != g.objectHeaderIndex.end()) {   // a moving object's lattice follows it
-            g.objectHeaders[oi->second].originX = obj.origin.x();
-            g.objectHeaders[oi->second].originY = obj.origin.y();
-            g.objectHeaders[oi->second].originZ = obj.origin.z();
-        }
         const uint32_t count = std::min<uint32_t>(uint32_t(rit->second.size()), static_cast<uint32_t>(obj.bricks.size()));
         for (uint32_t i = 0; i < count; ++i) {
             Brick& b = obj.bricks[i];
@@ -525,7 +603,7 @@ inline std::vector<uint32_t> brickFlattenDirty(BrickWorld& world, BrickGPUData& 
             const uint32_t hi = rit->second[i];
             if (hi == UINT32_MAX) continue;
             GPUAabb box;
-            brickWriteSlot(g, hi, obj, b, obj.voxelSize, box, scratch);
+            brickWriteSlot(g, hi, obj, b, obj.voxelSize, 0, box, scratch);
             if (!brickBoxContains(g.aabbs[hi], box)) {
                 boxGrew = true;
                 if (vacated) vacated->push_back(g.aabbs[hi]);
@@ -551,20 +629,20 @@ inline std::vector<uint32_t> brickFlattenDirty(BrickWorld& world, BrickGPUData& 
             uint32_t slot = reg.first[level];
             for (std::map<int, std::vector<uint32_t>>::const_iterator o = byObject.begin(); o != byObject.end(); ++o) {
                 const BrickObject& obj = world.objects.at(o->first);
-                const uint32_t record = g.objectHeaderIndex.at(o->first);
                 std::vector<uint8_t> majority(obj.bricks.size(), BRICK_EMPTY);
                 for (uint32_t m : o->second) majority[m] = brickMajorityPalette(obj.bricks[m]);
                 brickBuildFar(obj.bricks, o->second, majority, level, far);
                 float pitch = obj.voxelSize;
                 for (uint32_t k = 0; k < level; ++k) pitch *= float(BRICK_DIM);
                 for (const Brick& fb : far) {
-                    if (slot >= reg.first[level] + reg.count[level] || (g.bricks[slot].object & 0xFFFFFFu) != record
-                        || g.bricks[slot].bx != fb.key.x || g.bricks[slot].by != fb.key.y || g.bricks[slot].bz != fb.key.z) {
+                    const Vec3 at = brickMinAt(obj.origin, pitch, fb);
+                    if (slot >= reg.first[level] + reg.count[level] || int(g.infos[slot].objectId) != o->first
+                        || g.bricks[slot].x != at.x() || g.bricks[slot].y != at.y() || g.bricks[slot].z != at.z()) {
                         farChanged = true;
                         break;
                     }
                     GPUAabb box;
-                    brickWriteSlot(g, slot, obj, fb, pitch, box, scratch);
+                    brickWriteSlot(g, slot, obj, fb, pitch, level, box, scratch);
                     if (!brickBoxContains(g.aabbs[slot], box)) {
                         boxGrew = true;
                         g.aabbs[slot] = box;
@@ -596,7 +674,7 @@ static constexpr VkDeviceSize WF_OFF_EXTEND_ARGS = 16;
 static constexpr VkDeviceSize WF_OFF_SHADE_ARGS  = 32;
 static constexpr VkDeviceSize WF_OFF_SHADOW_ARGS = 48;
 
-static constexpr int MAX_SKY_LIGHTS = 2;   ///< lit sky bodies sampled directly; must match wf_common.glsl
+static constexpr int MAX_SKY_LIGHTS = 2;
 
 struct alignas(16) GPUCameraData {
     Vec3 origin = Vec3::Zero();
@@ -637,7 +715,7 @@ struct alignas(16) GPUCameraData {
     uint32_t wcCapacity;
     uint32_t wcFrame;
     int wcMaxAge;
-    int guideWidth;     ///< full-resolution guide size (0: no guide); base paths aim at its pixels
+    int guideWidth;
     int guideHeight;
     Vec3 wcOrigin = Vec3::Zero();
     float wcInvCellSize;
@@ -659,6 +737,9 @@ struct alignas(16) GPUCameraData {
     int fogGridCells = 0;                                    // light grid cells over all fog volumes
     alignas(16) float skyLightDir[MAX_SKY_LIGHTS][4] = {};   // direction, cos of the disc radius
     alignas(16) float skyLightE[MAX_SKY_LIGHTS][4] = {};     // linear irradiance
+    alignas(16) float skyRotation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    alignas(16) float skyTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    alignas(16) float skyLightDisc[MAX_SKY_LIGHTS][4] = {};
 };
 static_assert(offsetof(GPUCameraData, skyLightDir) % 16 == 0);
 static_assert(offsetof(GPUCameraData, origin) % 16 == 0);
@@ -743,18 +824,18 @@ struct alignas(16) GPULightCluster {
     uint32_t pad0 = 0, pad1 = 0;
 };
 
-static constexpr float LIGHT_CLUSTER_RADIUS = 1.0f;     ///< proxies within this of a cluster's seed join it
-static constexpr float LIGHT_REACH_FRACTION = 0.01f;    ///< reach ends where a light gives this fraction of the sky bodies' irradiance
-static constexpr float LIGHT_REACH_FLOOR = 2e-4f;       ///< lowest reach threshold (dark scenes)
-static constexpr float LIGHT_GRID_MIN_CELL = 1.0f;      ///< light grid cells are at least this size
-static constexpr int LIGHT_GRID_MAX_AXIS = 64;          ///< most light grid cells along one axis
-static constexpr uint32_t LIGHT_GRID_CELL_CAP = 32;     ///< most clusters listed per light grid cell
-static constexpr uint32_t LIGHT_GRID_HEADER = 8;        ///< uints before the cells: origin xyz, cell size, dims xyz, unused
+static constexpr float LIGHT_CLUSTER_RADIUS = 1.0f;
+static constexpr float LIGHT_REACH_FRACTION = 0.01f;
+static constexpr float LIGHT_REACH_FLOOR = 2e-4f;
+static constexpr float LIGHT_GRID_MIN_CELL = 1.0f;
+static constexpr int LIGHT_GRID_MAX_AXIS = 64;
+static constexpr uint32_t LIGHT_GRID_CELL_CAP = 32;
+static constexpr uint32_t LIGHT_GRID_HEADER = 8;
 
-static constexpr float FOG_GRID_CELL = 0.25f;           ///< preferred light grid cell size, world units
-static constexpr int FOG_GRID_MAX_AXIS = 128;           ///< most light grid cells along one axis of a volume
-static constexpr uint32_t FOG_GRID_MAX_CELLS = 262144;  ///< most light grid cells over all volumes
-static constexpr int FOG_GRID_VEC4S = 4;                ///< per cell: sun, moon, sky and bounced light, local light visibility
+static constexpr float FOG_GRID_CELL = 0.25f;
+static constexpr int FOG_GRID_MAX_AXIS = 128;
+static constexpr uint32_t FOG_GRID_MAX_CELLS = 262144;
+static constexpr int FOG_GRID_VEC4S = 4;
 
 struct alignas(16) VCTParams {
     Vec3 volMin;
@@ -776,15 +857,15 @@ struct VCTMipPush {
 
 struct VCTRegionPush {
     int offset[3];
-    int resolution;   ///< cells per axis (vct_resolve_region)
+    int resolution;
     int size[3];
     int pad1;
 };
 
 struct VCTVoxelizePush {
     uint32_t listCount;
-    uint32_t pad0, pad1, pad2;
-    int regionMin[4];   ///< cells outside [regionMin, regionMax] are left alone
+    uint32_t first, pad1, pad2;
+    int regionMin[4];
     int regionMax[4];
 };
 
@@ -814,9 +895,9 @@ struct GpuBuffer {
 
 ///@brief Memory a GpuBuffer lives in
 enum class GpuMemory {
-    Device,     ///< device local, not mapped
-    Host,       ///< host visible and coherent, mapped
-    HostCached, ///< host visible, cached when the device offers it, mapped: for reading back
+    Device,
+    Host,
+    HostCached,
 };
 
 ///@property Frames in flight: each slot has its own command buffer, descriptor sets and output buffers.
@@ -916,6 +997,7 @@ struct ComputeLayout {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSet sets[GPU_FRAME_SLOTS] = {};
     std::vector<VkDescriptorType> types;
+    std::vector<uint32_t> brickBindings;
 };
 
 ///@brief What one binding of a descriptor set points at: a buffer, an acceleration structure or an image
@@ -930,6 +1012,9 @@ struct DescriptorSource {
     DescriptorSource(uint32_t b, const VkAccelerationStructureKHR* as) : binding(b), tlas(as) {}
     DescriptorSource(uint32_t b, VkDescriptorImageInfo img) : binding(b), image(img) {}
 };
+
+///@brief Clusters uploaded at least: the shaders loop over the whole buffer, so unused ones must be zero
+static constexpr size_t LIGHT_CLUSTERS_MIN = 8;
 
 struct GpuContext {
     VkInstance instance = VK_NULL_HANDLE;
@@ -979,8 +1064,8 @@ struct GpuContext {
     ComputeLayout outputTemporalLayout;
     ComputeLayout wcResolveLayout;
     VkPipeline wcResolvePipeline = VK_NULL_HANDLE;
-    GpuBuffer wcTouchedBuffer;   ///< world cache cells touched this frame (count, then slots)
-    GpuBuffer wcParamsBuffer[GPU_FRAME_SLOTS];   ///< GPUWorldCacheParams per frame slot, host mapped (no copy, no wait)
+    GpuBuffer wcTouchedBuffer;
+    GpuBuffer wcParamsBuffer[GPU_FRAME_SLOTS];
     ComputeLayout wfLayout;
     ComputeLayout svgfReprojectLayout;
     ComputeLayout svgfMomentsLayout;
@@ -994,16 +1079,16 @@ struct GpuContext {
     // Showing frames in a window (naturewalk): the frame goes to displayImage on the GPU and the
     // window samples it, with no readback. presentInstanceExtensions and presentSurface are set
     // before init (requestPresentation, createInstance, setPresentSurface)
-    std::vector<const char*> presentInstanceExtensions;   ///< from the window system
-    VkSurfaceKHR presentSurface = VK_NULL_HANDLE;         ///< the render queue must present to it
-    bool displayDirect = false;        ///< superblended / fast frames go to displayImage, not to the host
-    float guideSupersample = 0.0f;     ///< guide: extra colour samples where a voxel covers fewer pixels than this (0: off)
+    std::vector<const char*> presentInstanceExtensions;
+    VkSurfaceKHR presentSurface = VK_NULL_HANDLE;
+    bool displayDirect = false;
+    float guideSupersample = 0.0f;
     VkImage displayImage = VK_NULL_HANDLE;
     VkDeviceMemory displayMemory = VK_NULL_HANDLE;
     VkImageView displayView = VK_NULL_HANDLE;
     uint32_t displayWidth = 0;
     uint32_t displayHeight = 0;
-    uint64_t displayGeneration = 0;    ///< bumped when displayImage is recreated (the window re-registers it)
+    uint64_t displayGeneration = 0;
     ComputeLayout displayLayout;
     VkPipeline displayPipeline = VK_NULL_HANDLE;
     VkPipeline guidedCoeffPipeline = VK_NULL_HANDLE;
@@ -1030,25 +1115,25 @@ struct GpuContext {
     GpuBuffer wfShadeBuf;
     GpuBuffer wfShadowBuf;
     GpuBuffer wfCounterBuf;
-    GpuBuffer wfShadowLightBuf;    ///< per path, light from each kind of shadow ray (ShadowLightBuffer)
+    GpuBuffer wfShadowLightBuf;
     GpuBuffer guidedCoeffBuffer;
     GpuBuffer guideBuffer;
 
     // Detail pass: sparse full-resolution samples where the low-resolution base cannot resolve
     // the lighting (see planDetail)
-    GpuBuffer detailImportanceBuffer;   ///< per full-resolution pixel
-    GpuBuffer detailStatsBuffer;        ///< [0] sum of importance * 256
-    GpuBuffer detailListBuffer;         ///< [0] count, then the chosen pixels
-    GpuBuffer detailAdaptiveBuffer;     ///< per list entry, 5 floats, as adaptiveBuffer
-    GpuBuffer detailPixelBuffer;        ///< per list entry, 5 floats, as outBuffer
-    GpuBuffer detailGBuffer;            ///< per list entry, written by the path tracer, unused
-    GpuBuffer detailSlotBuffer;         ///< per full-resolution pixel: list entry + 1, 0 = none
-    GpuBuffer detailHistBuffer[2];      ///< per full-resolution pixel: irradiance, count, depth, object, luminance^2
+    GpuBuffer detailImportanceBuffer;
+    GpuBuffer detailStatsBuffer;
+    GpuBuffer detailListBuffer;
+    GpuBuffer detailAdaptiveBuffer;
+    GpuBuffer detailPixelBuffer;
+    GpuBuffer detailGBuffer;
+    GpuBuffer detailSlotBuffer;
+    GpuBuffer detailHistBuffer[2];
     VkDescriptorSet wfDetailSet[FRAME_SLOTS] = {};
     uint32_t detailCapacity = 0;
     uint32_t detailHistSlot = 0;
     bool detailHistValid = false;
-    bool detailActive = false;          ///< this frame has detail history for the blend
+    bool detailActive = false;
     struct {
         float origin[3] = {0, 0, 0};
         float invDir[3] = {0, 0, 1};
@@ -1059,8 +1144,8 @@ struct GpuContext {
     } detailPrevCam;
 
     // Full-resolution history after the blend (output_temporal.comp)
-    GpuBuffer blendFoundBuffer;       ///< per pixel: the blend found samples on its surface
-    GpuBuffer outputHistBuffer[2];    ///< per pixel: irradiance, frames averaged, depth, object
+    GpuBuffer blendFoundBuffer;
+    GpuBuffer outputHistBuffer[2];
     uint32_t outputHistSlot = 0;
     bool outputHistValid = false;
     uint32_t outputHistWidth = 0, outputHistHeight = 0;
@@ -1099,15 +1184,16 @@ struct GpuContext {
     GpuBuffer uboBuffer;
     GpuBuffer fastPointBuffer;
     GpuBuffer skyboxBuffer;
-    GpuBuffer skyImportanceBuffer;   ///< sky sampling distribution (buildSkyImportance in grid3render.cpp)
+    GpuBuffer skyImportanceBuffer;
     GpuBuffer lightBuffer;
     GpuBuffer fogBuffer;
-    GpuBuffer lightClusterBuffer;      ///< GPULightCluster per cluster
-    GpuBuffer lightGridBuffer;         ///< light grid: header, (first, count) per cell, cluster lists
-    GpuBuffer lightClusterOfBuffer;    ///< cluster of every light proxy
-    GpuBuffer fogLightBuffer;          ///< fog light grid, two copies (this frame's, last frame's)
-    bool fogGridValid = false;         ///< false: the grid holds nothing usable, start over
-    uint64_t fogGridSignature = 0;     ///< volumes and cells the grid was built for
+    uint64_t uploadedSkyId = 0;
+    GpuBuffer lightClusterBuffer;
+    GpuBuffer lightGridBuffer;
+    GpuBuffer lightClusterOfBuffer;
+    GpuBuffer fogLightBuffer;
+    bool fogGridValid = false;
+    uint64_t fogGridSignature = 0;
     VkPipeline fogLightPipe = VK_NULL_HANDLE;
     GpuBuffer finalOutBuffer[FRAME_SLOTS];
     GpuBuffer finalScratchBuffer;
@@ -1373,7 +1459,12 @@ struct GpuContext {
         if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) allocInfo.pNext = &addressFlags;
         allocInfo.allocationSize = req.size;
         allocInfo.memoryTypeIndex = type;
-        vkAllocateMemory(device, &allocInfo, nullptr, &b.memory);
+        if (vkAllocateMemory(device, &allocInfo, nullptr, &b.memory) != VK_SUCCESS) {
+            std::cerr << "GPU memory: no room for a buffer of " << bytes / 1048576 << " MB" << std::endl;
+            vkDestroyBuffer(device, b.buffer, nullptr);
+            b = GpuBuffer{};
+            return false;
+        }
         vkBindBufferMemory(device, b.buffer, b.memory, 0);
 
         VkPhysicalDeviceMemoryProperties memProps;
@@ -1444,14 +1535,17 @@ struct GpuContext {
     ///@param pushBytes Size of the push constant block, 0 for none
     ///@param perFrame True for a set per frame slot (written every frame), false for one set
     ///       written once
+    ///@param brickBindings The brick arrays, in brickBankBuffer order, which writeSet fills in by itself
     ComputeLayout makeComputeLayout(uint32_t count, VkDescriptorType type,
                                     std::initializer_list<std::pair<uint32_t, VkDescriptorType>> others,
-                                    uint32_t pushBytes, bool perFrame = true) {
+                                    uint32_t pushBytes, bool perFrame = true, const std::vector<uint32_t>& brickBindings = {}) {
         std::vector<VkDescriptorSetLayoutBinding> bindings(count);
         for (uint32_t i = 0; i < count; ++i) bindings[i] = {i, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         for (const auto& o : others) bindings[o.first].descriptorType = o.second;
+        for (uint32_t b : brickBindings) bindings[b].descriptorCount = BRICK_MAX_BANKS;
 
         ComputeLayout l;
+        l.brickBindings = brickBindings;
         for (const VkDescriptorSetLayoutBinding& b : bindings) l.types.push_back(b.descriptorType);
         VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         li.bindingCount = count;
@@ -1508,6 +1602,20 @@ struct GpuContext {
             }
             writes.push_back(w);
         }
+        std::vector<VkDescriptorBufferInfo> banks(l.brickBindings.size() * BRICK_MAX_BANKS);
+        for (uint32_t k = 0; k < l.brickBindings.size(); ++k) {
+            for (uint32_t i = 0; i < BRICK_MAX_BANKS; ++i) {
+                const VkBuffer b = brickBankBuffer(k, i);
+                banks[k * BRICK_MAX_BANKS + i] = {b ? b : placeholderBuffer.buffer, 0, VK_WHOLE_SIZE};
+            }
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = set;
+            w.dstBinding = l.brickBindings[k];
+            w.descriptorCount = BRICK_MAX_BANKS;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w.pBufferInfo = &banks[k * BRICK_MAX_BANKS];
+            writes.push_back(w);
+        }
         if (!writes.empty()) vkUpdateDescriptorSets(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
     }
 
@@ -1523,6 +1631,10 @@ struct GpuContext {
         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         ci.stage.pName = "main";
         ci.stage.module = module;
+        const uint32_t constants[3] = {brickBanksUsed, brickBankBits, brickMatBankBits};
+        const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+        const VkSpecializationInfo brickConstants{3, entries, sizeof(constants), constants};
+        if (!l.brickBindings.empty()) ci.stage.pSpecializationInfo = &brickConstants;
         ci.layout = l.layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
         vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
@@ -1942,6 +2054,17 @@ struct GpuContext {
         rqFeatures.rayQuery = VK_TRUE;
         features12.bufferDeviceAddress = VK_TRUE;
         features12.timelineSemaphore = VK_TRUE;
+        VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &supported12};
+        vkGetPhysicalDeviceFeatures2(primaryDevice, &supported);
+        VkPhysicalDeviceProperties deviceProperties;
+        vkGetPhysicalDeviceProperties(primaryDevice, &deviceProperties);
+        const uint64_t range = deviceProperties.limits.maxStorageBufferRange;
+        brickBankBits = std::min<uint32_t>(brickBankBits, std::bit_width(range / (BRICK_OCC_FINE_WORDS * sizeof(uint32_t))) - 1);
+        brickMatBankBits = std::min<uint32_t>(brickMatBankBits, std::bit_width(range / sizeof(uint32_t)) - 1);
+        brickBanksAllowed = supported12.shaderStorageBufferArrayNonUniformIndexing ? BRICK_MAX_BANKS : 1u;
+        features12.shaderStorageBufferArrayNonUniformIndexing = supported12.shaderStorageBufferArrayNonUniformIndexing;
+        deviceFeatures2.features.shaderStorageBufferArrayDynamicIndexing = supported.features.shaderStorageBufferArrayDynamicIndexing;
 
         VkDeviceCreateInfo deviceCreateInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         deviceCreateInfo.pNext = &deviceFeatures2;
@@ -1978,7 +2101,7 @@ struct GpuContext {
         }
 
         VkDescriptorPoolSize poolSizes[] = { 
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 96},
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 12},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
@@ -2000,7 +2123,7 @@ struct GpuContext {
         // fast frame and guide: 0-5 scene, 6 TLAS, 7 adaptive, 8 materials, 9-10 radiance volume,
         // 11-15 brick world, 16 guide output
         fastLayout = makeComputeLayout(19, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
-                                                  {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, {10, UBO}, {15, UBO}}, sizeof(float));
+                                                  {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, {10, UBO}, {15, UBO}}, sizeof(float), true, {11, 12, 13, 18});
         smoothLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 8);
         blendLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 7 + sizeof(float));
         outputTemporalLayout = makeComputeLayout(8, SSBO, {}, sizeof(float) * 32);
@@ -2018,8 +2141,6 @@ struct GpuContext {
         svgfReprojectLayout = makeComputeLayout(8, SSBO, {{7, UBO}}, sizeof(float) * 16 + sizeof(int) * 5);
         svgfMomentsLayout = makeComputeLayout(6, SSBO, {}, sizeof(int) * 2 + sizeof(float) * 3);
 
-        fastPipeline = makeComputePipeline(fastLayout, "./bin/fast_raytrace_hw.spv");
-        guidePipeline = makeComputePipeline(fastLayout, "./bin/guide_gbuffer.spv");
         smoothPipeline = makeComputePipeline(smoothLayout, "./bin/smooth.spv");
         blendPipeline = makeComputePipeline(blendLayout, "./bin/blend.spv");
         presentPipeline = makeComputePipeline(presentLayout, "./bin/present.spv");
@@ -2038,6 +2159,8 @@ struct GpuContext {
         initWavefront();
 
         vctInit();
+
+        makeBrickPipelines();
 
         initGpuTimers();
 
@@ -2231,7 +2354,9 @@ struct GpuContext {
     ///@brief Uploads the light clusters, the light grid and the cluster of every light proxy
     void updateLightGrid(const std::vector<GPULightCluster>& clusters, const std::vector<uint32_t>& grid,
                          const std::vector<uint32_t>& clusterOf) {
-        uploadVector(lightClusterBuffer, clusters);
+        std::vector<GPULightCluster> padded = clusters;
+        padded.resize(std::max<size_t>({clusters.size(), LIGHT_CLUSTERS_MIN, size_t(lightClusterBuffer.capacity / sizeof(GPULightCluster))}));
+        uploadVector(lightClusterBuffer, padded);
         uploadVector(lightGridBuffer, grid);
         uploadVector(lightClusterOfBuffer, clusterOf);
     }
@@ -2260,7 +2385,12 @@ struct GpuContext {
                           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
     }
 
-    void updateSkyboxBuffer(const std::vector<Eigen::Vector4f>& skyData) { uploadVector(skyboxBuffer, skyData); }
+    ///@param id Changes whenever skyData does
+    void updateSkyboxBuffer(const std::vector<Eigen::Vector4f>& skyData, uint64_t id) {
+        if (id == uploadedSkyId && skyboxBuffer) return;
+        uploadedSkyId = id;
+        uploadVector(skyboxBuffer, skyData);
+    }
 
     ///@brief Uploads the sky's sampling distribution (buildSkyImportance); unchanged ones are skipped
     void updateSkyImportance(const std::vector<float>& dist) {
@@ -2802,12 +2932,21 @@ struct WFPushConstants {
 void initWavefront() {
     // 0..21 wavefront buffers, 22..26 brick world (bricks, mat words, occupancy, palette, params),
     // 27 detail pixel list, 28 sky importance, 29 shadow light per path, 30 guide, 31 fog light grid,
-    // 32 light clusters, 33 light grid, 34 cluster of each light proxy, 35 object headers
+    // 32 light clusters, 33 light grid, 34 cluster of each light proxy, 35 brick infos
     wfLayout = makeComputeLayout(36, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                  {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC},
                                   {5, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
                                   {26, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}},
-                                 sizeof(WFPushConstants));
+                                 sizeof(WFPushConstants), true, {22, 23, 24, 35});
+}
+
+///@brief Creates the pipelines that read bricks, for the number of banks in use
+void makeBrickPipelines() {
+    for (VkPipeline p : {fastPipeline, guidePipeline, wfInitPipe, wfArgsPipe, wfExtendPipe, wfShadePipe, wfShadowPipe,
+                         wfFinalizePipe, ddgiUpdatePipe, fogLightPipe, vctBrickVoxPipe}) vkDestroyPipeline(device, p, nullptr);
+    fastPipeline = makeComputePipeline(fastLayout, "./bin/fast_raytrace_hw.spv");
+    guidePipeline = makeComputePipeline(fastLayout, "./bin/guide_gbuffer.spv");
+    vctBrickVoxPipe = makeComputePipeline(vctBrickVoxLayout, "./bin/vct_voxelize_brick.spv");
     wfInitPipe = makeComputePipeline(wfLayout, "./bin/wf_init.spv");
     wfArgsPipe = makeComputePipeline(wfLayout, "./bin/wf_args.spv");
     wfExtendPipe = makeComputePipeline(wfLayout, "./bin/wf_extend.spv");
@@ -2976,10 +3115,10 @@ void writeWavefrontDescriptors() {
         {15, orMaterials(sellmeierBuffer)}, {16, orMaterials(fogBuffer)}, {17, orMaterials(worldCacheBuffer)},
         {18, orMaterials(ddgiIrradianceBuffer)}, {19, orMaterials(ddgiDepthBuffer)},
         {20, orMaterials(reservoirBuffer)}, {21, orMaterials(gbufferBuffer)},
-        {22, gpuBricks}, {23, brickMats}, {24, brickOccs}, {25, brickPalette}, {26, brickParamBuffer},
+        {25, brickPalette}, {26, brickParamBuffer},
         {27, orMaterials(detailListBuffer)}, {28, orMaterials(skyImportanceBuffer)}, {29, wfShadowLightBuf}, {30, orMaterials(guideBuffer)},
         {31, orMaterials(fogLightBuffer)}, {32, orMaterials(lightClusterBuffer)}, {33, orMaterials(lightGridBuffer)},
-        {34, orMaterials(lightClusterOfBuffer)}, {35, gpuObjectHeaders}});
+        {34, orMaterials(lightClusterOfBuffer)}});
     if (detailListBuffer) writeDetailWavefrontSet();
     wfDescStale = false;
 }
@@ -2998,10 +3137,10 @@ void writeDetailWavefrontSet() {
         {15, orMaterials(sellmeierBuffer)}, {16, orMaterials(fogBuffer)}, {17, orMaterials(worldCacheBuffer)},
         {18, orMaterials(ddgiIrradianceBuffer)}, {19, orMaterials(ddgiDepthBuffer)},
         {20, orMaterials(reservoirBuffer)}, {21, detailGBuffer},
-        {22, gpuBricks}, {23, brickMats}, {24, brickOccs}, {25, brickPalette}, {26, brickParamBuffer},
+        {25, brickPalette}, {26, brickParamBuffer},
         {27, detailListBuffer}, {28, orMaterials(skyImportanceBuffer)}, {29, wfShadowLightBuf}, {30, orMaterials(guideBuffer)},
         {31, orMaterials(fogLightBuffer)}, {32, orMaterials(lightClusterBuffer)}, {33, orMaterials(lightGridBuffer)},
-        {34, orMaterials(lightClusterOfBuffer)}, {35, gpuObjectHeaders}});
+        {34, orMaterials(lightClusterOfBuffer)}});
 }
 
 void wfBufBarrier(VkCommandBuffer cmd,

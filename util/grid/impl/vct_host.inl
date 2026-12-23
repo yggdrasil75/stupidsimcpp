@@ -119,8 +119,7 @@ void vctInit() {
     // 10 object headers
     vctBrickVoxLayout = makeComputeLayout(11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                           {{5, IMAGE}, {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
-                                           {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}, sizeof(VCTVoxelizePush));
-    vctBrickVoxPipe = makeComputePipeline(vctBrickVoxLayout, "./bin/vct_voxelize_brick.spv");
+                                           {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}, sizeof(VCTVoxelizePush), true, {0, 1, 2, 10});
 
     vctMipLayout = makeComputeLayout(2, IMAGE, {}, sizeof(VCTMipPush), false);
     vctMipPipe = makeComputePipeline(vctMipLayout, "./bin/vct_mip.spv");
@@ -261,17 +260,31 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
 
 void vctWriteBrickVoxDescriptors(uint32_t slot) {
     writeSet(vctBrickVoxLayout, frameSet(vctBrickVoxLayout), {
-        {0, gpuBricks}, {1, brickMats}, {2, brickOccs}, {3, brickPalette}, {4, materialBuffer},
-        {7, brickParamBuffer}, {8, vctBrickListBuf[slot]}, {10, gpuObjectHeaders}
+        {3, brickPalette}, {4, materialBuffer},
+        {7, brickParamBuffer}, {8, vctBrickListBuf[slot]}
     });
 }
 
 ///@brief Host side of the queued volume update: uploads the slot's brick list and points the
 ///       voxelizer at it. Call before recording starts, since growing the list buffer submits.
-void vctPreparePending(uint32_t slot) {
+void vctPreparePending(uint32_t frame) {
     if (!vctPending.active) return;
-    vctUploadBrickList(slot, vctPending.list);
-    vctWriteBrickVoxDescriptors(slot);
+    std::vector<uint32_t> placed;
+    placed.reserve(vctPending.list.size());
+    std::unordered_set<size_t> stoodIn;
+    for (uint32_t i : vctPending.list) {
+        const size_t index = brickSlotOf(i);
+        const BrickSlot& slot = brickSlots[index];
+        if (slot.loaded) {
+            placed.push_back(uint32_t(slot.bricks.at) + i - slotFirst(index));
+        } else if (stoodIn.insert(index).second && brickSlots[index + 1].loaded) {
+            const BrickSlot& far = brickSlots[index + 1];
+            for (uint32_t k = 0; k < far.bricks.units; ++k) placed.push_back(uint32_t(far.bricks.at) + k);
+        }
+    }
+    vctPending.list.swap(placed);
+    vctUploadBrickList(frame, vctPending.list);
+    vctWriteBrickVoxDescriptors(frame);
 }
 
 ///@brief Record the queued volume update into the frame slot's command buffer, before the
@@ -300,9 +313,12 @@ void vctRecordPending(VkCommandBuffer cmd, uint32_t slot) {
                         {regionMax.x(), regionMax.y(), regionMax.z(), 0}};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctBrickVoxPipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vctBrickVoxLayout.layout, 0, 1, &frameSet(vctBrickVoxLayout), 0, nullptr);
-    vkCmdPushConstants(cmd, vctBrickVoxLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vpc), &vpc);
-    const uint32_t threads = listCount * BRICK_VOXELS;
-    if (threads > 0) vkCmdDispatch(cmd, (threads + 63) / 64, 1, 1);
+    constexpr uint32_t BRICKS_PER_DISPATCH = 65535 / (BRICK_VOXELS / 64);
+    for (uint32_t first = 0; first < listCount; first += BRICKS_PER_DISPATCH) {
+        vpc.first = first;
+        vkCmdPushConstants(cmd, vctBrickVoxLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vpc), &vpc);
+        vkCmdDispatch(cmd, std::min(listCount - first, BRICKS_PER_DISPATCH) * (BRICK_VOXELS / 64), 1, 1);
+    }
 
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;

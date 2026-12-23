@@ -36,6 +36,8 @@ vec3 unpackExtent(uint e) {
 layout(std430, binding = 1) readonly buffer PointBuffer { GPURenderData points[]; };
 layout(std430, binding = 2) writeonly buffer OutputBuffer { float pixels[]; };
 
+#define MAX_SKY_LIGHTS 2
+
 layout(binding = 3) uniform CameraData {
     vec3 origin;
     float lodMinDist;
@@ -69,6 +71,37 @@ layout(binding = 3) uniform CameraData {
     int sellWidth;
     int sellSecondary;
     int fogVolumeCount;
+    int tileW;
+    int tileH;
+    int wcEnabled;
+    uint wcCapacity;
+    uint wcFrame;
+    int wcMaxAge;
+    int guideWidth;
+    int guideHeight;
+    vec3 wcOrigin;
+    float wcInvCellSize;
+    vec3 ddgiOrigin;
+    float ddgiEnabled;
+    vec3 ddgiSpacing;
+    float ddgiNormalBias;
+    int ddgiProbesX;
+    int ddgiProbesY;
+    int ddgiProbesZ;
+    int ddgiIrrRes;
+    int ddgiDepthRes;
+    float ddgiDepthSharpness;
+    int ddgiScrollX;
+    int ddgiScrollY;
+    int ddgiScrollZ;
+    int skyLightCount;
+    int pixelListMode;
+    int fogGridCells;
+    vec4 skyLightDir[MAX_SKY_LIGHTS];
+    vec4 skyLightE[MAX_SKY_LIGHTS];
+    vec4 skyRotation;
+    vec4 skyTint;
+    vec4 skyLightDisc[MAX_SKY_LIGHTS];
 } cam;
 
 layout(std430, binding = 5) readonly buffer LightBuffer { uint emissiveIndices[]; };
@@ -118,19 +151,7 @@ vec4 unpackAlbedo(uint c) {
     return vec4(srgbToLinear(v.rgb), v.a);
 }
 
-vec3 sampleSkybox(vec3 d) {
-    float u = 0.5 + (atan(d.z, d.x) / (2.0 * PI));
-    float v = 0.5 - (asin(clamp(d.y, -1.0, 1.0)) / PI);
-    u = clamp(u, 0.0, 0.9999);
-    v = clamp(v, 0.0, 0.9999);
-    
-    int x = int(u * float(cam.skyWidth));
-    int y = int(v * float(cam.skyHeight));
-    int idx = y * cam.skyWidth + x;
-    
-    if (idx < 0 || idx >= cam.skyWidth * cam.skyHeight) return cam.bgColor;
-    return skyPixels[idx].rgb;
-}
+#include "sky.glsl"
 
 struct HitData {
     int id;
@@ -149,8 +170,9 @@ int budgetFromAlpha(float a) {
 
 GPURenderData brickHitPoint(BrickHit h) {
     GPURenderData p;
-    p.position = brickCellCenter(h.brick, h.cell, h.level);
-    p.size = brickLevelCell(h.brick, h.level);
+    GPUBrick g = BRICK(h.brick);
+    p.size = g.pitch * float(1 << h.level);
+    p.position = brickMin(g) + (vec3(h.cell) + vec3(0.5)) * p.size;
     p.color = palette[h.pal].colorRGBA8;
     p.materialIdx = palette[h.pal].renderMatIdx;
     p.objectId = int(h.objectId);

@@ -942,7 +942,7 @@ struct LightingPass {
     std::string name;
     Vec3 sunDir;
     uint8_t sunR, sunG, sunB, sunEmit;
-    float sunIrradiance;    ///< light the sun casts (linear; the day sky gives about 1.35 on flat ground)
+    float sunIrradiance;
     Vec3 moonDir;
     uint8_t moonEmit;
     float moonIrradiance;

@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 #include "wf_common.glsl"
 
@@ -21,13 +22,13 @@ void main() {
     vec3 throughput = p.thp.xyz;
     vec3 radiance   = p.rad.xyz;
 
-    uint rng  = p.u0.y;
+    uint rng = p.u0.y;
     uint grng = p.u0.z;
     int bounce = PC_GET_BOUNCE(p.u0.w);
     int transp = PC_GET_TRANS(p.u0.w);
-    int volum  = PC_GET_VOLUM(p.u0.w);
-    int mediumObjId   = p.i1.x;
-    int mediumVoxelIdx= p.i1.y;
+    int volum = PC_GET_VOLUM(p.u0.w);
+    int mediumObjId = p.i1.x;
+    int mediumPal = p.i1.y;
     float carriedMisc = pathsHit[slot].misc;
 
     if (isInvalid(origin) || isInvalid(dir) || isInvalid(throughput) || remainingMaxDist <= 0.0) {
@@ -38,15 +39,15 @@ void main() {
 
     vec3 invD = safe_invDir(dir);
 
-    int hitIndex;
+    VoxelId hitId;
     float t;
-    int hitResult = voxelTraverse(origin, dir, invD, remainingMaxDist, hitIndex, t);
+    int hitResult = voxelTraverse(origin, dir, invD, remainingMaxDist, hitId, t);
     if (hitResult == 0) t = remainingMaxDist;
 
     bool isPrimary = (bounce == 0 && transp == 0 && volum == 0);
     if (isPrimary) {
-        if (hitResult == 1 && hitIndex >= 0) {
-            GPURenderData hd = brickPoint(hitIndex);
+        if (hitResult == 1) {
+            GPURenderData hd = brickPoint(hitId);
             GPUMaterial mData = materials[hd.materialIdx];
             float r, m;
             uint sellRow;
@@ -65,8 +66,8 @@ void main() {
         }
     }
 
-    if (mediumVoxelIdx != -1) {
-        mediumSegment(mediumVoxelIdx, t, throughput, radiance);
+    if (mediumPal != -1) {
+        mediumSegment(mediumPal, t, throughput, radiance);
         if (max(max(throughput.x, throughput.y), throughput.z) < 0.01) {
             p.rad.xyz = radiance;
             p.i1.w &= ~FLAG_ALIVE;
@@ -141,20 +142,14 @@ void main() {
         return;
     }
 
-    if (hitIndex < 0 || uint(hitIndex) >= bp.brickCount * uint(BRICK_ID_STRIDE)) {
-        p.i1.w &= ~FLAG_ALIVE;
-        pathsHot[slot] = p;
-        return;
-    }
-
     p.u0.w = PC_PACK(bounce, transp, volum);
     p.i1.x = mediumObjId;
-    p.i1.y = mediumVoxelIdx;
-    p.i1.w |= FLAG_HITFOUND;
+    p.i1.y = mediumPal;
+    p.i1.w = SET_HIT_CELL(p.i1.w | FLAG_HITFOUND, hitId.cell);
     pathsHot[slot] = p;
 
     pathsHit[slot].t        = t;
-    pathsHit[slot].hitIndex = uint(hitIndex);
+    pathsHit[slot].hitIndex = hitId.brick;
     pathsHit[slot].misc     = carriedMisc;
     pathsHit[slot].pad      = 0.0;
 

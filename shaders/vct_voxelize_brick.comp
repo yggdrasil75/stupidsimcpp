@@ -1,38 +1,13 @@
-#version 450
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
 layout(local_size_x = 64) in;
 
 // Radiance-volume voxelizer for brick geometry. One invocation per brick voxel;
 // output and radiance model are identical to vct_voxelize.comp.
 
-#define BRICK_DIM 8
-#define BRICK_VOXELS 512
-
-struct GPUBrick {
-    int bx;
-    int by;
-    int bz;
-    uint object;
-    uint matWordOffset;
-    uint occBounds;
-    uint uniformPal;
-    uint voxelCount;
-};
-
-struct GPUObjectHeader {
-    float originX;
-    float originY;
-    float originZ;
-    float voxelSize;
-    uint objectId;
-    uint paletteOffset;
-};
-
-struct GPUPaletteEntry {
-    uint colorRGBA8;
-    uint renderMatIdx;
-    uint physMatIdx;
-    uint pad;
-};
+#define BRICK_BINDING_BASE 0
+#define BRICK_INFO_BINDING 10
+#include "brick_decode.glsl"
 
 struct GPUMaterial {
     uint chromaticity;
@@ -41,11 +16,6 @@ struct GPUMaterial {
     uint albedo;
 };
 
-layout(std430, binding = 0) readonly buffer BrickBuffer { GPUBrick bricks[]; };
-layout(std430, binding = 10) readonly buffer ObjectHeaders { GPUObjectHeader objectHeaders[]; };
-layout(std430, binding = 1) readonly buffer BrickMats { uint brickMatWords[]; };
-layout(std430, binding = 2) readonly buffer BrickOcc { uint brickOccWords[]; };
-layout(std430, binding = 3) readonly buffer BrickPalette { GPUPaletteEntry palette[]; };
 layout(std430, binding = 4) readonly buffer MaterialBuffer { GPUMaterial materials[]; };
 layout(binding = 5, rgba16f) uniform image3D voxelVolume;
 layout(binding = 6) uniform VoxelParams {
@@ -65,7 +35,6 @@ layout(binding = 7) uniform BrickParams {
     uint pad1;
 } bp;
 
-#include "brick_decode.glsl"
 ///@brief Indices of the bricks to voxelize; a partial update lists only the bricks that
 ///       touch the region that was cleared.
 layout(std430, binding = 8) readonly buffer BrickList { uint brickList[]; };
@@ -76,7 +45,7 @@ const uint ACCUM_STRIDE = 5u;
 
 layout(push_constant) uniform Push {
     uint listCount;
-    uint pad0;
+    uint first;
     uint pad1;
     uint pad2;
     ivec4 regionMin;
@@ -108,16 +77,16 @@ vec3 unpackRGB9E5(uint c) {
 
 void main() {
     uint gid = gl_GlobalInvocationID.x;
-    uint listIdx = gid / uint(BRICK_VOXELS);
+    uint listIdx = pc.first + gid / uint(BRICK_VOXELS);
     if (listIdx >= pc.listCount) return;
     uint b = brickList[listIdx];
-    if (b >= bp.brickCount) return;
     int i = int(gid % uint(BRICK_VOXELS));
 
-    uint occ = brickOccWords[brickOccBase(b) + uint(i >> 5)];
+    uint occ = brickOccWord(b, uint(i >> 5));
     if (((occ >> uint(i & 31)) & 1u) == 0u) return;
 
-    uint pal = brickPaletteBase(b) + brickLocalEntry(b, 0, i);
+    GPUBrick h = BRICK(b);
+    uint pal = brickCellPalette(h, b, 0, i);
 
     vec4 albedo = unpackAlbedo(palette[pal].colorRGBA8);
     if (albedo.a <= 0.001) return;
@@ -133,10 +102,8 @@ void main() {
     }
 
     ivec3 cell = ivec3(i & 7, (i >> 3) & 7, i >> 6);
-    vec3 origin = brickOrigin(b);
-    const float pitch = brickPitch(b);
-    vec3 bmin = origin + vec3(bricks[b].bx, bricks[b].by, bricks[b].bz) * (pitch * float(BRICK_DIM))
-              + vec3(cell) * pitch;
+    const float pitch = h.pitch;
+    vec3 bmin = brickMin(h) + vec3(cell) * pitch;
     vec3 bmax = bmin + vec3(pitch);
 
     ivec3 cmin = ivec3(floor((bmin - vp.volMin) * vp.invVoxelSize));
