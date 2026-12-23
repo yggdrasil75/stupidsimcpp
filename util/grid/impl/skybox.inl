@@ -1,4 +1,5 @@
 #pragma once
+#include "atmosphere.inl"
 namespace Grid {
 
 struct CelestialBody {
@@ -16,6 +17,9 @@ struct CelestialBody {
 
     CelestialBody() : angularRadius(0), cosAngularRadius(1), r(255), g(255), b(255), 
                     emittance(255), irradiance(0.0f), baked(false) {}
+
+    ///@brief Linear color times irradiance
+    Vec3 light() const { return srgbToLinear(Vec3(r, g, b) / 255.0f) * irradiance; }
 };
 
 struct Skybox {
@@ -26,8 +30,7 @@ struct Skybox {
     ///@property Up over a flat world, zero where there is no one horizon
     Vec3 horizonUp = Vec3::Zero();
     float horizonAngle = 0.0f;
-    ///@property Linear factor on the sky's light, everywhere but on lit bodies
-    Vec3 tint = Vec3::Ones();
+    Atmosphere air;
 
     Skybox(size_t w = 1024, size_t h = 1024) : skybox(w, h, frame::colormap::RGBA), skyRotation(Eigen::Quaternionf::Identity()) { }
 

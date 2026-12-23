@@ -21,6 +21,7 @@ layout(push_constant) uniform Push {
     int samples;
     int detail;
     int fog;
+    float brightest;
 } pc;
 
 layout(std430, binding = 0) readonly buffer GuideBuf { float fastData[]; };
@@ -233,7 +234,7 @@ void main() {
         float wD = detailWeight(x, y, fastObj, detailIrr);
         result = wD > 0.0 ? mix(base, detailIrr * albedoFloor(guideC), wD) : base;
     }
-    outData[outIdx]     = clamp(result.r, 0.0, 1.0);
-    outData[outIdx + 1] = clamp(result.g, 0.0, 1.0);
-    outData[outIdx + 2] = clamp(result.b, 0.0, 1.0);
+    outData[outIdx]     = clamp(result.r, 0.0, pc.brightest);
+    outData[outIdx + 1] = clamp(result.g, 0.0, pc.brightest);
+    outData[outIdx + 2] = clamp(result.b, 0.0, pc.brightest);
 }

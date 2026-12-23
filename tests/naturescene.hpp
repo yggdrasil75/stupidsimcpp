@@ -108,6 +108,12 @@ namespace mat {
         m.absorption = absorp;
         return m;
     }
+    static VoxelMat plant(const Vec3& albedo, float rough, float translucency, float sheen) {
+        VoxelMat m = make(albedo, rough);
+        m.translucency = translucency;
+        m.sheen = sheen;
+        return m;
+    }
     static VoxelMat water() {
         VoxelMat m = make(Vec3(0.85f, 0.93f, 0.97f), 0.02f, 0.0f, 0.92f, 1.333f, Vec3(0.30f, 0.08f, 0.06f));
         sellmeier(m, Vec3(5.684027565e-1f, 1.726177391e-1f, 2.086189578e-2f),
@@ -605,10 +611,7 @@ static void buildObsidian(Octree& octree) {
 
 
 static VoxelMat leafMat(const Vec3& albedo) {
-    // chlorophyll passes green: backlit leaves glow. Absorption is per metre: through one 5 cm leaf
-    // about 20% of red and blue and 80% of green get through (at 0.9 / 0.15 / 0.85 per metre a
-    // leaf was nearly clear glass, and the sky showed blue through bushes)
-    return mat::make(albedo, 0.55f, 0.0f, 0.35f, 1.4f, Vec3(32.0f, 4.5f, 32.0f));
+    return mat::plant(albedo, 0.5f, 0.8f, 0.15f);
 }
 
 static void leafCluster(Octree& octree, const Vec3& center, float radius, float s = cfg::leafStep, int oid = cfg::OID_LEAF) {
@@ -704,7 +707,7 @@ static void coniferAt(Octree& octree, float x, float y, float size, const TreeSt
             float ang = frand(0.0f, 6.2832f);
             Vec3 p = base + Vec3(r * std::cos(ang), r * std::sin(ang), z0 + h);
             octree.addVoxel(p, st.needleOid, ls,
-                            mat::make(Vec3(0.07f, 0.20f, 0.09f), 0.7f, 0.0f, 0.15f, 1.4f, Vec3(0.9f, 0.2f, 0.8f)));
+                            mat::plant(Vec3(0.07f, 0.20f, 0.09f), 0.6f, 0.3f, 0.1f));
         }
     }
 }
@@ -754,7 +757,7 @@ static void bushAt(Octree& octree, const Vec3& c) {
     leafCluster(octree, c, frand(0.45f, 0.65f));
     for (int b = 0; b < 40; ++b) {
         Vec3 d = Vec3(frand(-1, 1), frand(-1, 1), frand(-0.3f, 1)).normalized();
-        octree.addVoxel(c + d * 0.5f, cfg::OID_BERRY, s, mat::make(Vec3(0.62f, 0.04f, 0.08f), 0.15f, 0.0f, 0.1f, 1.4f));
+        octree.addVoxel(c + d * 0.5f, cfg::OID_BERRY, s, mat::plant(Vec3(0.62f, 0.04f, 0.08f), 0.15f, 0.2f, 0.0f));
     }
 }
 
@@ -799,7 +802,7 @@ static void buildGrassAndFlowers(Octree& octree) {
             Vec3 lean(frand(-0.15f, 0.15f), frand(-0.15f, 0.15f), 1.0f);
             float len = frand(0.12f, 0.3f);
             for (float t = 0.0f; t < len; t += s)
-                octree.addVoxel(root + lean.normalized() * t, cfg::OID_GRASS, s, mat::make(col, 0.7f, 0.0f, 0.2f, 1.4f, Vec3(0.8f, 0.2f, 0.8f)));
+                octree.addVoxel(root + lean.normalized() * t, cfg::OID_GRASS, s, mat::plant(col, 0.6f, 0.7f, 0.15f));
         }
         if (i % 9 == 0) {   // a flower: stem plus a petal disc
             const Vec3 petals[3] = {Vec3(0.95f, 0.82f, 0.10f), Vec3(0.55f, 0.25f, 0.75f), Vec3(0.95f, 0.95f, 0.92f)};
@@ -814,7 +817,7 @@ static void buildGrassAndFlowers(Octree& octree) {
                     bool centre = a * a + b * b < 0.0006f;
                     octree.addVoxel(top + Vec3(a, b, 0.0f), cfg::OID_FLOWER, s,
                                     centre ? mat::make(Vec3(0.85f, 0.55f, 0.05f), 0.8f)
-                                           : mat::make(petal, 0.6f, 0.0f, 0.3f, 1.4f, Vec3(0.2f, 0.2f, 0.2f)));
+                                           : mat::plant(petal, 0.6f, 0.9f, 0.2f));
                 }
         }
     }
@@ -834,7 +837,7 @@ static void buildLilyPads(Octree& octree) {
                 float pa = std::atan2(b, a) - notch;
                 if (std::abs(std::remainder(pa, 6.2832f)) < 0.25f) continue;   // the notch
                 octree.addVoxel(c + Vec3(a, b, 0.0f), cfg::OID_LILY, s,
-                                mat::make(Vec3(0.16f, 0.42f, 0.12f), 0.3f, 0.0f, 0.1f, 1.4f));
+                                mat::plant(Vec3(0.16f, 0.42f, 0.12f), 0.3f, 0.5f, 0.05f));
             }
     }
 }
@@ -925,7 +928,7 @@ static void buildLogAndMushrooms(Octree& octree) {
         base.z() = groundHeight(base.x(), base.y()) + cfg::step * 0.5f;
         float stem = frand(0.08f, 0.16f), capR = frand(0.06f, 0.11f);
         for (float z = 0.0f; z < stem; z += s)
-            octree.addVoxel(base + Vec3(0, 0, z), cfg::OID_MUSHROOM, s, mat::make(Vec3(0.90f, 0.87f, 0.80f), 0.8f, 0.0f, 0.15f, 1.4f));
+            octree.addVoxel(base + Vec3(0, 0, z), cfg::OID_MUSHROOM, s, mat::plant(Vec3(0.90f, 0.87f, 0.80f), 0.8f, 0.3f, 0.0f));
         for (float x = -capR; x <= capR; x += s)
             for (float y = -capR; y <= capR; y += s)
                 for (float z = 0.0f; z <= capR * 0.6f; z += s) {
@@ -941,24 +944,22 @@ static void buildLogAndMushrooms(Octree& octree) {
 struct LightingPass {
     std::string name;
     Vec3 sunDir;
-    uint8_t sunR, sunG, sunB, sunEmit;
     float sunIrradiance;
     Vec3 moonDir;
-    uint8_t moonEmit;
     float moonIrradiance;
-    Vec3 sky, skylight;
     float pondMist;
 };
 
-static void applyLighting(Octree& octree, const LightingPass& p) {
+static void applyLighting(Octree& octree, const LightingPass& p, const Grid::AtmosphereSettings& air = {}) {
     // bodies first: removing a baked body restores the sky pixels it covered, which would paint
     // the previous pass's sky over the new background
     octree.removeSkyBody(cfg::SKY_SUN);
     octree.removeSkyBody(cfg::SKY_MOON);
-    octree.setBackgroundColor(p.sky);
-    octree.setSkylight(p.skylight);
-    octree.addSkyBody(cfg::SKY_SUN, p.sunDir, 1.5f * float(M_PI) / 180.0f, p.sunR, p.sunG, p.sunB, p.sunEmit, p.sunIrradiance);
-    octree.addSkyBody(cfg::SKY_MOON, p.moonDir, 1.0f * float(M_PI) / 180.0f, 200, 205, 235, p.moonEmit, p.moonIrradiance);
+    octree.setBackgroundColor(Vec3(0.012f, 0.016f, 0.04f));
+    octree.setAtmosphere(air);
+    octree.setExposure(2.0f);
+    octree.addSkyBody(cfg::SKY_SUN, p.sunDir, 1.5f * float(M_PI) / 180.0f, 255, 255, 255, 255, p.sunIrradiance);
+    octree.addSkyBody(cfg::SKY_MOON, p.moonDir, 1.0f * float(M_PI) / 180.0f, 200, 205, 235, 120, p.moonIrradiance);
     octree.bakeSkyBody(cfg::SKY_SUN);
     octree.bakeSkyBody(cfg::SKY_MOON);
     octree.clearFogVolumes();
@@ -979,12 +980,9 @@ static Vec3 aboveGround(float x, float y, float height) {
 ///@brief The day, sunset and night lighting passes
 static std::vector<LightingPass> lightingPasses() {
 return {
-    {"day",    Vec3(0.40f, -0.35f, 0.85f).normalized(), 255, 245, 224, 255, 3.0f, Vec3(0, 0, -1), 0, 0.0f,
-               Vec3(0.47f, 0.71f, 0.92f), Vec3(0.20f, 0.26f, 0.34f), 0.0f},
-    {"sunset", Vec3(0.85f, -0.45f, 0.14f).normalized(), 255, 140, 56, 255, 1.5f, Vec3(0, 0, -1), 0, 0.0f,
-               Vec3(0.72f, 0.40f, 0.24f), Vec3(0.16f, 0.10f, 0.09f), 0.35f},
-    {"night",  Vec3(0, 0, -1), 255, 245, 224, 0, 0.0f, Vec3(-0.35f, 0.25f, 0.75f).normalized(), 120, 0.02f,
-               Vec3(0.012f, 0.016f, 0.04f), Vec3(0.008f, 0.010f, 0.02f), 0.15f},
+    {"day",    Vec3(0.40f, -0.35f, 0.85f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.0f},
+    {"sunset", Vec3(0.85f, -0.45f, 0.14f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.35f},
+    {"night",  -Vec3::UnitZ(), 0.0f, Vec3(-0.35f, 0.25f, 0.75f).normalized(), 0.02f, 0.15f},
 };
 }
 

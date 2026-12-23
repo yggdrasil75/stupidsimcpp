@@ -19,6 +19,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 const int GUIDE_STRIDE = 8;
+const float MIRROR_LENGTH2 = 1.1;
 const int HIST_STRIDE = 6;
 const float STILL_MAX_COUNT = 32.0;
 const float STILL_OFFSET = 0.05;
@@ -70,7 +71,8 @@ void main() {
                             + vec3(pc.curUx, pc.curUy, pc.curUz) * ndcY);
     vec3 world = vec3(pc.curOx, pc.curOy, pc.curOz) + rayDir * depth;
     vec3 normal = vec3(guide[gi + 5], guide[gi + 6], guide[gi + 7]);
-    bool haveNormal = dot(normal, normal) > 0.25;
+    float normalLength2 = dot(normal, normal);
+    bool cacheable = normalLength2 > 0.25 && normalLength2 < MIRROR_LENGTH2;
     if (pc.historyValid != 0) {
         vec3 v = world - vec3(pc.prevOx, pc.prevOy, pc.prevOz);
         float vz = dot(v, vec3(pc.prevIDx, pc.prevIDy, pc.prevIDz));
@@ -108,7 +110,7 @@ void main() {
     
     maxCount = min(STILL_MAX_COUNT, maxCount * clamp(depth / FAR_HISTORY_START, 1.0, FAR_HISTORY_SCALE));
 
-    if (count <= 0.0 && haveNormal) {
+    if (count <= 0.0 && cacheable) {
         vec3 cached;
         float cachedFrames, age;
         if (wcLookup(world, normal, cached, cachedFrames, age) && !bad(cached)) {
@@ -124,7 +126,7 @@ void main() {
     vec3 albedo = albedoFloor(vec3(guide[gi], guide[gi + 1], guide[gi + 2]));
     vec3 irr = max(vec3(finalOut[fi], finalOut[fi + 1], finalOut[fi + 2]), vec3(0.0)) / albedo;
     if (bad(irr)) irr = hist;
-    if (found[idx] != 0u && haveNormal && !bad(irr)) wcAdd(world, normal, irr);
+    if (found[idx] != 0u && cacheable && !bad(irr)) wcAdd(world, normal, irr);
 
     vec3 result;
     if (found[idx] != 0u) {

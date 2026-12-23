@@ -221,6 +221,37 @@ static void runDetailTiles(int width, int height, const GPUCameraData& camTempla
     }
 }
 
+static constexpr int SKY_GRID_W = 256, SKY_GRID_H = 128;
+static constexpr float SKY_LUM_CAP = 5.0f;
+
+///@brief Turns the light of each sky cell into the path tracer's sampling distribution
+static void skyDistribution(const std::vector<double>& cell, std::vector<float>& out) {
+    const double total = std::accumulate(cell.begin(), cell.end(), 0.0);
+    out.assign(4 + (SKY_GRID_H + 1) + size_t(SKY_GRID_H) * (SKY_GRID_W + 1), 0.0f);
+    out[1] = float(SKY_GRID_W);
+    out[2] = float(SKY_GRID_H);
+    if (total <= 0.0) return;
+    out[0] = 1.0f;
+    out[3] = float(total * 0.25);
+    float* rowCdf = out.data() + 4;
+    float* colCdf = rowCdf + (SKY_GRID_H + 1);
+    double run = 0.0;
+    for (int cy = 0; cy < SKY_GRID_H; ++cy) {
+        double rowSum = 0.0;
+        for (int cx = 0; cx < SKY_GRID_W; ++cx) rowSum += cell[size_t(cy) * SKY_GRID_W + cx];
+        float* cdf = colCdf + size_t(cy) * (SKY_GRID_W + 1);
+        double r = 0.0;
+        for (int cx = 0; cx < SKY_GRID_W; ++cx) {
+            cdf[cx] = rowSum > 0.0 ? float(r / rowSum) : float(cx) / float(SKY_GRID_W);
+            r += cell[size_t(cy) * SKY_GRID_W + cx];
+        }
+        cdf[SKY_GRID_W] = 1.0f;
+        rowCdf[cy] = float(run / total);
+        run += rowSum;
+    }
+    rowCdf[SKY_GRID_H] = 1.0f;
+}
+
 ///@brief Builds the sky's sampling distribution for the path tracer
 ///@param sky Linear sky texture, skyW x skyH, as uploaded
 ///@param bodies Sky bodies; those with irradiance are masked out
@@ -228,9 +259,7 @@ static void runDetailTiles(int width, int height, const GPUCameraData& camTempla
 static void buildSkyImportance(const std::vector<Eigen::Vector4f>& sky, size_t skyW, size_t skyH,
                                const std::map<int, CelestialBody>& bodies, std::vector<float>& out) {
     TIME_FUNCTION;
-    constexpr int GW = 256, GH = 128;
-    constexpr float LUM_CAP = 5.0f;
-    std::vector<double> cell(size_t(GW) * GH, 0.0);
+    std::vector<double> cell(size_t(SKY_GRID_W) * SKY_GRID_H, 0.0);
     std::vector<Vec3> discDir;
     std::vector<float> discCos;
     for (std::map<int, CelestialBody>::const_iterator it = bodies.begin(); it != bodies.end(); ++it) {
@@ -239,18 +268,17 @@ static void buildSkyImportance(const std::vector<Eigen::Vector4f>& sky, size_t s
         discCos.push_back(it->second.cosAngularRadius);
     }
     const double texelArea = (2.0 * M_PI / double(skyW)) * (M_PI / double(skyH));
-    double total = 0.0;
     if (sky.size() >= skyW * skyH && skyW > 1 && skyH > 1) {
-        #pragma omp parallel for reduction(+:total) schedule(static)
+        #pragma omp parallel for schedule(static)
         for (int64_t yi = 0; yi < int64_t(skyH); ++yi) {
             const size_t y = size_t(yi);
             const double lat = (0.5 - (double(y) + 0.5) / double(skyH)) * M_PI;
             const double w = std::cos(lat) * texelArea;
-            const int cy = std::min(GH - 1, int(y * GH / skyH));
+            const int cy = std::min(SKY_GRID_H - 1, int(y * SKY_GRID_H / skyH));
             for (size_t x = 0; x < skyW; ++x) {
                 const Eigen::Vector4f& c = sky[y * skyW + x];
                 float lum = c.head<3>().dot(LUMA);
-                lum = std::min(lum, LUM_CAP);
+                lum = std::min(lum, SKY_LUM_CAP);
                 if (lum <= 0.0f) continue;
                 if (!discDir.empty()) {
                     const float u = (float(x) + 0.5f) / float(skyW), v = (float(y) + 0.5f) / float(skyH);
@@ -260,35 +288,32 @@ static void buildSkyImportance(const std::vector<Eigen::Vector4f>& sky, size_t s
                     for (size_t k = 0; k < discDir.size(); ++k) inDisc |= d.dot(discDir[k]) >= discCos[k];
                     if (inDisc) continue;
                 }
-                const int cx = std::min(GW - 1, int(x * GW / skyW));
-                cell[size_t(cy) * GW + cx] += lum * w;
-                total += lum * w;
+                const int cx = std::min(SKY_GRID_W - 1, int(x * SKY_GRID_W / skyW));
+                cell[size_t(cy) * SKY_GRID_W + cx] += lum * w;
             }
         }
     }
-    out.assign(4 + (GH + 1) + size_t(GH) * (GW + 1), 0.0f);
-    out[1] = float(GW);
-    out[2] = float(GH);
-    if (total <= 0.0) return;
-    out[0] = 1.0f;
-    out[3] = float(total * 0.25);
-    float* rowCdf = out.data() + 4;
-    float* colCdf = rowCdf + (GH + 1);
-    double run = 0.0;
-    for (int cy = 0; cy < GH; ++cy) {
-        double rowSum = 0.0;
-        for (int cx = 0; cx < GW; ++cx) rowSum += cell[size_t(cy) * GW + cx];
-        float* cdf = colCdf + size_t(cy) * (GW + 1);
-        double r = 0.0;
-        for (int cx = 0; cx < GW; ++cx) {
-            cdf[cx] = rowSum > 0.0 ? float(r / rowSum) : float(cx) / float(GW);
-            r += cell[size_t(cy) * GW + cx];
+    skyDistribution(cell, out);
+}
+
+///@brief The same for a sky seen through air, in world space. Below the horizon counts for less: the ground hides it
+static void buildAirImportance(const Skybox& skybox, const std::vector<Eigen::Vector4f>& sky, size_t skyW, size_t skyH, std::vector<float>& out) {
+    std::vector<double> cell(size_t(SKY_GRID_W) * SKY_GRID_H, 0.0);
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < SKY_GRID_H; ++y) {
+        const float v = (y + 0.5f) / SKY_GRID_H;
+        const double area = std::cos((0.5 - v) * M_PI) * (2.0 * M_PI / SKY_GRID_W) * (M_PI / SKY_GRID_H);
+        for (int x = 0; x < SKY_GRID_W; ++x) {
+            const Vec3 d = skybox.uvToDir((x + 0.5f) / SKY_GRID_W, v);
+            const Eigen::Vector4f air = skybox.air.sample(d);
+            float su, sv;
+            skybox.dirToUV(skybox.skyRotation * d, su, sv);
+            const size_t sx = std::min(size_t(su * skyW), skyW - 1), sy = std::min(size_t(sv * skyH), skyH - 1);
+            const Vec3 light = sky[sy * skyW + sx].head<3>() * air.w() + air.head<3>();
+            cell[size_t(y) * SKY_GRID_W + x] = std::min(light.dot(LUMA), SKY_LUM_CAP) * area * (d.dot(skybox.air.up) < 0.0f ? 0.1 : 1.0);
         }
-        cdf[GW] = 1.0f;
-        rowCdf[cy] = float(run / total);
-        run += rowSum;
     }
-    rowCdf[GH] = 1.0f;
+    skyDistribution(cell, out);
 }
 
 template<typename T>
@@ -296,36 +321,68 @@ const std::vector<float>& Octree<T>::getSkyImportance() {
     const uint64_t ver = skyboxVersion_.load(std::memory_order_relaxed);
     size_t skyW, skyH;
     const std::vector<Eigen::Vector4f>& sky = getCachedSkyData(skyW, skyH);
-    if (ver != skyImportanceVersion_ || skyImportance_.empty()) {
+    if (!skybox_.air.enabled && (ver != skyImportanceVersion_ || skyImportance_.empty())) {
         buildSkyImportance(sky, skyW, skyH, skybox_.bodies, skyImportance_);
         skyImportanceVersion_ = ver;
     }
     return skyImportance_;
 }
 
-///@brief Puts the sky's rotation, tint and lit bodies (irradiance > 0) into the camera data
+template<typename T>
+void Octree<T>::updateSky(size_t& skyW, size_t& skyH) {
+    const std::vector<Eigen::Vector4f>& sky = getCachedSkyData(skyW, skyH);
+    vkCtx.updateSkyboxBuffer(sky, skyDataId_);
+    if (!skybox_.air.enabled) return;
+    constexpr float SAME_ANGLE = 0.0004f;
+    std::vector<AtmosphereLight> lights;
+    for (std::map<int, CelestialBody>::const_iterator it = skybox_.bodies.begin(); it != skybox_.bodies.end(); ++it)
+        if (it->second.irradiance > 0.0f) lights.push_back({skybox_.bodyDirection(it->second), it->second.light()});
+    bool same = airBuilt_ && lights.size() == airLights_.size() && airSkyVersion_ == skyDataId_;
+    for (size_t i = 0; same && i < lights.size(); ++i)
+        same = lights[i].light == airLights_[i].light && (lights[i].direction - airLights_[i].direction).norm() < SAME_ANGLE;
+    if (!same) {
+        TIME_FUNCTION;
+        skybox_.air.build(lights);
+        buildAirImportance(skybox_, sky, skyW, skyH, skyImportance_);
+        airLights_ = lights;
+        airSkyVersion_ = skyDataId_;
+        airBuilt_ = true;
+        airId_ = ++skyDataIds_;
+    }
+    vkCtx.updateAirMap(skybox_.air.map, sky.size(), airId_);
+}
+
+///@brief Puts the sky's rotation, air and lit bodies (irradiance > 0) into the camera data
 static void fillSkyLights(const Skybox& sky, GPUCameraData& camData) {
     camData.skyLightCount = 0;
+    size_t lit = 0;
     for (std::map<int, CelestialBody>::const_iterator it = sky.bodies.begin(); it != sky.bodies.end(); ++it) {
         const CelestialBody& body = it->second;
-        if (body.irradiance <= 0.0f || camData.skyLightCount >= MAX_SKY_LIGHTS || sky.bodyHasSet(body)) continue;
+        if (body.irradiance <= 0.0f) continue;
+        const size_t index = lit++;
+        if (camData.skyLightCount >= MAX_SKY_LIGHTS || sky.bodyHasSet(body)) continue;
         const Vec3 dir = sky.bodyDirection(body);
+        Vec3 light = body.light(), disc = srgbToLinear(Vec3(body.r, body.g, body.b) / 255.0f * (body.emittance / 255.0f));
+        if (sky.air.enabled) {
+            const Vec3 through = sky.air.directLight(index, dir, body.angularRadius);
+            light = light.cwiseProduct(through);
+            if (light.maxCoeff() < 1e-6f) continue;
+            disc = disc.cwiseProduct(through) / through.maxCoeff();
+        }
         const int i = camData.skyLightCount++;
-        const Vec3 colour = srgbToLinear(Vec3(body.r, body.g, body.b) / 255.0f) * body.irradiance;
-        camData.skyLightDir[i][0] = dir.x();
-        camData.skyLightDir[i][1] = dir.y();
-        camData.skyLightDir[i][2] = dir.z();
-        camData.skyLightDir[i][3] = body.cosAngularRadius;
-        camData.skyLightE[i][0] = colour.x();
-        camData.skyLightE[i][1] = colour.y();
-        camData.skyLightE[i][2] = colour.z();
-        camData.skyLightE[i][3] = 0.0f;
-        Eigen::Map<Vec3>(camData.skyLightDisc[i]) = srgbToLinear(Vec3(body.r, body.g, body.b) / 255.0f * (body.emittance / 255.0f));
+        Eigen::Map<Eigen::Vector4f>(camData.skyLightDir[i]) << dir, body.cosAngularRadius;
+        Eigen::Map<Vec3>(camData.skyLightE[i]) = light;
+        Eigen::Map<Vec3>(camData.skyLightDisc[i]) = disc;
     }
     Eigen::Map<Eigen::Vector4f>(camData.skyRotation) = sky.skyRotation.coeffs();
-    Eigen::Map<Vec3>(camData.skyTint) = sky.tint;
-    camData.skylight = camData.skylight.cwiseProduct(sky.tint);
-    camData.bgColor = camData.bgColor.cwiseProduct(sky.tint);
+    camData.skyEast[3] = vkCtx.brightest();
+    if (sky.air.enabled) {
+        Eigen::Map<Eigen::Vector4f>(camData.skyUp) << sky.air.up, sky.air.horizon;
+        Eigen::Map<Vec3>(camData.skyEast) = sky.air.east;
+        camData.skylight = sky.air.skyIrradiance / float(M_PI);
+    } else {
+        Eigen::Map<Eigen::Vector4f>(camData.skyImpRotation) = sky.skyRotation.coeffs();
+    }
 }
 
 ///@brief Path traces the low-resolution frame in tiles. Every tile reads its own camera
@@ -396,7 +453,7 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& cam, int heigh
     vkCtx.selectBrickRegions(brickGpu_, cam.origin, lodMinDistance_, brickMemoryBudget_, brickLoadLimit_);
 
     size_t skyW, skyH;
-    const std::vector<Eigen::Vector4f>& skyData = getCachedSkyData(skyW, skyH);
+    updateSky(skyW, skyH);
     float aspect = static_cast<float>(width) / height;
     float tanHalfFov = tan(cam.fovRad() * 0.5f);
     float invFogRange = 1.0f / std::max(0.001f, maxDistance_ - lodMinDistance_);
@@ -412,7 +469,6 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& cam, int heigh
     fillSkyLights(skybox_, camData);
     vkCtx.updateCommonBuffers(outSize, camData);
     vkCtx.updateCameraData(camData);
-    vkCtx.updateSkyboxBuffer(skyData, skyDataId_);
 
     InFlightFrame pending;
     pending.width = width;
@@ -512,8 +568,7 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& cam, i
     float invFogRange = 1.0f / std::max(0.001f, maxDistance_ - lodMinDistance_);
 
     size_t skyW, skyH;
-    const std::vector<Eigen::Vector4f>& skyData = getCachedSkyData(skyW, skyH);
-    vkCtx.updateSkyboxBuffer(skyData, skyDataId_);
+    updateSky(skyW, skyH);
     vkCtx.updateSkyImportance(getSkyImportance());
 
     int lowW = std::max(1, static_cast<int>(width * ptScale));

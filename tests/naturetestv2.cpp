@@ -224,45 +224,6 @@ static void placeHorse(Octree& octree, Character::BoxHorse& horse, const std::ve
     octree.setMovingObject(cfg::OID_HORSE, horse.voxel, horse.position, lo, hi, horse.voxels(), coat);
 }
 
-///@brief The sun and sky at one height of the sun. sky is as in LightingPass
-struct SkyMoment {
-    float sunDegrees;
-    Vec3 sun;
-    float sunIrradiance;
-    Vec3 sky;
-};
-
-///@brief Sun and sky from noon to night, matching the day, sunset and night passes where they meet
-static const std::vector<SkyMoment>& skyMoments() {
-    static const std::vector<SkyMoment> moments = {
-        { 50.0f, Vec3(255, 245, 224), 3.0f,   Vec3(0.47f, 0.71f, 0.92f)},
-        { 25.0f, Vec3(255, 234, 198), 2.7f,   Vec3(0.48f, 0.69f, 0.89f)},
-        { 15.0f, Vec3(255, 200, 130), 2.1f,   Vec3(0.60f, 0.60f, 0.62f)},
-        {  8.0f, Vec3(255, 140,  56), 1.5f,   Vec3(0.72f, 0.40f, 0.24f)},
-        {  1.0f, Vec3(255,  95,  35), 0.5f,   Vec3(0.52f, 0.28f, 0.25f)},
-        { -2.5f, Vec3(255,  75,  25), 0.001f, Vec3(0.30f, 0.20f, 0.29f)},
-        { -8.0f, Vec3(255,  75,  25), 0.001f, Vec3(0.10f, 0.11f, 0.23f)},
-        {-16.0f, Vec3(255,  75,  25), 0.001f, Vec3(0.012f, 0.016f, 0.04f)},
-    };
-    return moments;
-}
-
-///@brief Turns the sky a fraction t of the way from noon to night, and colors sun and sky to match
-static void setDayNight(Octree& octree, const Vec3& noonSun, const Vec3& axis, const Vec3& noonSky, float t) {
-    const Eigen::Quaternionf turn(Eigen::AngleAxisf(cfg::dayNightTurn * t, axis));
-    const float degrees = std::asin(std::clamp((turn * noonSun).z(), -1.0f, 1.0f)) * 180.0f / float(M_PI);
-    const std::vector<SkyMoment>& m = skyMoments();
-    size_t k = 0;
-    while (k + 2 < m.size() && degrees < m[k + 1].sunDegrees) ++k;
-    const float f = std::clamp((m[k].sunDegrees - degrees) / (m[k].sunDegrees - m[k + 1].sunDegrees), 0.0f, 1.0f);
-    const Vec3 sun = m[k].sun + (m[k + 1].sun - m[k].sun) * f;
-    const Vec3 skyA = Grid::srgbToLinear(m[k].sky), skyB = Grid::srgbToLinear(m[k + 1].sky);
-    octree.setSkyRotation(turn);
-    octree.setSkyBodyLight(cfg::SKY_SUN, uint8_t(sun.x()), uint8_t(sun.y()), uint8_t(sun.z()),
-                           m[k].sunIrradiance + (m[k + 1].sunIrradiance - m[k].sunIrradiance) * f);
-    octree.setSkyTint((skyA + (skyB - skyA) * f).cwiseQuotient(Grid::srgbToLinear(noonSky)));
-}
-
 ///@brief Where the noon to night camera passes, evenly spaced in time: round the pond, to the outcrop,
 ///       under the trees, to the west shore for the sunset, and round the campfire at night
 static std::vector<View> dayNightRoute(const Vec3& pondCentre, const Vec3& crystals, const Vec3& fire) {
@@ -548,7 +509,6 @@ int main() {
         LightingPass noon = passes[0];
         const Vec3 axis = noon.sunDir.cross(passes[1].sunDir).normalized();
         noon.moonDir = Eigen::AngleAxisf(-cfg::dayNightTurn, axis) * passes[2].moonDir;
-        noon.moonEmit = passes[2].moonEmit;
         noon.moonIrradiance = passes[2].moonIrradiance;
         noon.pondMist = passes[2].pondMist;
         applyLighting(octree, noon);
@@ -560,7 +520,7 @@ int main() {
         bool havePending = false;
         for (int i = 0; i < total; ++i) {
             const float t = float(i) / float(total - 1);
-            setDayNight(octree, noon.sunDir, axis, noon.sky, t);
+            octree.setSkyRotation(Eigen::Quaternionf(Eigen::AngleAxisf(cfg::dayNightTurn * t, axis)));
             Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(alongViews(route, t), videoH, videoW,
                 cfg::superScale, frame::colormap::RGB, cfg::superSamples, cfg::bounces, true, true);
             if (havePending) writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);
@@ -571,7 +531,6 @@ int main() {
         writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);
         finishVideo(writer, video, "daynight.avi");
         octree.setSkyRotation(Eigen::Quaternionf::Identity());
-        octree.setSkyTint(Vec3::Ones());
         octree.setSkyHorizon(Vec3::Zero());
         finishSection(writer);
     }

@@ -41,10 +41,8 @@ bool Octree<T>::addVoxelAtPixel(const Camera& cam, int px, int py, int width, in
     RenderMaterial rmat = getRenderMaterial(src->renderMatIdx);
     PhysicsMaterial_ pmat;
     if (auto obj = getObject(src->objectId)) pmat = obj->getPhysicsMaterial(src->physMatIdx);
-    Vec3 emit = rmat.emittanceRGB();
     float transmission = 1.0f - src->color.w();
-    return insert(T{}, newPos, true, color, src->size, true, targetObj, emit.x(), rmat.roughness,
-                  rmat.metallic, transmission, rmat.iorGreen(), rmat.absorption, pmat.type, pmat.mass);
+    return insertMaterial(T{}, newPos, true, color, src->size, true, targetObj, rmat, transmission, pmat.type, pmat.mass);
 }
 
 template<typename T>
@@ -132,11 +130,9 @@ bool Octree<T>::filletObject(int objectId, int layers) {
             }
         }
         if (toAdd.empty()) break;
-        Vec3 emit = rmat.emittanceRGB();
         for (const auto& p : toAdd) {
             if (find(p, objectId, step * 0.25f)) continue;
-            insert(T{}, p, true, color, step, true, objectId, emit.x(), rmat.roughness,
-                   rmat.metallic, 0.0f, rmat.iorGreen(), rmat.absorption, pmat.type, pmat.mass);
+            insertMaterial(T{}, p, true, color, step, true, objectId, rmat, 0.0f, pmat.type, pmat.mass);
         }
         any = true;
     }
@@ -155,15 +151,13 @@ bool Octree<T>::extrudeFace(const Camera& cam, int px, int py, int width, int he
     PhysicsMaterial_ pmat;
     if (auto obj = getObject(objectId)) pmat = obj->getPhysicsMaterial(src->physMatIdx);
     Vec3 color = src->color.template head<3>();
-    Vec3 emit = rmat.emittanceRGB();
     float transmission = 1.0f - src->color.w();
 
     bool any = false;
     for (int l = 1; l <= layers; ++l) {
         Vec3 p = src->position + hit.normal * (step * l);
         if (find(p, objectId, step * 0.25f)) continue;
-        if (insert(T{}, p, true, color, step, true, objectId, emit.x(), rmat.roughness,
-                   rmat.metallic, transmission, rmat.iorGreen(), rmat.absorption, pmat.type, pmat.mass))
+        if (insertMaterial(T{}, p, true, color, step, true, objectId, rmat, transmission, pmat.type, pmat.mass))
             any = true;
     }
     return any;

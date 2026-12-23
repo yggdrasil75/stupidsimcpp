@@ -9,9 +9,15 @@ layout(push_constant) uniform PC {
     uint width;
     uint height;
     uint stride;
+    float exposure;
 } pc;
 
 float encode(float v) {
+    if (pc.exposure > 0.0) {
+        const float shoulder = 0.5;
+        v *= pc.exposure;
+        if (v > shoulder) v = 1.0 - (1.0 - shoulder) * (1.0 - shoulder) / (v + 1.0 - 2.0 * shoulder);
+    }
     v = clamp(v, 0.0, 1.0);
     return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
 }

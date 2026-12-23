@@ -17,7 +17,7 @@ struct GPUMaterial {
     uint chromaticity;
     uint materialProps;
     uint absorption;
-    uint albedo;
+    uint look;
 };
 
 struct GPURenderData {
@@ -169,7 +169,9 @@ layout(binding = 0) uniform CameraData {
     vec4 skyLightDir[MAX_SKY_LIGHTS];
     vec4 skyLightE[MAX_SKY_LIGHTS];
     vec4 skyRotation;
-    vec4 skyTint;
+    vec4 skyUp;
+    vec4 skyEast;
+    vec4 skyImpRotation;
     vec4 skyLightDisc[MAX_SKY_LIGHTS];
 } cam;
 bool adaptiveEnabled() { return cam.dispatchSamples >= cam.targetSamples; }
@@ -414,6 +416,14 @@ void unpackMaterial(uint m, out float roughness, out float metallic, out uint se
     sellRow   = (m >> 16) & 0xFFFFu;
 }
 
+vec3 translucentColor(uint look, vec3 albedo) {
+    float strength = float((look >> 8) & 0xFFu) / 255.0;
+    if (strength == 0.0) return vec3(0.0);
+    return strength * min(albedo * sqrt(albedo / max(1e-4, max(albedo.r, max(albedo.g, albedo.b)))), vec3(1.0) - albedo);
+}
+
+float sheenAt(uint look, float VdotH) { return float(look & 0xFFu) / 255.0 * pow(1.0 - min(1.0, VdotH), 5.0); }
+
 float heroLambda(int hero) {
     if (hero == 1) return HERO_LAMBDA_R;
     if (hero == 3) return HERO_LAMBDA_B;
@@ -435,6 +445,11 @@ vec3 safe_invDir(vec3 d) {
         abs(d.x) < EPS ? (d.x < 0.0 ? -LARGE : LARGE) : 1.0 / d.x,
         abs(d.y) < EPS ? (d.y < 0.0 ? -LARGE : LARGE) : 1.0 / d.y,
         abs(d.z) < EPS ? (d.z < 0.0 ? -LARGE : LARGE) : 1.0 / d.z);
+}
+
+float leaveVoxel(GPURenderData v, vec3 p, vec3 d) {
+    vec3 t = (mix(ptBoundsMin(v), ptBoundsMax(v), greaterThan(d, vec3(0.0))) - p) * safe_invDir(d);
+    return max(0.0, min(t.x, min(t.y, t.z)));
 }
 uint pcg_hash(uint seed) {
     uint state = seed * 747796405u + 2891336453u;
@@ -549,13 +564,13 @@ float skyBodyChance() {
     if (!skyImpEnabled()) return 1.0;
     float bodies = 0.0;
     for (int i = 0; i < cam.skyLightCount; ++i) bodies += dot(cam.skyLightE[i].rgb, vec3(0.2126, 0.7152, 0.0722));
-    float sky = skyImp[3] * dot(cam.skyTint.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float sky = skyImp[3];
     return bodies + sky > 0.0 ? clamp(bodies / (bodies + sky), 0.05, 0.95) : 0.5;
 }
 
 ///@brief The density (per solid angle) of skyImpSample drawing d
 float skyImpPdf(vec3 d) {
-    d = worldToSky(d);
+    d = skyTurn(cam.skyImpRotation, d);
     int gw = int(skyImp[1]), gh = int(skyImp[2]);
     float u = clamp(0.5 + atan(d.z, d.x) / (2.0 * PI), 0.0, 0.99999);
     float v = clamp(0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI, 0.0, 0.99999);
@@ -590,7 +605,7 @@ float skyImpSample(float u1, float u2, float u3, float u4, out vec3 d) {
     float u = (float(cx) + u3) / float(gw);
     float v = (float(cy) + u4) / float(gh);
     float theta = (u - 0.5) * 2.0 * PI, phi = (0.5 - v) * PI;
-    d = skyToWorld(vec3(cos(theta) * cos(phi), sin(phi), sin(theta) * cos(phi)));
+    d = skyTurn(vec4(-cam.skyImpRotation.xyz, cam.skyImpRotation.w), vec3(cos(theta) * cos(phi), sin(phi), sin(theta) * cos(phi)));
     float pCell = (skyImp[SKY_IMP_HEADER + uint(cy) + 1u] - skyImp[SKY_IMP_HEADER + uint(cy)])
                 * (skyImp[colBase + uint(cx) + 1u] - skyImp[colBase + uint(cx)]);
     return pCell * float(gw * gh) / max(1e-6, 2.0 * PI * PI * cos(phi));

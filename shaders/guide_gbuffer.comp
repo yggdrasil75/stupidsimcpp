@@ -28,6 +28,8 @@ layout(std430, binding = 17) readonly buffer FogVolumeBuffer { FogVolume fogVolu
 #include "fog_common.glsl"
 
 layout(push_constant) uniform GuidePush { float ssVoxelPixels; } gpush;
+const float MIRROR_ROUGHNESS = 0.2;
+const float MIRROR_NORMAL = 1.1;
 const int SS_EXTRA = 4;
 const vec2 SS_OFFSETS[SS_EXTRA] = vec2[](vec2(-0.375, -0.125), vec2(0.125, -0.375), vec2(0.375, 0.125), vec2(-0.125, 0.375));
 
@@ -76,7 +78,7 @@ vec3 guideColour(vec3 rayDir, out bool hit, out HitData first) {
         prevExit = w.hit.tExit;
         more = max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w);
     }
-    return clamp(accum + trans * sampleSkybox(rayDir), 0.0, 1.0);
+    return clamp(accum + trans * sampleSkybox(rayDir), 0.0, cam.skyEast.w);
 }
 
 void main() {
@@ -108,6 +110,7 @@ void main() {
 
     uint o = uint(coord.y * cam.width + coord.x) * uint(GUIDE_STRIDE);
     vec3 n = hitSomething ? first.normal : vec3(0.0);
+    if (hitSomething && float(materials[first.pt.materialIdx].materialProps & 0xFFu) < 255.0 * MIRROR_ROUGHNESS) n *= MIRROR_NORMAL;
     guide[o + 0u] = accum.r;
     guide[o + 1u] = accum.g;
     guide[o + 2u] = accum.b;

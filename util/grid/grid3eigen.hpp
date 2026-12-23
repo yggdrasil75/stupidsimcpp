@@ -421,6 +421,10 @@ private:
     mutable uint64_t skyDataCacheVersion_ = ~0ull;
     mutable uint64_t skyDataId_ = 0;
     static inline std::atomic<uint64_t> skyDataIds_{0};
+    std::vector<AtmosphereLight> airLights_;
+    bool airBuilt_ = false;
+    uint64_t airId_ = 0;
+    uint64_t airSkyVersion_ = 0;
     ///@property A sky turning further than this at once (2 degrees) drops the temporal history
     static constexpr float SKY_JUMP_ANGLE = 0.035f;
     std::vector<float> skyImportance_;
@@ -880,6 +884,9 @@ public:
     ///@brief The sky's sampling distribution for the path tracer, rebuilt when the sky changes
     const std::vector<float>& getSkyImportance();
 
+    ///@brief Rebuilds the air's sky map when a lit body has moved or changed, and uploads the sky
+    void updateSky(size_t& skyW, size_t& skyH);
+
     ///@brief Registers a celestial body (like a sun) into the skybox map
     ///@param id A unique internal tracker ID
     ///@param dir A normalized vector pointing toward the body
@@ -932,19 +939,18 @@ public:
     }
     Eigen::Quaternionf getSkyRotation() const { return skybox_.skyRotation.conjugate(); }
 
-    ///@brief Colors and dims the sky and skylight without rebuilding the sky, for gradual changes
-    ///@param tint Linear factor, 1 for the sky as it was made
-    void setSkyTint(const Vec3& tint) { skybox_.tint = tint.cwiseMax(0.0f); }
-
-    ///@brief Changes a lit body's color and light without rebuilding the sky, for gradual changes
-    ///@param irradiance As in addSkyBody, above 0
-    void setSkyBodyLight(int id, uint8_t r, uint8_t g, uint8_t b, float irradiance) {
-        const std::map<int, CelestialBody>::iterator it = skybox_.bodies.find(id);
-        if (it == skybox_.bodies.end() || it->second.irradiance <= 0.0f) return;
-        it->second.r = r;
-        it->second.g = g;
-        it->second.b = b;
-        it->second.irradiance = std::max(irradiance, 1e-6f);
+    ///@brief Puts air between the world and the sky: it colors the sky and the lit bodies' light by where they stand.
+    ///       The sky texture is then what lies beyond the air, and a body's irradiance its light before the air
+    void setAtmosphere(const AtmosphereSettings& settings) {
+        skybox_.air.setup(settings);
+        airLights_.clear();
+        airBuilt_ = false;
+        lightingCutVersion_++;
+    }
+    void clearAtmosphere() {
+        skybox_.air.enabled = false;
+        skyImportanceVersion_ = ~0ull;
+        lightingCutVersion_++;
     }
 
     ///@brief Stops bodies that have set from lighting a flat world. Leave it off for planets
@@ -1969,6 +1975,9 @@ public:
     ///@brief Number of active fog volumes
     size_t fogVolumeCount() const { return fogVolumes_.size(); }
 
+    ///@brief Brightens the finished picture and rolls off its highlights instead of clipping them. 0 turns both off
+    void setExposure(float exposure) { vkCtx.exposure = std::max(0.0f, exposure); }
+
     ///@brief Applies raw directional lighting data for simplistic fallback illumination mappings
     ///@param skylight Light intensity and hue mapping block
     void setSkylight(const Vec3& skylight) { 
@@ -2373,6 +2382,11 @@ public:
         return n;
     }
 
+    ///@param hasLook Whether the file stores sheen and translucency
+    static void readMaterial(std::ifstream& in, RenderMaterial& m, bool hasLook) {
+        in.read(reinterpret_cast<char*>(&m), hasLook ? sizeof(m) : offsetof(RenderMaterial, sheen));
+    }
+
     ///@brief Serializes one object's geometry and inlined materials to a stream.
     ///@param out Open binary output stream.
     bool serializeObject(std::ofstream& out, int id) {
@@ -2453,7 +2467,7 @@ public:
             readVal(in, size);
             readVec4(in, color);
             readVal(in, f);
-            readVal(in, rmat);
+            readMaterial(in, rmat, omagic == 0x6f626a31);
             readVal(in, pmat);
 
             uint32_t rIdx = getOrAddRenderMaterial(rmat);
@@ -2513,12 +2527,7 @@ public:
 
     ///@brief Inserts a single voxel with a full material spec.
     bool addVoxel(const Vec3& pos, int objectId, float voxel, const VoxelMat& m) {
-        RenderMaterial rmat(m.emittance, m.roughness, m.metallic, m.ior, m.absorption);
-        if (m.useSellmeier) {
-            rmat.sellB = m.sellB;
-            rmat.sellC = m.sellC;
-        }
-        return insertMaterial(T{}, pos, true, m.albedo, voxel, true, objectId, rmat, m.transmission, m.bType, m.mass);
+        return insertMaterial(T{}, pos, true, m.albedo, voxel, true, objectId, m.renderMaterial(), m.transmission, m.bType, m.mass);
     }
 
     ///@brief Filled or hollow axis-aligned box from a voxel lattice.
@@ -3081,7 +3090,7 @@ public:
             readVal(in, numRMat);
             renderMaterials_.materials.resize(numRMat);
             for (uint32_t j = 0; j < numRMat; ++j) {
-                readVal(in, renderMaterials_.materials[j]);
+                readMaterial(in, renderMaterials_.materials[j], magic == 0x79676733);
                 renderMaterials_.matMap[renderMaterials_.materials[j]] = j;
             }
             ++renderMaterials_.version;
@@ -3959,7 +3968,7 @@ public:
         m.extentMax = extentMax;
         m.voxels = voxels;
         m.transmission = mat.transmission;
-        m.renderMatIdx = renderMaterials_.getOrAdd(RenderMaterial(mat.emittance, mat.roughness, mat.metallic, mat.ior, mat.absorption));
+        m.renderMatIdx = renderMaterials_.getOrAdd(mat.renderMaterial());
         auto it = brickWorld_.objects.find(objectId);
         if (layoutChanged || !bricksUploaded_ || bricksDirty_ || it == brickWorld_.objects.end()) {
             bricksDirty_ = true;

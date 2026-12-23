@@ -64,6 +64,8 @@ struct MatUI {
     float transmission = 0.0f;
     float ior = 1.45f;
     float absorption[3] = {0.0f, 0.0f, 0.0f};
+    float sheen = 0.0f;
+    float translucency = 0.0f;
     bool useSellmeier = false;
     float sellB[3] = {0.0f, 0.0f, 0.0f};
     float sellC[3] = {0.0f, 0.0f, 0.0f};
@@ -151,6 +153,8 @@ private:
         m.transmission = mat.transmission;
         m.ior = mat.ior;
         m.absorption = Vec3(mat.absorption[0], mat.absorption[1], mat.absorption[2]);
+        m.sheen = mat.sheen;
+        m.translucency = mat.translucency;
         m.useSellmeier = mat.useSellmeier;
         if (mat.useSellmeier) {
             m.sellB = Grid::v3half(Eigen::half(mat.sellB[0]), Eigen::half(mat.sellB[1]), Eigen::half(mat.sellB[2]));
@@ -237,6 +241,8 @@ private:
         numF("Transmission", &mat.transmission);
         numF("IOR", &mat.ior);
         ImGui::ColorEdit3("Absorption", mat.absorption);
+        numF("Sheen", &mat.sheen);
+        numF("Translucency", &mat.translucency);
         ImGui::Checkbox("Use raw Sellmeier B/C", &mat.useSellmeier);
         if (mat.useSellmeier) {
             ImGui::InputFloat3("Sellmeier B", mat.sellB, "%.4f");

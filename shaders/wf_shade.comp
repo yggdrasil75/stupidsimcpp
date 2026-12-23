@@ -238,6 +238,11 @@ void main() {
             }
         }
 
+        vec3 through = translucentColor(surfaceMat.look, albedo.rgb) * opacity * (1.0 - metallic);
+        float pBack = dot(through, vec3(0.2126, 0.7152, 0.0722));
+        if (pBack > 0.0) pBack /= pBack + dot(albedo.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float pfront = pdiff * (1.0 - pBack);
+
         // From bounce 1 on, a diffuse hit ends in the DDGI probes, and their irradiance already
         // holds this point's direct light (ddgi_update samples the light voxels and sky lights at
         // every probe hit). Sampling the lights here as well counted direct light twice and cost
@@ -245,10 +250,11 @@ void main() {
         // their specular and transmitted paths go on and pick up lights they hit unweighted.
         // Where the probes have nothing yet (first frames), the hit samples the lights as before
         bool probeVertex = (cam.ddgiEnabled != 0.0) && (bounce >= 1) && extentIsReusable(hitData.extent);
-        vec3 probeE = vec3(0.0);
+        vec3 probeE = vec3(0.0), probeBack = vec3(0.0);
         if (probeVertex) {
             probeE = ddgiIrradianceAt(hitPoint, offsetNorm, dir);
             if (dot(probeE, probeE) <= 0.0) probeVertex = false;
+            else if (pBack > 0.0) probeBack = ddgiIrradianceAt(hitPoint - offsetNorm * hitData.size, -offsetNorm, dir);
         }
 
         // lights whose reach covers this point (light grid); none: no light sampling, no shadow ray
@@ -398,7 +404,7 @@ void main() {
                     float NdotH_nee = max(0.0, dot(offsetNorm, H_nee));
                     float VdotH_nee = max(0.0, dot(V, H_nee));
                     vec3 F_nee = F0 + (vec3(1.0) - F0) * pow(1.0 - min(1.0, VdotH_nee), 5.0);
-                    vec3 diffuseBRDF = albedo.rgb * (vec3(1.0) - F_nee) / PI;
+                    vec3 diffuseBRDF = albedo.rgb * (vec3(1.0) - F_nee) / PI + sheenAt(surfaceMat.look, VdotH_nee);
                     float Dn = ggxD(NdotH_nee, alpha2);
                     float Gn = smith(NdotV, alpha2) * smith(NdotL, alpha2);
                     vec3 specBRDF = F_nee * (Dn * Gn / max(1e-5, 4.0 * NdotV * NdotL));
@@ -406,7 +412,7 @@ void main() {
 
                     float Gterm = geometryTerm(NdotL, cosAtLight, distSq);
                     float lightPdfN = lightPdfW(area, distSq, cosAtLight, lightSelectPdf(lightCell, emissivePtIdx));
-                    float bPdfN = bsdfPdfW(offsetNorm, V, L, alpha2, pspec, pdiff);
+                    float bPdfN = bsdfPdfW(offsetNorm, V, L, alpha2, pspec, pfront);
                     float wL = misWeightVA(lightPdfN, outVarL, bPdfN, outVarB);
                     if (!cacheOn) wL = misWeight(lightPdfN, bPdfN);
                     vec3 unweighted = lightEmission * evalBRDF * Gterm * res.W;
@@ -448,21 +454,21 @@ void main() {
                 E = sampleSkyLight(li, nextFloat(rng), nextFloat(rng), L) / (pLight * pBody);
             } else {
                 // mirrored about the normal as wf_extend will see it (packed), so both get the same density
-                outSkyNormal = packNormalOct(offsetNorm);
-                vec3 skyN = unpackNormalOct(outSkyNormal);
+                bool back = pBack > 0.0 && nextFloat(rng) < pBack;
+                vec3 skyN = unpackNormalOct(packNormalOct(back ? -offsetNorm : offsetNorm));
                 skyImpSample(nextFloat(rng), nextFloat(rng), nextFloat(rng), nextFloat(rng), L);
                 if (dot(L, skyN) < 0.0) L = reflect(L, skyN);
-                float pdfSky = skyImpPdfAbove(L, skyN) * (1.0 - pBody);
-                float pdfBsdf = bsdfPdfW(offsetNorm, V, L, alpha2, pspec, pdiff);
+                float pdfSky = skyImpPdfAbove(L, skyN) * (1.0 - pBody) * (back ? pBack : 1.0 - pBack);
+                float pdfBsdf = back ? pdiff * pBack * max(0.0, dot(skyN, L)) / PI : bsdfPdfW(offsetNorm, V, L, alpha2, pspec, pfront);
                 E = pdfSky > 0.0 ? skyRadiance(L) / (pdfSky + pdfBsdf) : vec3(0.0);
             }
             float NdotL = dot(offsetNorm, L);
-            if (NdotL > 0.0 && max(max(E.x, E.y), E.z) > 0.0) {
+            if ((NdotL > 0.0 || pBack > 0.0) && max(max(E.x, E.y), E.z) > 0.0) {
                 vec3 Hs = normalize(V + L);
                 float NdotHs = max(0.0, dot(offsetNorm, Hs));
                 float VdotHs = max(0.0, dot(V, Hs));
                 vec3 Fs = F0 + (vec3(1.0) - F0) * pow(1.0 - min(1.0, VdotHs), 5.0);
-                vec3 diffuseBRDF = albedo.rgb * (vec3(1.0) - Fs) / PI;
+                vec3 diffuseBRDF = albedo.rgb * (vec3(1.0) - Fs) / PI + sheenAt(surfaceMat.look, VdotHs);
                 float Gs = smith(NdotV, alpha2) * smith(NdotL, alpha2);
                 vec3 specBRDF = Fs * (ggxD(NdotHs, alpha2) * Gs / max(1e-5, 4.0 * NdotV * NdotL));
                 vec3 evalBRDF = diffuseBRDF * opacity * (1.0 - metallic) + specBRDF;
@@ -472,6 +478,10 @@ void main() {
                 sr.dir      = L;
                 sr.slot     = slot;
                 sr.contrib  = E * evalBRDF * NdotL;
+                if (NdotL <= 0.0) {
+                    sr.o_tmax.xyz = hitPoint + L * (leaveVoxel(hitData, hitPoint, L) + DIST_EPSILON);
+                    sr.contrib    = E * through * (-NdotL / PI);
+                }
                 sr.lightIdx = 0xFFFFFFFFu;   // the sky: no light voxel to skip, no distance fog
                 sr.thp      = throughput;
                 sr.kind     = SHADOW_KIND_SKY;
@@ -496,6 +506,7 @@ void main() {
 
         float r_type = nextFloat(grng);
         vec3 newDir, newOrigin, weight = vec3(0.0);
+        bool leftBehind = false;
         isTransmissionInteraction = false;
 
         if (r_type < pspec) {
@@ -508,7 +519,7 @@ void main() {
             lastBounceSpecular = true;
         } else if (r_type < pspec + pdiff) {
             if (probeVertex) {
-                radiance += throughput * albedo.rgb * (vec3(1.0) - F) * opacity * probeE / (PI * pdiff);
+                radiance += throughput * (albedo.rgb * (vec3(1.0) - F) * opacity * probeE + through * probeBack) / (PI * pdiff);
                 p.rad.xyz = radiance;
                 p.u0.y = rng;
                 p.u0.z = grng;
@@ -521,9 +532,15 @@ void main() {
             float r3 = nextFloat(rng), r4 = nextFloat(rng);
             float Phid = 2.0 * PI * r3, rD = sqrt(r4);
             vec3 L_local = vec3(rD * cos(Phid), rD * sin(Phid), sqrt(max(0.0, 1.0 - r4)));
-            newDir = normalize(tangent * L_local.x + bitangent * L_local.y + offsetNorm * L_local.z);
-            newOrigin = hitPoint + offsetNorm * DIST_EPSILON;
-            weight = albedo.rgb * (vec3(1.0) - F) * opacity / pdiff;
+            leftBehind = r_type >= pspec + pfront;
+            newDir = normalize(tangent * L_local.x + bitangent * L_local.y + (leftBehind ? -offsetNorm : offsetNorm) * L_local.z);
+            if (leftBehind) {
+                newOrigin = hitPoint + newDir * (leaveVoxel(hitData, hitPoint, newDir) + DIST_EPSILON);
+                weight = through / (pdiff - pfront);
+            } else {
+                newOrigin = hitPoint + offsetNorm * DIST_EPSILON;
+                weight = (albedo.rgb * (vec3(1.0) - F) + PI * sheenAt(surfaceMat.look, dot(V, normalize(V + newDir)))) * opacity / pfront;
+            }
             lastBounceSpecular = false;
         } else {
             isTransmissionInteraction = true;
@@ -576,12 +593,15 @@ void main() {
             lastBounceSpecular = true;
         }
 
-        if (neeDone && !isTransmissionInteraction) {
-            outMisc = bsdfPdfW(offsetNorm, V, newDir, alpha2, pspec, pdiff);
+        if (neeDone && !isTransmissionInteraction && !leftBehind) {
+            outMisc = bsdfPdfW(offsetNorm, V, newDir, alpha2, pspec, pfront);
         } else {
             outMisc = -1.0;
         }
-        outSkyPdf = (skySampled && !isTransmissionInteraction) ? bsdfPdfW(offsetNorm, V, newDir, alpha2, pspec, pdiff) : 0.0;
+        if (skySampled && !isTransmissionInteraction) {
+            outSkyNormal = packNormalOct(leftBehind ? -offsetNorm : offsetNorm);
+            outSkyPdf = leftBehind ? pdiff * -dot(offsetNorm, newDir) / PI : bsdfPdfW(offsetNorm, V, newDir, alpha2, pspec, pfront) / (1.0 - pBack);
+        }
 
         if (bounce > 0 || transp > 0) {
             float lumW = dot(weight, vec3(0.2126, 0.7152, 0.0722));

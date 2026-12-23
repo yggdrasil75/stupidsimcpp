@@ -17,7 +17,7 @@ struct GPUMaterial {
     uint chromaticity;   // RGB9E5
     uint materialProps;  // roughness (8) | metallic (8) | ior (8) | 8 spare
     uint absorption;     // RGB9E5
-    uint albedo;         // RGB9E5
+    uint look;
 };
 
 struct GPURenderData {
@@ -100,7 +100,9 @@ layout(binding = 3) uniform CameraData {
     vec4 skyLightDir[MAX_SKY_LIGHTS];
     vec4 skyLightE[MAX_SKY_LIGHTS];
     vec4 skyRotation;
-    vec4 skyTint;
+    vec4 skyUp;
+    vec4 skyEast;
+    vec4 skyImpRotation;
     vec4 skyLightDisc[MAX_SKY_LIGHTS];
 } cam;
 
@@ -201,22 +203,25 @@ struct LayerWalk {
     HitData hit;
     int index;
     int budget;
+    int bricks;
 };
 
 bool firstLayer(Ray ray, out LayerWalk w) {
     w.index = 0;
     w.budget = 1;
+    w.bricks = 0;
     if (!nearestVoxel(ray, w.hit)) return false;
     w.budget = budgetFromAlpha(unpackRGBA8(w.hit.pt.color).a);
     return true;
 }
 
 bool nextLayer(Ray ray, inout LayerWalk w) {
-    if (w.index + 1 >= w.budget) return false;
+    if (++w.bricks >= MAX_LAYERS) return false;
     float after = max(w.hit.t, w.hit.tExit - 1e-5 * max(1.0, w.hit.tExit));
     BrickHit h;
     if (!brickTraceAfter(ray.origin, ray.dir, ray.invDir, after, cam.maxDist, -1, h)) return false;
+    bool same = int(h.objectId) == w.hit.pt.objectId && abs(h.t - w.hit.tExit) <= 1e-3 * max(1.0, h.t);
+    if (!same && ++w.index >= w.budget) return false;
     w.hit = hitFromBrick(h);
-    w.index++;
     return true;
 }

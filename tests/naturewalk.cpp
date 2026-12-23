@@ -96,6 +96,8 @@ private:
     Octree octree;
     std::vector<LightingPass> passes;
     float skyTurn = 0.0f;
+    Grid::AtmosphereSettings air;
+    float exposure = 2.0f;
     int passIndex = 0;
 
     Character::BoxPerson person;
@@ -269,9 +271,13 @@ private:
         for (int i = 0; i < (int)passes.size(); ++i) {
             if (ImGui::RadioButton(passes[i].name.c_str(), passIndex == i) && passIndex != i) {
                 passIndex = i;
-                applyLighting(octree, passes[passIndex]);
+                applyLighting(octree, passes[passIndex], air);
+                octree.setExposure(exposure);
             }
         }
+        if (ImGui::SliderFloat("Haze", &air.haze, 0.0f, 10.0f)) octree.setAtmosphere(air);
+        if (ImGui::SliderFloat("Eye adaptation", &air.adaptation, 0.0f, 1.0f)) octree.setAtmosphere(air);
+        if (ImGui::SliderFloat("Exposure", &exposure, 0.0f, 8.0f)) octree.setExposure(exposure);
         if (ImGui::SliderFloat("Turn the sky", &skyTurn, -180.0f, 180.0f, "%.1f deg"))
             octree.setSkyRotation(Eigen::Quaternionf(Eigen::AngleAxisf(skyTurn * float(M_PI) / 180.0f, Vec3::UnitY())));
     }

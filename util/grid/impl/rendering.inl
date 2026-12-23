@@ -738,7 +738,9 @@ struct alignas(16) GPUCameraData {
     alignas(16) float skyLightDir[MAX_SKY_LIGHTS][4] = {};   // direction, cos of the disc radius
     alignas(16) float skyLightE[MAX_SKY_LIGHTS][4] = {};     // linear irradiance
     alignas(16) float skyRotation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    alignas(16) float skyTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    alignas(16) float skyUp[4] = {};
+    alignas(16) float skyEast[4] = {};
+    alignas(16) float skyImpRotation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     alignas(16) float skyLightDisc[MAX_SKY_LIGHTS][4] = {};
 };
 static_assert(offsetof(GPUCameraData, skyLightDir) % 16 == 0);
@@ -1188,6 +1190,9 @@ struct GpuContext {
     GpuBuffer lightBuffer;
     GpuBuffer fogBuffer;
     uint64_t uploadedSkyId = 0;
+    uint64_t uploadedAirId = 0;
+    float exposure = 0.0f;
+    float brightest() const { return exposure > 0.0f ? 8.0f : 1.0f; }
     GpuBuffer lightClusterBuffer;
     GpuBuffer lightGridBuffer;
     GpuBuffer lightClusterOfBuffer;
@@ -1718,8 +1723,8 @@ struct GpuContext {
         writeSet(displayLayout, frameSet(displayLayout), {{0, src}, {1, img}});
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, displayPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, displayLayout.layout, 0, 1, &frameSet(displayLayout), 0, nullptr);
-        uint32_t pc[3] = {width, height, stride};
-        vkCmdPushConstants(cmd, displayLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        const struct { uint32_t width, height, stride; float exposure; } pc = {width, height, stride, exposure};
+        vkCmdPushConstants(cmd, displayLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
         b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -1757,8 +1762,8 @@ struct GpuContext {
         passBarrier(cmd);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentLayout.layout, 0, 1, &frameSet(presentLayout), 0, nullptr);
-        uint32_t ppc[2] = {pixels, stride};
-        vkCmdPushConstants(cmd, presentLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), ppc);
+        const struct { uint32_t pixels, stride; float exposure; } ppc = {pixels, stride, exposure};
+        vkCmdPushConstants(cmd, presentLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), &ppc);
         vkCmdDispatch(cmd, ((pixels + 3u) / 4u + 63u) / 64u, 1, 1);
 
         const uint32_t tiles = ((width + 7) / 8) * ((height + 7) / 8);
@@ -1860,8 +1865,8 @@ struct GpuContext {
         passBarrier(cmd);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentLayout.layout, 0, 1, &frameSet(presentLayout), 0, nullptr);
-        uint32_t pc[2] = {pixels, stride};
-        vkCmdPushConstants(cmd, presentLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        const struct { uint32_t pixels, stride; float exposure; } pc = {pixels, stride, exposure};
+        vkCmdPushConstants(cmd, presentLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, ((pixels + 3u) / 4u + 63u) / 64u, 1, 1);
 
         VkBufferMemoryBarrier toHost{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
@@ -2125,12 +2130,12 @@ struct GpuContext {
         fastLayout = makeComputeLayout(19, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
                                                   {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, {10, UBO}, {15, UBO}}, sizeof(float), true, {11, 12, 13, 18});
         smoothLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 8);
-        blendLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 7 + sizeof(float));
+        blendLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 7 + sizeof(float) * 2);
         outputTemporalLayout = makeComputeLayout(8, SSBO, {}, sizeof(float) * 32);
         wcResolveLayout = makeComputeLayout(3, SSBO, {}, 0);
-        presentLayout = makeComputeLayout(2, SSBO, {}, sizeof(uint32_t) * 2);
+        presentLayout = makeComputeLayout(2, SSBO, {}, sizeof(uint32_t) * 3);
         packLayout = makeComputeLayout(3, SSBO, {}, sizeof(uint32_t) * 2);
-        displayLayout = makeComputeLayout(2, SSBO, {{1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}, sizeof(uint32_t) * 3);
+        displayLayout = makeComputeLayout(2, SSBO, {{1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}, sizeof(uint32_t) * 4);
         // guided-filter coefficients: guide (full), PT (low), coeff out
         guidedCoeffLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 5);
         samplePlanLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 8);
@@ -2389,7 +2394,18 @@ struct GpuContext {
     void updateSkyboxBuffer(const std::vector<Eigen::Vector4f>& skyData, uint64_t id) {
         if (id == uploadedSkyId && skyboxBuffer) return;
         uploadedSkyId = id;
-        uploadVector(skyboxBuffer, skyData);
+        uploadedAirId = 0;
+        const VkDeviceSize bytes = skyData.size() * sizeof(Eigen::Vector4f);
+        uploadDeviceLocal(skyboxBuffer, skyData.data(), bytes, bytes + Atmosphere::WIDTH * Atmosphere::HEIGHT * sizeof(Eigen::Vector4f),
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    }
+
+    ///@brief Puts the air's map after the sky texture
+    void updateAirMap(const std::vector<Eigen::Vector4f>& map, size_t skyPixels, uint64_t id) {
+        if (id == uploadedAirId) return;
+        uploadedAirId = id;
+        const VkDeviceSize at = skyPixels * sizeof(Eigen::Vector4f), bytes = map.size() * sizeof(Eigen::Vector4f);
+        uploadDeviceLocal(skyboxBuffer, map.data(), bytes, at + bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, at);
     }
 
     ///@brief Uploads the sky's sampling distribution (buildSkyImportance); unchanged ones are skipped
@@ -2850,7 +2866,7 @@ struct GpuContext {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blendPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blendLayout.layout, 0, 1, &frameSet(blendLayout), 0, nullptr);
         
-        struct { int w, h, lw, lh; float ps; int s; int detail; int fog; } pc = {width, height, lowW, lowH, pbrScale, samples, detailActive ? 1 : 0, camData.fogVolumeCount > 0 ? 1 : 0};
+        struct { int w, h, lw, lh; float ps; int s; int detail; int fog; float brightest; } pc = {width, height, lowW, lowH, pbrScale, samples, detailActive ? 1 : 0, camData.fogVolumeCount > 0 ? 1 : 0, brightest()};
         vkCmdPushConstants(cmd, blendLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
 

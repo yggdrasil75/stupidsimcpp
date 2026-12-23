@@ -494,7 +494,7 @@ struct alignas(16) GPUMaterial {
     uint32_t chromaticity; //RBG9E5
     uint32_t materialProps; //8 bits for roughness. 8 for metallicity. 8 for ior. 8 for ???
     uint32_t absorption; //RBG9E5
-    uint32_t albedo; //rgb9e5
+    uint32_t look; //8 bits for sheen. 8 for translucency. 16 for ???
 };
 
 struct RenderMaterial {
@@ -504,11 +504,11 @@ struct RenderMaterial {
     v3half sellB;
     v3half sellC;
     Vec3 absorption;
+    float sheen = 0.0f;
+    float translucency = 0.0f;
     //vec3 scattering? // sigma_s (The "diffuse color" of the leaf/wood)
     //float phase_g? // Forward/backward scattering bias (-1.0 to 1.0)
-    //float sheen? // Peach fuzz / moss hair rim lighting
     //float anistropy? // Wood grain highlight stretching
-    //float translucency? // Thin geometry sss and transparency
     //float porosity? // Rain simulation without rain voxels?
 
     RenderMaterial(uint32_t e, float r, float m, const v3half& B, const v3half& C,
@@ -525,7 +525,7 @@ struct RenderMaterial {
     bool operator==(const RenderMaterial& o) const {
         return chromaticity == o.chromaticity && roughness == o.roughness &&
                metallic == o.metallic && sellB == o.sellB && sellC == o.sellC
-               && absorption == o.absorption;
+               && absorption == o.absorption && sheen == o.sheen && translucency == o.translucency;
     }
     
     bool operator<(const RenderMaterial& o) const {
@@ -542,7 +542,9 @@ struct RenderMaterial {
         Vec3 de = emittanceRGB() - o.emittanceRGB();
         float empenalty = de.norm();
         float absPenalty = (absorption != o.absorption) ? 0.5f : 0.0f;
-        return dr*dr + dm*dm + di*di + empenalty + absPenalty;
+        float ds = sheen - o.sheen;
+        float dt = translucency - o.translucency;
+        return dr*dr + dm*dm + di*di + ds*ds + dt*dt + empenalty + absPenalty;
     }
 };
 
@@ -585,7 +587,7 @@ static inline void buildGPUMaterialCache(const std::vector<Grid::RenderMaterial>
             m.chromaticity,
             packMaterialProps(m.roughness, m.metallic, sellRow),
             packRGB9E5(m.absorption),
-            0u
+            packMaterialProps(m.sheen, m.translucency, 0u)
         });
     }
     outGpu.push_back(GPUMaterial{});
@@ -618,6 +620,8 @@ struct RMatHash {
             h ^= hf(static_cast<float>(m.sellC[j])) + 0x9e3779b9 + (h << 6) + (h >> 2);
         for (int j = 0; j < 3; ++j)
             h ^= hf(m.absorption[j]) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= hf(m.sheen) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= hf(m.translucency) + 0x9e3779b9 + (h << 6) + (h >> 2);
         return h;
     }
 };
@@ -774,6 +778,19 @@ struct VoxelMat {
     bool useSellmeier = false;
     BodyType bType = BodyType::STATIC;
     float mass = 1.0f;
+    float sheen = 0.0f;
+    float translucency = 0.0f;
+
+    RenderMaterial renderMaterial() const {
+        RenderMaterial m(emittance, roughness, metallic, ior, absorption);
+        if (useSellmeier) {
+            m.sellB = sellB;
+            m.sellC = sellC;
+        }
+        m.sheen = sheen;
+        m.translucency = translucency;
+        return m;
+    }
 };
 
 ///@brief Kind of a sub-object part within a composite object.

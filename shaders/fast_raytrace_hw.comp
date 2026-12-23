@@ -98,6 +98,7 @@ void main() {
         if (isInternalVoxel && mat.chromaticity == 0u) {
             float thickness = max(0.0, hit.tExit - hit.t);
             trans *= exp(-unpackRGB9E5(mat.absorption) * thickness);
+            prevExit = hit.tExit;
             more = max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w);
             continue;
         }
@@ -158,7 +159,7 @@ void main() {
     
     vec3 finalRGB = accum + trans * sampleSkybox(rayDir);
     
-    finalRGB = clamp(finalRGB, 0.0, 1.0);
+    finalRGB = clamp(finalRGB, 0.0, cam.skyEast.w);
 
     uint idx = (coord.y * cam.width + coord.x) * 5;
     pixels[idx] = finalRGB.r;
