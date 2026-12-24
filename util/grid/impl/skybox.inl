@@ -8,6 +8,7 @@ struct CelestialBody {
     float cosAngularRadius;
     uint8_t r, g, b, emittance;
     float irradiance;
+    float face = 0.0f;
     bool baked;
     struct PixelBackup {
         size_t x, y;
@@ -30,6 +31,9 @@ struct Skybox {
     ///@property Up over a flat world, zero where there is no one horizon
     Vec3 horizonUp = Vec3::Zero();
     float horizonAngle = 0.0f;
+    float starlight = 0.0f;
+    ///@property Brightness of the star in each texel, 0 for none
+    std::vector<float> stars;
     Atmosphere air;
 
     Skybox(size_t w = 1024, size_t h = 1024) : skybox(w, h, frame::colormap::RGBA), skyRotation(Eigen::Quaternionf::Identity()) { }
@@ -106,6 +110,23 @@ struct Skybox {
         skybox.setData(data, frame::colormap::RGBA);
     }
     
+    ///@brief Scatters about 6000 stars over the texture, few bright ones and many faint
+    void bakeStars(float brightness) {
+        starlight = brightness;
+        stars.clear();
+        if (brightness <= 0.0f) return;
+        constexpr float COUNT = 6000.0f, FAINTEST = 0.15f;
+        const size_t w = skybox.getWidth(), h = skybox.getHeight();
+        std::mt19937 random(7);
+        std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+        stars.assign(w * h, 0.0f);
+        for (size_t y = 0; y < h; ++y) {
+            const float chance = COUNT / float(w * h) * 1.5708f * std::cos((0.5f - (float(y) + 0.5f) / float(h)) * float(M_PI));
+            for (size_t x = 0; x < w; ++x)
+                if (unit(random) < chance) stars[y * w + x] = brightness * std::min(1.0f, FAINTEST * std::pow(std::max(unit(random), 1e-4f), -0.67f));
+        }
+    }
+
     void addBody(int id, const Vec3& dir, float angularRadius, uint8_t r, uint8_t g, uint8_t b, uint8_t emittance,
                  float irradiance = 0.0f) {
         removeBody(id);

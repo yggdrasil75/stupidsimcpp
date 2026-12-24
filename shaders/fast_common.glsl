@@ -112,6 +112,7 @@ layout(std430, binding = 4) readonly buffer SkyboxBuffer { vec4 skyPixels[]; };
 layout(binding = 6) uniform accelerationStructureEXT tlas;
 layout(std430, binding = 8) readonly buffer MaterialBuffer { GPUMaterial materials[]; };
 
+#include "noise.glsl"
 #include "brick_common.glsl"
 
 vec3 safe_invDir(vec3 d) {
@@ -153,6 +154,8 @@ vec4 unpackAlbedo(uint c) {
     return vec4(srgbToLinear(v.rgb), v.a);
 }
 
+float pixelAngle() { return 2.0 * cam.tanfovy / float(cam.height); }
+
 #include "sky.glsl"
 
 struct HitData {
@@ -160,6 +163,7 @@ struct HitData {
     float t;
     float tExit;
     vec3 normal;
+    uint pal;
     GPURenderData pt;
 };
 
@@ -188,8 +192,14 @@ HitData hitFromBrick(BrickHit h, vec3 dir) {
     d.t = h.t;
     d.tExit = h.tExit;
     d.normal = smoothNormal(h.brick, h.cell, h.level, h.normal, dir);
+    d.pal = h.pal;
     d.pt = brickHitPoint(h);
     return d;
+}
+
+vec4 surfaceColor(HitData hit, vec3 p) {
+    vec3 color = blendedColor(uint(hit.id), hit.pal, p) * colorNoise(uint(hit.id), hit.pal, p, hit.t * pixelAngle());
+    return vec4(srgbToLinear(color), unpackRGBA8(hit.pt.color).a);
 }
 
 bool nearestVoxel(Ray ray, out HitData hit) {

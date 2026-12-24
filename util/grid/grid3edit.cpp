@@ -41,7 +41,7 @@ bool Octree<T>::addVoxelAtPixel(const Camera& cam, int px, int py, int width, in
     RenderMaterial rmat = getRenderMaterial(src->renderMatIdx);
     PhysicsMaterial_ pmat;
     if (auto obj = getObject(src->objectId)) pmat = obj->getPhysicsMaterial(src->physMatIdx);
-    float transmission = 1.0f - src->color.w();
+    float transmission = 1.0f - src->color().w();
     return insertMaterial(T{}, newPos, true, color, src->size, true, targetObj, rmat, transmission, pmat.type, pmat.mass);
 }
 
@@ -105,6 +105,7 @@ bool Octree<T>::filletObject(int objectId, int layers) {
     Vec3 color(0.5f, 0.5f, 0.5f);
     RenderMaterial rmat;
     PhysicsMaterial_ pmat;
+    uint8_t colorBits = 0;
     bool any = false;
     for (int pass = 0; pass < layers; ++pass) {
         std::vector<std::shared_ptr<NodeData>> nodes;
@@ -115,7 +116,8 @@ bool Octree<T>::filletObject(int objectId, int layers) {
         float step = nodes[0]->size;
         rmat = getRenderMaterial(nodes[0]->renderMatIdx);
         pmat = obj->getPhysicsMaterial(nodes[0]->physMatIdx);
-        color = nodes[0]->color.template head<3>();
+        color = nodes[0]->rgb();
+        colorBits = nodes[0]->colorBits();
 
         for (auto& n : nodes) {
             for (const auto& d : kFaceDirs) {
@@ -132,7 +134,8 @@ bool Octree<T>::filletObject(int objectId, int layers) {
         if (toAdd.empty()) break;
         for (const auto& p : toAdd) {
             if (find(p, objectId, step * 0.25f)) continue;
-            insertMaterial(T{}, p, true, color, step, true, objectId, rmat, 0.0f, pmat.type, pmat.mass);
+            insertMaterial(T{}, p, true, color, step, true, objectId, rmat, 0.0f, pmat.type, pmat.mass,
+                           4000.0f, 60.0f, 0.4f, colorBits);
         }
         any = true;
     }
@@ -150,14 +153,15 @@ bool Octree<T>::extrudeFace(const Camera& cam, int px, int py, int width, int he
     RenderMaterial rmat = getRenderMaterial(src->renderMatIdx);
     PhysicsMaterial_ pmat;
     if (auto obj = getObject(objectId)) pmat = obj->getPhysicsMaterial(src->physMatIdx);
-    Vec3 color = src->color.template head<3>();
-    float transmission = 1.0f - src->color.w();
+    Vec3 color = src->rgb();
+    float transmission = 1.0f - src->color().w();
 
     bool any = false;
     for (int l = 1; l <= layers; ++l) {
         Vec3 p = src->position + hit.normal * (step * l);
         if (find(p, objectId, step * 0.25f)) continue;
-        if (insertMaterial(T{}, p, true, color, step, true, objectId, rmat, transmission, pmat.type, pmat.mass))
+        if (insertMaterial(T{}, p, true, color, step, true, objectId, rmat, transmission, pmat.type, pmat.mass,
+                           4000.0f, 60.0f, 0.4f, src->colorBits()))
             any = true;
     }
     return any;

@@ -7,6 +7,7 @@ layout(local_size_x = 64) in;
 
 #define BRICK_BINDING_BASE 0
 #define BRICK_INFO_BINDING 10
+#include "noise.glsl"
 #include "brick_decode.glsl"
 
 struct GPUMaterial {
@@ -63,11 +64,6 @@ vec3 srgbToLinear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
 }
 
-vec4 unpackAlbedo(uint c) {
-    vec4 v = unpackRGBA8(c);
-    return vec4(srgbToLinear(v.rgb), v.a);
-}
-
 vec3 unpackRGB9E5(uint c) {
     if (c == 0u) return vec3(0.0);
     int e = int(c >> 27) - 15;
@@ -88,7 +84,9 @@ void main() {
     GPUBrick h = BRICK(b);
     uint pal = brickCellPalette(h, b, 0, i);
 
-    vec4 albedo = unpackAlbedo(palette[pal].colorRGBA8);
+    ivec3 cell = ivec3(i & 7, (i >> 3) & 7, i >> 6);
+    const float pitch = h.pitch;
+    vec4 albedo = vec4(srgbToLinear(blendedColor(b, pal, brickMin(h) + (vec3(cell) + 0.5) * pitch)), unpackRGBA8(palette[pal].colorRGBA8).a);
     if (albedo.a <= 0.001) return;
 
     GPUMaterial mat = materials[palette[pal].renderMatIdx];
@@ -101,8 +99,6 @@ void main() {
         radiance = albedo.rgb * (0.35 + 0.65 * halfLambert);
     }
 
-    ivec3 cell = ivec3(i & 7, (i >> 3) & 7, i >> 6);
-    const float pitch = h.pitch;
     vec3 bmin = brickMin(h) + vec3(cell) * pitch;
     vec3 bmax = bmin + vec3(pitch);
 

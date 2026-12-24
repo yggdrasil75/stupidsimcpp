@@ -537,6 +537,7 @@ float misWeightVA(float pA, float vA, float pB, float vB) {
 #endif
 }
 
+#include "noise.glsl"
 #include "sky.glsl"
 
 ///@brief Whether the sky's sampling distribution is there and the sky has any light
@@ -1285,6 +1286,11 @@ bool rayCubeIntersect(vec3 ro, vec3 rd, vec3 invD, GPURenderData pt,
     else mask = vec3(0.0, 0.0, 1.0);
     normal = (inside ? -sgn : sgn) * mask;
     return true;
+}
+
+vec4 averageColor(VoxelId id, vec3 p) {
+    uint pal = brickIdPalette(id);
+    return vec4(srgbToLinear(blendedColor(id.brick, pal, p)), unpackRGBA8(palette[pal].colorRGBA8).a);
 }
 
 int voxelTraverse(vec3 ro, vec3 rd, vec3 invD, float maxDist,

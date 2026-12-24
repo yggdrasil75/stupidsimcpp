@@ -115,14 +115,18 @@ void main() {
     float fastDepth = fastData[fastIdx + 3];
     int fastObj = int(fastData[fastIdx + 4]);
     vec3 fastN = vec3(fastData[fastIdx + 5], fastData[fastIdx + 6], fastData[fastIdx + 7]);
-
-    if (fastObj < 0 && pc.fog == 0) {
-        int o = (y * pc.width + x) * 3;
-        outData[o] = guideC.r;
-        outData[o + 1] = guideC.g;
-        outData[o + 2] = guideC.b;
-        found[y * pc.width + x] = 1u;
-        return;
+    vec3 points = vec3(0.0);
+    if (fastObj < 0) {
+        points = fastN;
+        fastN = vec3(0.0);
+        if (pc.fog == 0) {
+            int o = (y * pc.width + x) * 3;
+            outData[o] = guideC.r + points.r;
+            outData[o + 1] = guideC.g + points.g;
+            outData[o + 2] = guideC.b + points.b;
+            found[y * pc.width + x] = 1u;
+            return;
+        }
     }
 
     float invSamples = 1.0 / max(1.0, float(pc.samples));
@@ -202,7 +206,7 @@ void main() {
     if (sumW > 0.0) {
         float invW = 1.0 / sumW;
         float phi[BMFR_K];
-        buildFeatures(guideC, vec3(fastData[fastIdx + 5], fastData[fastIdx + 6], fastData[fastIdx + 7]), phi);
+        buildFeatures(guideC, fastN, phi);
         result = vec3(0.0);
         for (int k = 0; k < BMFR_K; ++k) {
             result.r += sumT[k][0] * invW * phi[k];
@@ -234,7 +238,7 @@ void main() {
         float wD = detailWeight(x, y, fastObj, detailIrr);
         result = wD > 0.0 ? mix(base, detailIrr * albedoFloor(guideC), wD) : base;
     }
-    outData[outIdx]     = clamp(result.r, 0.0, pc.brightest);
-    outData[outIdx + 1] = clamp(result.g, 0.0, pc.brightest);
-    outData[outIdx + 2] = clamp(result.b, 0.0, pc.brightest);
+    outData[outIdx]     = clamp(result.r + points.r, 0.0, pc.brightest);
+    outData[outIdx + 1] = clamp(result.g + points.g, 0.0, pc.brightest);
+    outData[outIdx + 2] = clamp(result.b + points.b, 0.0, pc.brightest);
 }

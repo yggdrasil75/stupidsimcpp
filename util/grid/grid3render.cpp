@@ -372,7 +372,7 @@ static void fillSkyLights(const Skybox& sky, GPUCameraData& camData) {
         const int i = camData.skyLightCount++;
         Eigen::Map<Eigen::Vector4f>(camData.skyLightDir[i]) << dir, body.cosAngularRadius;
         Eigen::Map<Vec3>(camData.skyLightE[i]) = light;
-        Eigen::Map<Vec3>(camData.skyLightDisc[i]) = disc;
+        Eigen::Map<Eigen::Vector4f>(camData.skyLightDisc[i]) << disc, body.face;
     }
     Eigen::Map<Eigen::Vector4f>(camData.skyRotation) = sky.skyRotation.coeffs();
     camData.skyEast[3] = vkCtx.brightest();
@@ -714,17 +714,39 @@ frame Octree<T>::superBlendedRenderFrameVulkan(const Camera& cam, int height, in
 
 
 template<typename T>
-void Octree<T>::markReusablePalette(BrickGPUData& g) const {
-    for (GPUPaletteEntry& p : g.palette) {
-        p.flags &= ~uint32_t(PALETTE_FLAG_REUSE);
-        if (!(p.flags & PALETTE_FLAG_STATIC)) continue;
-        const float alpha = float(p.colorRGBA8 >> 24) / 255.0f;
-        const RenderMaterial m = renderMaterials_.get(p.renderMatIdx);
-        if (1.0f - alpha > 0.05f) continue;
-        if (m.roughness < 0.25f) continue;
-        if (m.metallic > 0.5f && m.roughness < 0.5f) continue;
-        p.flags |= PALETTE_FLAG_REUSE;
+void Octree<T>::finishPalette(BrickGPUData& g) const {
+    for (const std::pair<const int, uint32_t>& at : g.paletteOffsets) {
+        const BrickObject& obj = brickWorld_.objects.at(at.first);
+        g.palette[at.second] = framePaletteEntry(obj.frame);
+        for (size_t i = 1; i < obj.palette.size(); ++i) {
+            GPUPaletteEntry& p = g.palette[at.second + i];
+            const RenderMaterial m = renderMaterials_.get(p.renderMatIdx);
+            p.noise = obj.noise[colorGroupOf(p.flags)];
+            if ((p.noise & 0xFFFFFFu) != 0u && (p.noise >> 24) == 0u) p.noise = (p.noise & 0xFFFFFFu) | (packNoise(Vec3::Zero(), obj.voxelSize) & 0xFF000000u);
+            if (m.chromaticity != 0u && colorRoleOf(p.flags) == ColorRole::BLENDED) p.flags &= ~uint32_t(COLOR_BITS);
+            p.flags &= ~uint32_t(PALETTE_FLAG_REUSE);
+            if (!(p.flags & PALETTE_FLAG_STATIC)) continue;
+            const float alpha = float(p.colorRGBA8 >> 24) / 255.0f;
+            if (1.0f - alpha > 0.05f) continue;
+            if (m.roughness < 0.25f) continue;
+            if (m.metallic > 0.5f && m.roughness < 0.5f) continue;
+            p.flags |= PALETTE_FLAG_REUSE;
+        }
     }
+}
+
+///@brief Moves the noise of changed objects along with them
+template<typename T>
+void Octree<T>::refreshObjectFrames() {
+    bool moved = false;
+    for (std::pair<const int, BrickObject>& o : brickWorld_.objects) {
+        BrickObject& obj = o.second;
+        if (!obj.dirty || !obj.noisy()) continue;
+        if (!movingObjects_.count(o.first)) copyObjectLook(obj);
+        brickGpu_.palette[brickGpu_.paletteOffsets.at(o.first)] = framePaletteEntry(obj.frame);
+        moved = true;
+    }
+    if (moved) vkCtx.uploadBrickPalette(brickGpu_);
 }
 
 template<typename T>
@@ -736,19 +758,20 @@ void Octree<T>::rebuildBricks(float voxelSize) {
         obj = BrickObject();
         obj.objectId = kv.first;
         obj.voxelSize = kv.second.voxelSize;
-        obj.smoothness = objectSmoothness(kv.first);
+        copyObjectLook(obj);
         brickWorld_.voxelSize = std::min(brickWorld_.voxelSize, kv.second.voxelSize);
         layOutMovingObject(obj, kv.second, true);
     }
     std::unordered_set<int> dynamicObjects;
     for (const auto& kv : movingObjects_) dynamicObjects.insert(kv.first);
     brickGpu_ = brickFlatten(brickWorld_, dynamicObjects);
-    markReusablePalette(brickGpu_);
+    finishPalette(brickGpu_);
     vkCtx.init();
     vkCtx.uploadBricksFull(brickGpu_, brickMemoryBudget_);
     for (auto& kv : brickWorld_.objects) {
         for (auto& b : kv.second.bricks) b.dirty = false;
         kv.second.dirty = false;
+        kv.second.recolor = false;
     }
     rebuildBrickLights();
     bricksDirty_ = false;
@@ -992,6 +1015,7 @@ void Octree<T>::ensureBricksUploaded(Vec3& boundsMin, Vec3& boundsMax) {
         brickUploadWasFull_ = true;
     } else {
         bool boxGrew = false, farChanged = false;
+        refreshObjectFrames();
         brickUploadTouched_ = brickFlattenDirty(brickWorld_, brickGpu_, boxGrew, farChanged, &brickUploadVacated_);
         if (farChanged) {
             // a region's far bricks changed shape: lay the world out again

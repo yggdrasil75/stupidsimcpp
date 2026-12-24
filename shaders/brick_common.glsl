@@ -59,26 +59,42 @@ int normalCellSlot(GPUBrick h, ivec3 c, int level) {
     return 0;
 }
 
+const float SMOOTH_LIFT = 1.5;
+const uint NORMAL_CONVEX = 1u;
+const uint NORMAL_OUTWARD = 2u;
+
 vec3 smoothNormal(uint b, ivec3 c, int level, vec3 face, vec3 dir) {
-    uint at = BRICK_INFO(b).normalOffset;
-    if (at == 0xFFFFFFFFu) return face;
+    uint at = BRICK_INFO(b).detailOffset;
+    if (at == BRICK_NO_DETAIL) return face;
+    uint header = brickMatWord(at);
+    if ((header & 0xFFu) == 0u) return face;
     GPUBrick h = BRICK(b);
     int slot = normalCellSlot(h, c, level);
     uint i = slot < 32 ? brickLowBits(h.coarse[0], slot) : bitCount(h.coarse[0]) + brickLowBits(h.coarse[1], slot - 32);
-    uint packed = (brickMatWord(at + 1u + (i >> 1u)) >> ((i & 1u) * 16u)) & 0xFFFFu;
+    uint packed = (brickMatWord(brickNormalsAt(h, at, header) + (i >> 1u)) >> ((i & 1u) * 16u)) & 0xFFFFu;
     if (packed == 0xFFFFu) return face;
-    vec2 e = vec2(float(packed & 0xFFu) / 127.0, float((packed >> 8u) & 0x7Fu) / 63.0) - 1.0;
+    vec2 e = vec2(float(packed & 0x7Fu), float((packed >> 7u) & 0x7Fu)) / 63.0 - 1.0;
     vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
     if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(n.xy, vec2(0.0)));
     n = normalize(n);
 
-    float along = (packed >> 15u) != 0u ? 1.0 : dot(n, face);
-    if (abs(along) < 0.35) along = -dot(n, dir);
-    if (abs(along) < 0.4) {
-        along = dot(n, cam.up);
-        if (abs(along) < 0.5 * length(cam.up)) return face;
+    uint side = packed >> 14u;
+    float along = dot(n, face);
+    if (side == NORMAL_OUTWARD) {
+        if (along < -0.35 || (along < 0.35 && dot(n, dir) > 0.1)) return face;
+        along = 1.0;
     }
-    n = normalize(mix(face, along < 0.0 ? -n : n, uintBitsToFloat(brickMatWord(at))));
+    if (abs(along) < 0.35) {
+        along = -dot(n, dir);
+        if (side == NORMAL_CONVEX && along < 0.0) return face;
+        if (abs(along) < 0.4) {
+            along = dot(n, cam.up);
+            if (abs(along) < 0.5 * length(cam.up)) return face;
+        }
+    }
+    n = normalize(mix(face, along < 0.0 ? -n : n, float(header & 0xFFu) / 255.0));
+    ivec3 above = ivec3(floor(vec3(c) + 0.5 + 0.5 * face + SMOOTH_LIFT * n));
+    if (above == clamp(above, ivec3(0), ivec3(brickLevelDim(level) - 1)) && brickOccupied(h, b, above, level)) return face;
     float toward = -dot(n, dir);
     return toward < 0.05 ? normalize(n - dir * (0.05 - toward)) : n;
 }

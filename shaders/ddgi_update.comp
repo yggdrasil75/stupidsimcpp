@@ -65,7 +65,7 @@ void main() {
         } else {
             dist = t;
             GPURenderData hp = brickPoint(hitId);
-            vec4 albedo = unpackAlbedo(hp.color);
+            vec4 albedo = averageColor(hitId, probePos + dir * t);
             GPUMaterial hm = materials[hp.materialIdx];
 
             float tHit, tExit;

@@ -52,7 +52,7 @@ vec3 guideColour(vec3 rayDir, out bool hit, out HitData first) {
     bool more = hit;
     while (more) {
         GPURenderData hp = w.hit.pt;
-        vec4 albedo = unpackAlbedo(hp.color);
+        vec4 albedo = surfaceColor(w.hit, ray.origin + ray.dir * w.hit.t);
         GPUMaterial mat = materials[hp.materialIdx];
         bool emitter = mat.chromaticity != 0u;
         vec3 absorb = exp(-unpackRGB9E5(mat.absorption) * max(0.0, w.hit.tExit - w.hit.t));
@@ -78,7 +78,7 @@ vec3 guideColour(vec3 rayDir, out bool hit, out HitData first) {
         prevExit = w.hit.tExit;
         more = max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w);
     }
-    return clamp(accum + trans * sampleSkybox(rayDir), 0.0, cam.skyEast.w);
+    return clamp(accum + trans * (hit ? sampleSkybox(rayDir) : skyBehindBodies(rayDir)), 0.0, cam.skyEast.w);
 }
 
 void main() {
@@ -100,16 +100,18 @@ void main() {
             accum /= float(SS_EXTRA + 1);
         }
     }
+    vec3 points = hitSomething ? vec3(0.0) : bodyDiscs(rayDir) + starlight(rayDir, pixelAngle());
     if (cam.fogVolumeCount > 0) {
         vec3 invD = vec3(abs(rayDir.x) > 1e-8 ? 1.0 / rayDir.x : 1e8, abs(rayDir.y) > 1e-8 ? 1.0 / rayDir.y : 1e8,
                          abs(rayDir.z) > 1e-8 ? 1.0 / rayDir.z : 1e8);
         float dist = hitSomething ? first.t : cam.maxDist;
         vec3 T = fogTransmittanceSteps(cam.origin, rayDir, invD, dist, pcg_hash(uint(coord.y * cam.width + coord.x)), GUIDE_FOG_STEPS);
         accum = accum * T + (vec3(1.0) - T);
+        points *= T;
     }
 
     uint o = uint(coord.y * cam.width + coord.x) * uint(GUIDE_STRIDE);
-    vec3 n = hitSomething ? first.normal : vec3(0.0);
+    vec3 n = hitSomething ? first.normal : points;
     if (hitSomething && float(materials[first.pt.materialIdx].materialProps & 0xFFu) < 255.0 * MIRROR_ROUGHNESS) n *= MIRROR_NORMAL;
     guide[o + 0u] = accum.r;
     guide[o + 1u] = accum.g;

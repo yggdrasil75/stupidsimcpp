@@ -7,7 +7,7 @@
 //   - terrain        meadow soil with grass, a dirt path, gravel, sand, wet sand and mud
 //   - water          a pond (Sellmeier water, blue-green absorption) over a sand and mud bed,
 //                    with lily pads floating on it
-//   - stone          a dirt mound with moss and a gold vein, a quartz crystal cluster (dispersive)
+//   - stone          a dirt mound with a cave that opens toward the campfire: quartz crystals (dispersive), a gold vein
 //                    and a glassy obsidian boulder
 //   - plants         a broadleaf tree with translucent leaves, a conifer, berry bushes,
 //                    grass tufts and flowers
@@ -226,7 +226,7 @@ static void placeHorse(Octree& octree, Character::BoxHorse& horse, const std::ve
 
 ///@brief Where the noon to night camera passes, evenly spaced in time: round the pond, to the mound,
 ///       under the trees, to the west shore for the sunset, and round the campfire at night
-static std::vector<View> dayNightRoute(const Vec3& pondCentre, const Vec3& crystals, const Vec3& fire) {
+static std::vector<View> dayNightRoute(const Vec3& pondCentre, const Vec3& fire) {
     const Vec3 canopy = aboveGround(site::broadleaf.x(), site::broadleaf.y(), 4.0f);
     const Vec3 conifer = aboveGround(site::conifer.x(), site::conifer.y(), 3.0f);
     const Vec3 obsidian = aboveGround(site::obsidian.x(), site::obsidian.y(), 0.5f);
@@ -235,13 +235,15 @@ static std::vector<View> dayNightRoute(const Vec3& pondCentre, const Vec3& cryst
         {"wide",        aboveGround(14.0f, -15.0f, 6.0f), Vec3(-1.0f, 1.0f, 0.5f), 55.0f},
         {"east shore",  aboveGround(16.0f, -4.0f, 3.0f), pondCentre + Vec3(-4.0f, 3.0f, 0.0f), 55.0f},
         {"gravel",      aboveGround(12.0f, 6.0f, 2.0f), pondCentre + Vec3(-5.0f, 6.0f, 0.5f), 55.0f},
-        {"obsidian",    aboveGround(3.0f, 5.5f, 1.6f), obsidian, 50.0f},
-        {"crystals",    crystals + Vec3(1.2f, -3.2f, 1.0f), crystals + Vec3(0.0f, 0.0f, 0.4f), 50.0f},
+        {"crystals",    caveSpot(7.0f, -0.7f, 1.4f), caveSpot(3.0f, 0.4f, 0.8f), 50.0f},
+        {"cave",        caveSpot(-1.8f, -0.4f, 1.5f), caveSpot(3.0f, 1.0f, 0.9f), 60.0f},
+        {"mouth",       caveSpot(5.4f, 0.0f, 1.5f), fire, 55.0f},
+        {"obsidian",    aboveGround(-3.0f, -2.0f, 1.8f), obsidian, 50.0f},
         {"conifer",     aboveGround(-6.5f, -3.0f, 1.8f), conifer, 60.0f},
         {"canopy",      aboveGround(-2.0f, -10.0f, 1.2f), canopy, 60.0f},
         {"south shore", aboveGround(-4.0f, -6.5f, 1.7f), sunset, 55.0f},
         {"west shore",  aboveGround(-5.0f, -2.5f, 1.4f), sunset, 55.0f},
-        {"dusk",        aboveGround(-3.8f, 2.0f, 1.7f), sunset, 55.0f},
+        {"dusk",        aboveGround(-2.0f, 0.3f, 1.7f), sunset, 55.0f},
         {"to the fire", aboveGround(0.0f, 6.8f, 1.9f), fire, 55.0f},
         {"fire west",   fire + Vec3(-3.4f, -1.8f, 1.1f), fire, 55.0f},
         {"fire south",  fire + Vec3(1.0f, -3.7f, 1.0f), fire, 55.0f},
@@ -295,11 +297,12 @@ int main() {
 
     const Vec3 fire = aboveGround(site::campfire.x(), site::campfire.y(), 0.3f);
     const Vec3 pondCentre(site::pond.x(), site::pond.y(), cfg::waterLevel);
-    const Vec3 crystals = quartzAnchor();
     const std::vector<View> views = {
         {"wide",     aboveGround(14.0f, -15.0f, 6.0f), Vec3(-1.0f, 1.0f, 0.5f), 55.0f},
         {"pond",     aboveGround(9.5f, -9.5f, 0.6f), pondCentre + Vec3(-1.0f, 1.0f, -0.3f), 50.0f},
-        {"crystals", crystals + Vec3(1.2f, -3.2f, 0.8f), crystals + Vec3(0.0f, 0.0f, 0.4f), 45.0f},
+        {"crystals", caveSpot(7.0f, -0.7f, 1.3f), caveSpot(3.0f, 0.4f, 0.8f), 50.0f},
+        {"cave",     caveSpot(-2.6f, -0.8f, 1.5f), caveSpot(6.0f, 0.2f, 0.9f), 65.0f},
+        {"mouth",    caveSpot(5.4f, 0.0f, 1.5f), fire, 55.0f},
         {"campfire", fire + Vec3(-3.0f, -3.6f, 1.0f), fire + Vec3(-0.6f, -0.6f, -0.1f), 50.0f},
         {"canopy",   aboveGround(site::broadleaf.x() + 4.0f, site::broadleaf.y() + 3.5f, 1.0f),
                      aboveGround(site::broadleaf.x(), site::broadleaf.y(), 4.2f), 60.0f},
@@ -511,9 +514,10 @@ int main() {
         noon.moonDir = Eigen::AngleAxisf(-cfg::dayNightTurn, axis) * passes[2].moonDir;
         noon.moonIrradiance = passes[2].moonIrradiance;
         noon.pondMist = passes[2].pondMist;
+        noon.stars = passes[2].stars;
         applyLighting(octree, noon);
         octree.setSkyHorizon(Vec3::UnitZ());
-        const std::vector<View> route = dayNightRoute(pondCentre, crystals, fire);
+        const std::vector<View> route = dayNightRoute(pondCentre, fire);
         const int total = int(cfg::fps * cfg::dayNightSec);
         const int video = writer.openVideo(out + "daynight.avi", videoW, videoH, cfg::fps);
         Grid::InFlightFrame inflight;
@@ -521,6 +525,8 @@ int main() {
         for (int i = 0; i < total; ++i) {
             const float t = float(i) / float(total - 1);
             octree.setSkyRotation(Eigen::Quaternionf(Eigen::AngleAxisf(cfg::dayNightTurn * t, axis)));
+            const float dusk = std::clamp((t - 0.5f) / 0.25f, 0.0f, 1.0f);
+            octree.setExposure(passes[0].exposure * std::pow(passes[2].exposure / passes[0].exposure, dusk));
             Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(alongViews(route, t), videoH, videoW,
                 cfg::superScale, frame::colormap::RGB, cfg::superSamples, cfg::bounces, true, true);
             if (havePending) writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);

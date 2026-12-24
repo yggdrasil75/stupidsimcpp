@@ -352,7 +352,7 @@ public:
 
     v3 getOriginColor(const NodeType& pt) {
         if (!pt) return v3(1,1,1);
-        return pt->color.template head<3>();
+        return pt->rgb();
     }
 
     void setOriginColor(const NodeType& pt, const v3& color) {

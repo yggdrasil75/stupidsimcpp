@@ -20,6 +20,8 @@ constexpr int Dim = 3;
 
 static constexpr uint8_t ACTIVE_BIT = 1 << 0;
 static constexpr uint8_t VISIBLE_BIT = 1 << 1;
+static constexpr uint8_t COLOR_SHIFT = 2;
+static constexpr uint8_t COLOR_BITS = 31 << COLOR_SHIFT;
 static constexpr uint8_t STATIC_BIT = 1 << 7;
 
 static constexpr uint8_t LEAF_BIT = 1 << 0;
@@ -94,6 +96,32 @@ enum class BodyType : uint8_t {
     FLUID = 4
 };
 
+// whether to use a blending from surface texturing or not. (spread: source. fixed: dont. blended: do.)
+enum class ColorRole : uint8_t { SPREADS = 0, FIXED = 1, BLENDED = 2 };
+
+static constexpr int COLOR_GROUPS = 8;
+
+constexpr uint8_t packColorBits(ColorRole role, int group) {
+    return uint8_t((uint32_t(role) | (uint32_t(group) & 7u) << 2) << COLOR_SHIFT);
+}
+constexpr ColorRole colorRoleOf(uint32_t flags) { return ColorRole((flags >> COLOR_SHIFT) & 3u); }
+constexpr int colorGroupOf(uint32_t flags) { return int((flags >> (COLOR_SHIFT + 2)) & 7u); }
+
+struct ObjectFrame {
+    Vec3 origin = Vec3::Zero();
+    Eigen::Quaternionf turn = Eigen::Quaternionf::Identity();
+
+    void move(const Eigen::Quaternionf& rotation, const Vec3& from, const Vec3& to) {
+        turn = (rotation * turn).normalized();
+        origin = to + rotation * (origin - from);
+    }
+
+    uint32_t packedTurn() const {
+        const Vec3 v = (turn.w() < 0.0f ? Vec3(-turn.vec()) : Vec3(turn.vec())) * 511.0f;
+        return uint32_t(std::lround(v.x()) + 511) | uint32_t(std::lround(v.y()) + 511) << 10 | uint32_t(std::lround(v.z()) + 511) << 20;
+    }
+};
+
 ///@brief What happens to fragments when a rigid body's bond graph splits apart
 enum class SplitPolicy : uint8_t {
     NEW_OID = 0,
@@ -145,17 +173,17 @@ static inline Vec3 unpackRGB9E5(uint32_t c) {
 }
 
 static inline uint32_t packRGB8(const Vec3& c) {
-    uint32_t r = static_cast<uint32_t>(std::clamp(c.x(), 0.0f, 1.0f) * 255.0f);
-    uint32_t g = static_cast<uint32_t>(std::clamp(c.y(), 0.0f, 1.0f) * 255.0f);
-    uint32_t b = static_cast<uint32_t>(std::clamp(c.z(), 0.0f, 1.0f) * 255.0f);
+    uint32_t r = static_cast<uint32_t>(std::clamp(c.x(), 0.0f, 1.0f) * 255.0f + 0.001f);
+    uint32_t g = static_cast<uint32_t>(std::clamp(c.y(), 0.0f, 1.0f) * 255.0f + 0.001f);
+    uint32_t b = static_cast<uint32_t>(std::clamp(c.z(), 0.0f, 1.0f) * 255.0f + 0.001f);
     return r | (g << 8) | (b << 16);
 }
 
 static inline uint32_t packRGBA8(const Eigen::Vector4f& c) {
-    uint32_t r = static_cast<uint32_t>(std::clamp(c.x(), 0.0f, 1.0f) * 255.0f);
-    uint32_t g = static_cast<uint32_t>(std::clamp(c.y(), 0.0f, 1.0f) * 255.0f);
-    uint32_t b = static_cast<uint32_t>(std::clamp(c.z(), 0.0f, 1.0f) * 255.0f);
-    uint32_t a = static_cast<uint32_t>(std::clamp(c.w(), 0.0f, 1.0f) * 255.0f);
+    uint32_t r = static_cast<uint32_t>(std::clamp(c.x(), 0.0f, 1.0f) * 255.0f + 0.001f);
+    uint32_t g = static_cast<uint32_t>(std::clamp(c.y(), 0.0f, 1.0f) * 255.0f + 0.001f);
+    uint32_t b = static_cast<uint32_t>(std::clamp(c.z(), 0.0f, 1.0f) * 255.0f + 0.001f);
+    uint32_t a = static_cast<uint32_t>(std::clamp(c.w(), 0.0f, 1.0f) * 255.0f + 0.001f);
     return r | (g << 8) | (b << 16) | (a << 24);
 }
 
@@ -312,6 +340,40 @@ struct PhysicsState_ {
     float pressure = 0.0f;
     uint32_t bondHead = INVALID_IDX;
     bool bondsBuilt = false;
+};
+
+///@brief A voxel's motion, stored only once something moves or bonds it
+template<typename T>
+class PhysicsSlot_ {
+    std::atomic<PhysicsState_<T>*> state{nullptr};
+
+public:
+    PhysicsSlot_() = default;
+    PhysicsSlot_(const PhysicsSlot_& other) { *this = other; }
+    ~PhysicsSlot_() { delete state.load(std::memory_order_relaxed); }
+
+    PhysicsSlot_& operator=(const PhysicsSlot_& other) {
+        if (this == &other) return *this;
+        const PhysicsState_<T>* from = other.state.load(std::memory_order_acquire);
+        delete state.exchange(from ? new PhysicsState_<T>(*from) : nullptr, std::memory_order_acq_rel);
+        return *this;
+    }
+
+    PhysicsState_<T>& operator*() {
+        PhysicsState_<T>* current = state.load(std::memory_order_acquire);
+        if (current) return *current;
+        PhysicsState_<T>* fresh = new PhysicsState_<T>();
+        if (state.compare_exchange_strong(current, fresh, std::memory_order_acq_rel)) return *fresh;
+        delete fresh;
+        return *current;
+    }
+    PhysicsState_<T>* operator->() { return &**this; }
+
+    const PhysicsState_<T>& read() const {
+        static const PhysicsState_<T> REST;
+        const PhysicsState_<T>* current = state.load(std::memory_order_acquire);
+        return current ? *current : REST;
+    }
 };
 
 struct SPHKernels {
@@ -769,9 +831,12 @@ struct PMatHash {
     }
 };
 
-struct VoxelRel {
-    Vec3 relPos;
-};
+///@brief How far each channel of a color varies, 0 to 1 of itself, and how wide the variations are
+///@param size Width in meters, 0 for one voxel
+inline uint32_t packNoise(const Vec3& range, float size) {
+    const uint32_t step = size > 0.0f ? uint32_t(std::clamp(std::lround(12.0f * std::log2(size / 0.0005f)), 1l, 255l)) : 0u;
+    return (packRGBA8(Eigen::Vector4f(range.x(), range.y(), range.z(), 0.0f)) & 0xFFFFFFu) | (step << 24);
+}
 
 ///@brief Full per-voxel material spec used by detailed primitive insertion.
 struct VoxelMat {
@@ -789,6 +854,10 @@ struct VoxelMat {
     float mass = 1.0f;
     float sheen = 0.0f;
     float translucency = 0.0f;
+    ColorRole role = ColorRole::SPREADS;
+    uint8_t group = 0;
+
+    uint8_t colorBits() const { return packColorBits(role, group); }
 
     RenderMaterial renderMaterial() const {
         RenderMaterial m(emittance, roughness, metallic, ior, absorption);
@@ -870,7 +939,10 @@ struct GridObject_ {
     std::vector<PhysicsMaterial_> physicsMaterials;
     std::unordered_map<PhysicsMaterial_, uint16_t, PMatHash> physicsMatMap;
 
-    std::vector<VoxelRel> relativeVoxels;
+    Eigen::AlignedBox3f extent;
+
+    std::array<uint32_t, COLOR_GROUPS> noise{};
+    ObjectFrame frame;
 
     mutable std::shared_mutex objMutex;
 
@@ -879,9 +951,18 @@ struct GridObject_ {
     std::atomic<float> smallestSinceScan{0.0f};
     std::atomic<bool> voxelSizeStale{true};
 
-    void noteVoxel(float voxelEdge) {
+    void noteVoxel(const Vec3& position, float voxelEdge) {
+        noteReach(position, voxelEdge);
         lowerVoxelSize(smallestSinceScan, voxelEdge);
         lowerVoxelSize(smallestVoxel, voxelEdge);
+    }
+
+    ///@brief Grows the box that holds the object's voxels
+    void noteReach(const Vec3& position, float voxelEdge) {
+        const Vec3 half = Vec3::Constant(0.5f * voxelEdge);
+        u_lock lock(objMutex);
+        extent.extend(position - half);
+        extent.extend(position + half);
     }
 
     void noteVoxelRemoved(float voxelEdge) {
@@ -995,27 +1076,27 @@ struct NodeData_ {
     int objectId;
     int subObjectId = -1;
     float size;
-    Eigen::Vector4f color;
+    uint32_t rgba;
     uint32_t renderMatIdx;
     uint16_t physMatIdx;
     std::atomic<uint8_t> flags;
     std::atomic<uint8_t> settledFrames;
-    PhysicsState_<T> physics;
+    PhysicsSlot_<T> physics;
 
     NodeData_(const T& data, const Vec3& pos, bool visible, const Eigen::Vector4f& color, float size = 0.01f,
                 bool active = true, int objectId = -1, uint32_t rIdx = 0, uint16_t pIdx = 0, bool staticbit = 0) 
             : data(data), position(pos), objectId(objectId), size(size), 
-                color(color), renderMatIdx(rIdx), physMatIdx(pIdx), flags(0), settledFrames(0) {
+                rgba(packRGBA8(color)), renderMatIdx(rIdx), physMatIdx(pIdx), flags(0), settledFrames(0) {
         setActive(active);
         setVisible(visible);
         setStatic(staticbit);
         setSettled(staticbit);
     }
     
-    NodeData_() : objectId(-1), size(0.0f), color(Eigen::Vector4f::Zero()), renderMatIdx(0), physMatIdx(0), flags(0), settledFrames(0) {}
+    NodeData_() : objectId(-1), size(0.0f), rgba(0u), renderMatIdx(0), physMatIdx(0), flags(0), settledFrames(0) {}
 
     NodeData_(const NodeData_& other) : data(other.data), position(other.position), objectId(other.objectId),
-            subObjectId(other.subObjectId), size(other.size), color(other.color), renderMatIdx(other.renderMatIdx),
+            subObjectId(other.subObjectId), size(other.size), rgba(other.rgba), renderMatIdx(other.renderMatIdx),
             physMatIdx(other.physMatIdx), flags(other.flags.load(std::memory_order_relaxed)),
             settledFrames(other.settledFrames.load(std::memory_order_relaxed)), physics(other.physics) {}
 
@@ -1026,7 +1107,7 @@ struct NodeData_ {
             objectId = other.objectId;
             subObjectId = other.subObjectId;
             size = other.size;
-            color = other.color;
+            rgba = other.rgba;
             renderMatIdx = other.renderMatIdx;
             physMatIdx = other.physMatIdx;
             physics = other.physics;
@@ -1034,6 +1115,23 @@ struct NodeData_ {
             settledFrames.store(other.settledFrames.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         return *this;
+    }
+
+    Eigen::Vector4f color() const {
+        return Eigen::Vector4f(float(rgba & 0xFFu), float((rgba >> 8) & 0xFFu), float((rgba >> 16) & 0xFFu), float(rgba >> 24)) / 255.0f;
+    }
+    Vec3 rgb() const { return color().template head<3>(); }
+    void setColor(const Eigen::Vector4f& c) { rgba = packRGBA8(c); }
+    void setRgb(const Vec3& c) {
+        setColor(Eigen::Vector4f(c.x(), c.y(), c.z(), float(rgba >> 24) / 255.0f));
+        if (colorRoleOf(colorBits()) == ColorRole::BLENDED) setColorBits(packColorBits(ColorRole::SPREADS, colorGroupOf(colorBits())));
+    }
+    void setOpacity(float a) { rgba = (rgba & 0xFFFFFFu) | (packRGBA8(Eigen::Vector4f(0.0f, 0.0f, 0.0f, a)) & 0xFF000000u); }
+
+    uint8_t colorBits() const { return flags.load(std::memory_order_relaxed) & COLOR_BITS; }
+    void setColorBits(uint8_t bits) {
+        flags.fetch_and(uint8_t(~COLOR_BITS), std::memory_order_relaxed);
+        flags.fetch_or(bits, std::memory_order_relaxed);
     }
 
     bool isActive() const {
@@ -1049,7 +1147,7 @@ struct NodeData_ {
         return (flags.load(std::memory_order_relaxed) & (ACTIVE_BIT | VISIBLE_BIT)) != (ACTIVE_BIT | VISIBLE_BIT);
     }
     bool isSettled() const {
-        if (physics.velocity.squaredNorm() <= 0.0f
+        if (physics.read().velocity.squaredNorm() <= 0.0f
             && (flags.load(std::memory_order_relaxed) & STATIC_BIT)) return true;
         return settledFrames.load(std::memory_order_relaxed) >= REUSE_SETTLE_FRAMES;
     }
@@ -1289,6 +1387,29 @@ struct PointStore {
 
     std::vector<std::shared_ptr<NodeData_<T>>> slots;
     std::vector<uint32_t> freeIds;
+    std::array<std::vector<uint32_t>, 32> freeSpans;
+
+    Block takeSpanLocked(uint32_t n) {
+        const uint32_t capacity = std::bit_ceil(std::max(n, 1u));
+        std::vector<uint32_t>& spans = freeSpans[std::countr_zero(capacity)];
+        Block b{static_cast<uint32_t>(pool.size()), 0, capacity};
+        if (spans.empty()) pool.resize(pool.size() + capacity);
+        else {
+            b.offset = spans.back();
+            spans.pop_back();
+        }
+        return b;
+    }
+
+    void giveSpanLocked(const Block& b) {
+        if (std::has_single_bit(b.capacity) && size_t(b.offset) + b.capacity <= pool.size())
+            freeSpans[std::countr_zero(b.capacity)].push_back(b.offset);
+    }
+
+    uint32_t idOf(const std::shared_ptr<NodeData_<T>>& pt) {
+        u_lock lock(mutex);
+        return registerIdLocked(pt);
+    }
 
     uint32_t registerIdLocked(const std::shared_ptr<NodeData_<T>>& pt) {
         if (!pt) return INVALID_IDX;
@@ -1336,13 +1457,8 @@ struct PointStore {
     }
 
     uint32_t allocLocked(const std::vector<std::shared_ptr<NodeData_<T>>>& pts) {
-        uint32_t offset = static_cast<uint32_t>(pool.size());
-        for (const auto& p : pts) {
-            registerIdLocked(p);
-            pool.push_back(p);
-        }
-
-        Block b{offset, static_cast<uint32_t>(pts.size()), static_cast<uint32_t>(pts.size())};
+        Block b = takeSpanLocked(static_cast<uint32_t>(pts.size()));
+        for (const std::shared_ptr<NodeData_<T>>& p : pts) pool[b.offset + b.count++] = p;
         if (!freeBlocks.empty()) {
             uint32_t idx = freeBlocks.back();
             freeBlocks.pop_back();
@@ -1401,64 +1517,30 @@ struct PointStore {
 
     uint32_t push(uint32_t blockIdx, const std::shared_ptr<NodeData_<T>>& pt) {
         u_lock lock(mutex);
-        registerIdLocked(pt);
-        if (blockIdx == INVALID_IDX || blockIdx >= blocks.size()) {
-            uint32_t offset = static_cast<uint32_t>(pool.size());
-            pool.push_back(pt);
-            blocks.push_back(Block{offset, 1, 1});
-            return static_cast<uint32_t>(blocks.size() - 1);
+        if (blockIdx == INVALID_IDX || blockIdx >= blocks.size()) return allocLocked({pt});
+        const Block old = blocks[blockIdx];
+        if (old.count == old.capacity) {
+            Block moved = takeSpanLocked(std::max(4u, old.count + 1));
+            for (; moved.count < old.count; ++moved.count) pool[moved.offset + moved.count] = std::move(pool[old.offset + moved.count]);
+            if (old.capacity > 0) giveSpanLocked(old);
+            blocks[blockIdx] = moved;
         }
         Block& b = blocks[blockIdx];
-        const bool spanValid = static_cast<size_t>(b.offset) + std::max(b.count, b.capacity) <= pool.size();
-        if (!spanValid) {
-            uint32_t offset = static_cast<uint32_t>(pool.size());
-            pool.push_back(pt);
-            b.offset = offset;
-            b.count = 1;
-            b.capacity = 1;
-            return blockIdx;
-        }
-        if (b.count < b.capacity) {
-            pool[b.offset + b.count] = pt;
-            b.count++;
-            return blockIdx;
-        }
-        if (static_cast<size_t>(b.offset) + b.count == pool.size()) {
-            pool.push_back(pt);
-            b.count++;
-            b.capacity = b.count;
-            return blockIdx;
-        }
-        const uint32_t newCapacity = std::max<uint32_t>(4u, b.count * 2u);
-        const uint32_t newOffset = static_cast<uint32_t>(pool.size());
-        pool.resize(size_t(newOffset) + newCapacity);
-        for (uint32_t i = 0; i < b.count; ++i) {
-            pool[newOffset + i] = std::move(pool[b.offset + i]);
-            pool[b.offset + i] = nullptr;
-        }
-        pool[newOffset + b.count] = pt;
-        b.offset = newOffset;
-        b.count++;
-        b.capacity = newCapacity;
+        pool[b.offset + b.count++] = pt;
         return blockIdx;
     }
 
     uint32_t assign(uint32_t blockIdx, const std::vector<std::shared_ptr<NodeData_<T>>>& pts) {
         u_lock lock(mutex);
-        for (const auto& p : pts) registerIdLocked(p);
         if (blockIdx != INVALID_IDX && blockIdx < blocks.size()) {
             Block& b = blocks[blockIdx];
-            bool spanValid = static_cast<size_t>(b.offset) + b.capacity <= pool.size();
-            if (spanValid && pts.size() <= b.capacity) {
+            if (pts.size() <= b.capacity) {
                 for (size_t i = 0; i < pts.size(); ++i) pool[b.offset + i] = pts[i];
                 for (size_t i = pts.size(); i < b.count; ++i) pool[b.offset + i] = nullptr;
                 b.count = static_cast<uint32_t>(pts.size());
                 return blockIdx;
             }
-            if (spanValid) for (uint32_t i = 0; i < b.count; ++i) pool[b.offset + i] = nullptr;
-            b.count = 0;
-            b.capacity = 0;
-            freeBlocks.push_back(blockIdx);
+            releaseLocked(blockIdx);
         }
         return allocLocked(pts);
     }
@@ -1466,11 +1548,14 @@ struct PointStore {
     void release(uint32_t blockIdx) {
         if (blockIdx == INVALID_IDX) return;
         u_lock lock(mutex);
-        if (blockIdx >= blocks.size()) return;
+        if (blockIdx < blocks.size()) releaseLocked(blockIdx);
+    }
+
+    void releaseLocked(uint32_t blockIdx) {
         Block& b = blocks[blockIdx];
-        if (b.count == 0 && b.capacity == 0) return;
-        if (static_cast<size_t>(b.offset) + b.count <= pool.size())
-            for (uint32_t i = 0; i < b.count; ++i) pool[b.offset + i] = nullptr;
+        if (b.capacity == 0) return;
+        for (uint32_t i = 0; i < b.count; ++i) pool[b.offset + i] = nullptr;
+        giveSpanLocked(b);
         b.count = 0;
         b.capacity = 0;
         freeBlocks.push_back(blockIdx);
@@ -1478,11 +1563,15 @@ struct PointStore {
 
     uint32_t addSingle(const std::shared_ptr<NodeData_<T>>& pt) {
         u_lock lock(mutex);
-        registerIdLocked(pt);
-        uint32_t offset = static_cast<uint32_t>(pool.size());
-        pool.push_back(pt);
-        blocks.push_back(Block{offset, 1, 1});
-        return static_cast<uint32_t>(blocks.size() - 1);
+        return allocLocked({pt});
+    }
+
+    ///@brief Bytes held for n voxels: the voxels as the allocator rounds them, their pointers and ids
+    size_t memoryUsage(size_t n) const {
+        constexpr size_t COUNTERS = 16, HEADER = 8, STEP = 16;
+        s_lock lock(mutex);
+        return n * ((sizeof(NodeData_<T>) + COUNTERS + HEADER + STEP - 1) / STEP * STEP)
+             + (pool.capacity() + slots.capacity()) * sizeof(std::shared_ptr<NodeData_<T>>) + blocks.capacity() * sizeof(Block);
     }
 
     void clear() {
@@ -1492,6 +1581,7 @@ struct PointStore {
         freeBlocks.clear();
         slots.clear();
         freeIds.clear();
+        for (std::vector<uint32_t>& spans : freeSpans) spans.clear();
     }
 
     size_t totalPoints() const {
@@ -1525,6 +1615,7 @@ struct PointStore {
         }
         size_t freed = pool.size() - fresh.size();
         pool.swap(fresh);
+        for (std::vector<uint32_t>& spans : freeSpans) spans.clear();
         trimSlotsLocked();
         return freed;
     }
@@ -1620,12 +1711,6 @@ struct BondStore {
         return arena.size();
     }
 
-    ///@brief Relocates live bonds to the front of the arena, drops dead slots,
-    ///       and rewrites all intrusive links and endpoint bondHeads to the new
-    ///       ids. slots maps point id -> live NodeData (from PointStore). remap
-    ///       is filled old bond id -> new bond id (INVALID_IDX for dropped), so
-    ///       the caller can fix external references such as fiber bondIndex.
-    ///       Returns dead slots reclaimed. Caller must hold the write lock.
     size_t compactLocked(const std::vector<std::shared_ptr<NodeData_<T>>>& slots,
                          std::vector<uint32_t>& remap) {
         size_t oldSize = arena.size();
@@ -1646,8 +1731,8 @@ struct BondStore {
         for (uint32_t id = 0; id < slots.size(); ++id) {
             auto& node = slots[id];
             if (!node) continue;
-            uint32_t& head = node->physics.bondHead;
-            if (head != INVALID_IDX) head = remap[head];
+            const uint32_t head = node->physics.read().bondHead;
+            if (head != INVALID_IDX) node->physics->bondHead = remap[head];
         }
         return oldSize - arena.size();
     }
@@ -1822,6 +1907,7 @@ struct BrickKeyHash {
 ///@brief One entry of an object's material palette. Voxels store a uint8 index into this.
 constexpr uint16_t PALETTE_FLAG_STATIC = 1u << 0;
 constexpr uint16_t PALETTE_FLAG_REUSE = 1u << 1;
+static_assert(((PALETTE_FLAG_STATIC | PALETTE_FLAG_REUSE) & COLOR_BITS) == 0);
 
 struct PaletteEntry {
     uint32_t colorRGBA8 = 0;
@@ -1928,6 +2014,9 @@ struct BrickObject {
     uint32_t paletteOverflowHits = 0;
     bool dirty = true;
     float smoothness = 0.0f;
+    std::array<uint32_t, COLOR_GROUPS> noise{};
+    ObjectFrame frame;
+    bool recolor = false;
 
     BrickObject() {
         palette.push_back(PaletteEntry{});
@@ -1963,6 +2052,14 @@ struct BrickObject {
         }
         return best;
     }
+
+    bool blends() const {
+        for (const PaletteEntry& p : palette)
+            if (colorRoleOf(p.flags) == ColorRole::BLENDED) return true;
+        return false;
+    }
+
+    bool noisy() const { return std::any_of(noise.begin(), noise.end(), std::identity()); }
 
     static int32_t floorDiv(int32_t v) {
         if (v >= 0) return v / BRICK_DIM;
@@ -2109,13 +2206,21 @@ struct VoxelSource {
     uint16_t flags = 0;
 };
 
+///@brief Sets a cell, unless a blended voxel would hide the color of one already there
+inline void brickPlaceVoxel(BrickObject& obj, int x, int y, int z, uint8_t pal) {
+    uint8_t there = BRICK_EMPTY;
+    if (colorRoleOf(obj.palette[pal].flags) == ColorRole::BLENDED && obj.getVoxel(x, y, z, &there)
+        && colorRoleOf(obj.palette[there].flags) != ColorRole::BLENDED) return;
+    obj.setVoxel(x, y, z, pal);
+}
+
 ///@brief Rasterize one voxel into the lattice.
 inline void brickRasterizeVoxel(BrickWorld& world, BrickObject& obj, const VoxelSource& v, uint8_t pal) {
     const float pitch = obj.voxelSize;
     if (!obj.originSet) obj.setOriginFrom(v.position, v.size);
     if (v.size <= pitch * 1.001f) {
         Eigen::Vector3i c = obj.toLattice(v.position);
-        obj.setVoxel(c.x(), c.y(), c.z(), pal);
+        brickPlaceVoxel(obj, c.x(), c.y(), c.z(), pal);
         return;
     }
 
@@ -2132,7 +2237,7 @@ inline void brickRasterizeVoxel(BrickWorld& world, BrickObject& obj, const Voxel
                 for (int a = 0; a < 3 && inside; ++a)
                     inside = d[a] >= -h - eps && d[a] < h - eps;
                 if (!inside) continue;
-                obj.setVoxel(x, y, z, pal);
+                brickPlaceVoxel(obj, x, y, z, pal);
             }
         }
     }

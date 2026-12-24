@@ -161,13 +161,13 @@ private:
             writeVal(out, pt->objectId);
             writeVal(out, pt->flags.load(std::memory_order_relaxed));
             writeVal(out, pt->size);
-            writeVec4(out, pt->color);
+            writeVec4(out, pt->color());
             writeVal(out, pt->renderMatIdx);
             writeVal(out, pt->physMatIdx);
-            writeVec3(out, pt->physics.velocity);
-            writeVec3(out, pt->physics.force);
-            writeVal(out, pt->physics.density);
-            writeVal(out, pt->physics.pressure);
+            writeVec3(out, pt->physics.read().velocity);
+            writeVec3(out, pt->physics.read().force);
+            writeVal(out, pt->physics.read().density);
+            writeVal(out, pt->physics.read().pressure);
         }
     }
 
@@ -186,14 +186,17 @@ private:
             readVal(in, f);
             pt->flags.store(f, std::memory_order_relaxed);
             readVal(in, pt->size);
-            readVec4(in, pt->color);
+            Eigen::Vector4f color;
+            readVec4(in, color);
+            pt->setColor(color);
             readVal(in, pt->renderMatIdx);
             readVal(in, pt->physMatIdx);
-            readVec3(in, pt->physics.velocity);
-            readVec3(in, pt->physics.force);
-            readVal(in, pt->physics.density);
-            readVal(in, pt->physics.pressure);
-            pt->physics.bondsBuilt = false;
+            PhysicsState_<T> motion;
+            readVec3(in, motion.velocity);
+            readVec3(in, motion.force);
+            readVal(in, motion.density);
+            readVal(in, motion.pressure);
+            if (!motion.velocity.isZero(0.0f) || !motion.force.isZero(0.0f) || motion.pressure != 0.0f) *pt->physics = motion;
             pts.push_back(pt);
         }
         setPoints(idx, pts);
@@ -205,7 +208,7 @@ private:
                 sizeRecord = recordId < 0 ? getOrCreateObject(recordId) : getObject(recordId);
             }
             if (recordId < 0) pt->objectId = sizeRecord->id;
-            if (sizeRecord) sizeRecord->noteVoxel(pt->size);
+            if (sizeRecord) sizeRecord->noteVoxel(pt->position, pt->size);
         }
     }
 
@@ -858,7 +861,7 @@ public:
 
         uint64_t ver = skyboxVersion_.load(std::memory_order_relaxed);
         if (ver != skyDataCacheVersion_ || skyW != skyDataCacheW_ || skyH != skyDataCacheH_) {
-            skyDataCache_.assign(skyW * skyH, Eigen::Vector4f(0, 0, 0, 1));
+            skyDataCache_.assign(skyW * skyH, Eigen::Vector4f::Zero());
             if (skybox_.skybox.getWidth() > 0) {
                 for (size_t y = 0; y < skyH; ++y) {
                     float v = (static_cast<float>(y) + 0.5f) / skyH;
@@ -867,7 +870,7 @@ public:
                         Vec3 skyDir = skybox_.uvToDir(u, v);
                         Vec3 color = skybox_.sampleVector(skyDir);
                         Vec3 linear = srgbToLinear(color);   // the sky is authored in display colours
-                        skyDataCache_[y * skyW + x] = Eigen::Vector4f(linear.x(), linear.y(), linear.z(), 1.0f);
+                        skyDataCache_[y * skyW + x] = Eigen::Vector4f(linear.x(), linear.y(), linear.z(), skybox_.stars.empty() ? 0.0f : skybox_.stars[y * skyW + x]);
                     }
                 }
             }
@@ -920,6 +923,21 @@ public:
         skybox_.removeBody(id);
         skyboxVersion_++;
         lightingCutVersion_++;
+    }
+
+    ///@brief Draws a lit body with dark plains and craters, like the moon
+    ///@param contrast 0 for a plain disc, up to 1
+    void setSkyBodyFace(int id, float contrast) {
+        std::map<int, CelestialBody>::iterator it = skybox_.bodies.find(id);
+        if (it != skybox_.bodies.end()) it->second.face = contrast;
+    }
+
+    ///@brief Bakes stars into the sky texture
+    ///@param brightness Of the brightest stars, 0 for none. They fade out where the sky is bright
+    void setStars(float brightness) {
+        if (brightness == skybox_.starlight) return;
+        skybox_.bakeStars(brightness);
+        skyboxVersion_++;
     }
 
     ///@brief Precalculates the luminance influence onto the static background map
@@ -1267,7 +1285,7 @@ private:
 
             totalVolume += v;
             avgPos += item->position * v;
-            avgColor += item->color * v;
+            avgColor += item->color() * v;
             
             RenderMaterial mat = renderMaterials_.get(item->renderMatIdx);
             
@@ -1306,7 +1324,7 @@ private:
             lod->position = (avgPos * invVol);
             lod->size = std::cbrt(totalVolume);
 
-            lod->color = (avgColor * invVol);
+            lod->setColor(avgColor * float(invVol));
             Vec3 e = avgChromaticity * float(invVol);
             Grid::v3half B = (avgSellB * invVol).cast<Eigen::half>();
             Grid::v3half C = (avgSellC * invVol).cast<Eigen::half>();
@@ -2097,7 +2115,7 @@ public:
     ///       voxel needs no lookup after it is inserted to set them)
     bool insertMaterial(const T& data, const Vec3& pos, bool visible, Vec3 color, float size, bool active,
                         int objectId, const RenderMaterial& rmat, float transmission, BodyType bType, float mass,
-                        float stiffness = 4000.0f, float breakForce = 60.0f, float damping = 0.4f) {
+                        float stiffness = 4000.0f, float breakForce = 60.0f, float damping = 0.4f, uint8_t colorBits = 0) {
         if (!pos.allFinite() || !nodeAt(root_)->contains(pos)) {
             return false;
         }
@@ -2110,16 +2128,11 @@ public:
         Eigen::Vector4f color4(color.x(), color.y(), color.z(), std::clamp(1.0f - transmission, 0.0f, 1.0f));
 
         auto pointData = std::make_shared<NodeData>(data, pos, visible, color4, size, active, obj->id, rIdx, pIdx, bType == BodyType::STATIC);
-        
-        Vec3 relPos = pos - obj->centerPosition;
-        {
-            u_lock lock(obj->objMutex);
-            obj->relativeVoxels.push_back({relPos});
-        }
+        pointData->setColorBits(colorBits);
         
         if (insertRecursive(root_, pointData, 0)) {
             this->size++;
-            obj->noteVoxel(size);
+            obj->noteVoxel(pos, size);
             if (bType != BodyType::STATIC) {
                 std::lock_guard<std::mutex> lock(physicsMutex_);
                 activePhysicsNodes_.push_back(pointData);
@@ -2137,18 +2150,18 @@ public:
                         float restLen, float strength, bool toAnchor = false,
                         float stiffnessOverride = 0.0f) {
         if (!a || !b || a.get() == b.get()) return INVALID_IDX;
-        if (a->id == INVALID_IDX || b->id == INVALID_IDX) return INVALID_IDX;
+        const uint32_t idA = store_.points.idOf(a), idB = store_.points.idOf(b);
         u_lock lock(store_.bonds.mutex);
         uint32_t bid = store_.bonds.allocLocked();
         Bond_<T>& bond = store_.bonds.arena[bid];
-        bond.idA = a->id;
-        bond.idB = b->id;
+        bond.idA = idA;
+        bond.idB = idB;
         bond.restLength = restLen;
         bond.strength = strength;
         bond.toAnchor = toAnchor;
         bond.stiffnessOverride = stiffnessOverride;
         bond.live = true;
-        store_.bonds.linkLocked(bid, a->physics, b->physics);
+        store_.bonds.linkLocked(bid, *a->physics, *b->physics);
         return bid;
     }
 
@@ -2161,8 +2174,8 @@ public:
         uint32_t idB = bond->idB;
         auto a = store_.points.byIdLocked(idA);
         auto b = store_.points.byIdLocked(idB);
-        if (a) store_.bonds.unlinkFromLocked(bid, idA, a->physics);
-        if (b) store_.bonds.unlinkFromLocked(bid, idB, b->physics);
+        if (a) store_.bonds.unlinkFromLocked(bid, idA, *a->physics);
+        if (b) store_.bonds.unlinkFromLocked(bid, idB, *b->physics);
         bond->live = false;
         bond->broken = true;
         store_.bonds.freeList.push_back(bid);
@@ -2173,7 +2186,7 @@ public:
     void forEachBond(const std::shared_ptr<NodeData>& node, Fn&& fn) {
         if (!node || node->id == INVALID_IDX) return;
         uint32_t self = node->id;
-        uint32_t cur = node->physics.bondHead;
+        uint32_t cur = node->physics.read().bondHead;
         while (cur != INVALID_IDX) {
             Bond_<T>& bond = store_.bonds.arena[cur];
             uint32_t nxt = bond.nextFor(self);
@@ -2189,7 +2202,7 @@ public:
         {
             u_lock lock(store_.bonds.mutex);
             uint32_t self = node->id;
-            for (uint32_t bid = node->physics.bondHead; bid != INVALID_IDX; ) {
+            for (uint32_t bid = node->physics.read().bondHead; bid != INVALID_IDX; ) {
                 Bond_<T>& bond = store_.bonds.arena[bid];
                 uint32_t nxt = bond.nextFor(self);
                 if (bond.live) ids.push_back(bid);
@@ -2226,7 +2239,7 @@ public:
                 createBond(node, nb, restLen, strength, false);
             }
         }
-        node->physics.bondsBuilt = true;
+        node->physics->bondsBuilt = true;
     }
 
     ///@brief Creates an explicit constraint bond between two (usually
@@ -2246,8 +2259,8 @@ public:
         if (restLen < 1e-5f) return false;
 
         if (createBond(a, b, restLen, strength, false, stiffnessOverride) == INVALID_IDX) return false;
-        a->physics.bondsBuilt = true;
-        b->physics.bondsBuilt = true;
+        a->physics->bondsBuilt = true;
+        b->physics->bondsBuilt = true;
 
         return true;
     }
@@ -2285,7 +2298,7 @@ public:
             bond.maxContraction = maxContract;
             bond.actuatorId = subObjectId;
         }
-        a->physics.bondsBuilt = true;
+        a->physics->bondsBuilt = true;
 
         auto& so = obj->getOrCreateSubObject(subObjectId, "", SubObjectKind::MUSCLE);
         typename SubObject_<T>::FiberRef ref;
@@ -2411,7 +2424,7 @@ public:
         for (const auto& pt : nodes) {
             writeVec3(out, pt->position - center);
             writeVal(out, pt->size);
-            writeVec4(out, pt->color);
+            writeVec4(out, pt->color());
             uint8_t f = pt->flags.load(std::memory_order_relaxed);
             writeVal(out, f);
             RenderMaterial rmat = getRenderMaterial(pt->renderMatIdx);
@@ -2475,13 +2488,9 @@ public:
 
             auto pointData = std::make_shared<NodeData>(
                 T{}, worldPos, visible, color, size, active, assignedId, rIdx, pIdx, staticb);
-            {
-                u_lock lock(obj->objMutex);
-                obj->relativeVoxels.push_back({relPos});
-            }
             if (insertRecursive(root_, pointData, 0)) {
                 this->size++;
-                obj->noteVoxel(size);
+                obj->noteVoxel(pointData->position, size);
                 if (pmat.type != BodyType::STATIC) {
                     std::lock_guard<std::mutex> lock(physicsMutex_);
                     activePhysicsNodes_.push_back(pointData);
@@ -2522,7 +2531,8 @@ public:
 
     ///@brief Inserts a single voxel with a full material spec.
     bool addVoxel(const Vec3& pos, int objectId, float voxel, const VoxelMat& m) {
-        return insertMaterial(T{}, pos, true, m.albedo, voxel, true, objectId, m.renderMaterial(), m.transmission, m.bType, m.mass);
+        return insertMaterial(T{}, pos, true, m.albedo, voxel, true, objectId, m.renderMaterial(), m.transmission, m.bType, m.mass,
+                              4000.0f, 60.0f, 0.4f, m.colorBits());
     }
 
     ///@brief Filled or hollow axis-aligned box from a voxel lattice.
@@ -2758,34 +2768,38 @@ public:
         return pt->physMatIdx;
     }
     
+    void collectObjectRecursive(uint32_t idx, const BoundingBox& bounds, int id, std::vector<std::shared_ptr<NodeData>>& results) {
+        const OctreeNode* node = nodeAt(idx);
+        if (!node || !boxIntersectsBox(node->bounds(), bounds)) return;
+        ensureLoaded(idx, false);
+        node = nodeAt(idx);
+        for (const std::shared_ptr<NodeData>& pt : pointsView(idx))
+            if (pt && pt->objectId == id && pt->isActive()) results.push_back(pt);
+        if (node->isLeaf()) return;
+        for (int i = 0; i < 8; ++i)
+            if (node->hasChild(i)) collectObjectRecursive(node->firstChild + i, bounds, id, results);
+    }
+
+    ///@brief Keeps the box of a voxel's object around it after it moved
+    void noteMoved(const NodeData& node) {
+        const std::shared_ptr<GridObject> obj = getObject(node.objectId);
+        if (obj) obj->noteReach(node.position, node.size);
+    }
+
     uint32_t collectNodesByObjectId(int id, std::vector<std::shared_ptr<NodeData>>& results, int* outDepth = nullptr) {
         auto obj = getObject(id);
         if (!obj) return INVALID_IDX;
         
-        std::vector<Vec3> absolutePositions;
+        BoundingBox bounds;
         {
             s_lock lock(obj->objMutex);
-            if (obj->relativeVoxels.empty()) return INVALID_IDX;
-            
-            absolutePositions.reserve(obj->relativeVoxels.size());
-            for (const auto& relPos : obj->relativeVoxels) {
-                absolutePositions.push_back(obj->centerPosition + relPos.relPos);
-            }
+            if (obj->extent.isEmpty()) return INVALID_IDX;
+            bounds = {obj->extent.min(), obj->extent.max()};
         }
         int depth = 0;
-        uint32_t commonNode = getHighestCommonNode(absolutePositions, root_, depth);
-        if (outDepth) {
-            *outDepth = depth;
-        }
-        results.reserve(absolutePositions.size());
-        
-        for (const auto& absPos : absolutePositions) {
-            auto pt = find(absPos, id, EPSILON, commonNode);
-            
-            if (pt && pt->isActive()) {
-                results.push_back(pt);
-            }
-        }
+        const uint32_t commonNode = getHighestCommonNode(bounds, root_, 0, depth);
+        if (outDepth) *outDepth = depth;
+        collectObjectRecursive(commonNode, bounds, id, results);
         return commonNode;
     }
 
@@ -2854,9 +2868,8 @@ public:
         if (obj) {
             u_lock lock(obj->objMutex);
             obj->centerPosition = pivot + (rotation * (obj->centerPosition - pivot));
-            for (auto& rv : obj->relativeVoxels) {
-                rv.relPos = rotation * rv.relPos;
-            }
+            obj->frame.move(Eigen::Quaternionf(rotation), pivot, pivot);
+            obj->extent = Eigen::AlignedBox3f(newBounds.first, newBounds.second);
         }
         
         return true;
@@ -2897,7 +2910,7 @@ public:
 
                 if (insertRecursive(oldStart, childNode, oldDepth)) {
                     added++;
-                    if (sizeRecord) sizeRecord->noteVoxel(newSize);
+                    if (sizeRecord) sizeRecord->noteVoxel(newPos, newSize);
                 }
             }
         }
@@ -2968,15 +2981,9 @@ public:
             Eigen::Vector4f color4(color.x(), color.y(), color.z(), std::clamp(1.0f - transmission, 0.0f, 1.0f));
             auto pointData = std::make_shared<NodeData>(data, pos, visible, color4, size, active, obj->id, rIdx, pIdx, bType == BodyType::STATIC);
             
-            Vec3 relPos = pos - obj->centerPosition;
-            {
-                u_lock lock(obj->objMutex);
-                obj->relativeVoxels.push_back({relPos});
-            }
-
             if (insertRecursive(root_, pointData, 0)) {
                 this->size++;
-                obj->noteVoxel(size);
+                obj->noteVoxel(pointData->position, size);
                 if (bType != BodyType::STATIC) {
                     std::lock_guard<std::mutex> lock(physicsMutex_);
                     activePhysicsNodes_.push_back(pointData);
@@ -3240,7 +3247,7 @@ public:
         pointData->setVisible(newVisible);
         
         if (newColor != Vec3(1.0f, 1.0f, 1.0f)) {
-            pointData->color.template head<3>() = newColor;
+            pointData->setRgb(newColor);
         }
         if (newSize > 0) pointData->size = newSize;
         pointData->setActive(newActive);
@@ -3251,7 +3258,7 @@ public:
         if (newEmittance >= 0) mat.chromaticity = packRGB9E5(Vec3::Constant(newEmittance));
         if (newRoughness >= 0) mat.roughness = newRoughness;
         if (newMetallic >= 0) mat.metallic = newMetallic;
-        if (newTransmission >= 0) pointData->color.w() = std::clamp(1.0f - newTransmission, 0.0f, 1.0f);
+        if (newTransmission >= 0) pointData->setOpacity(1.0f - newTransmission);
         if (newIor >= 0) sellmeierFromConstant(newIor, mat.sellB, mat.sellC);
         
         pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
@@ -3261,7 +3268,7 @@ public:
         if(!res) {
             size--;
         }
-        if (res) sizeRecord->noteVoxel(pointData->size);
+        if (res) sizeRecord->noteVoxel(pointData->position, pointData->size);
         if (oldSizeRecord && (!res || sizeRecord != oldSizeRecord || pointData->size != oldSize)) {
             oldSizeRecord->noteVoxelRemoved(oldSize);
         }
@@ -3325,7 +3332,7 @@ public:
         const std::shared_ptr<GridObject> oldSizeRecord = getObject(pointData->objectId);
         const std::shared_ptr<GridObject> sizeRecord = getOrCreateObject(objectId);
         pointData->objectId = sizeRecord->id;
-        sizeRecord->noteVoxel(pointData->size);
+        sizeRecord->noteVoxel(pointData->position, pointData->size);
         if (oldSizeRecord && oldSizeRecord != sizeRecord) oldSizeRecord->noteVoxelRemoved(pointData->size);
         invalidateLODForPoint(pointData);
         bricksDirty_ = true;   // the voxel moves to another brick object
@@ -3359,7 +3366,7 @@ public:
     bool setColor(const Vec3& pos, Vec3 color, float tolerance = EPSILON) {
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
-        pointData->color.template head<3>() = color;
+        pointData->setRgb(color);
         brickRefreshVoxel(pointData);
         return true;
     }
@@ -3372,7 +3379,7 @@ public:
             if (!pointData) return;
             {
                 u_lock lock(store_.stripe(node));
-                pointData->color.template head<3>() = color;
+                pointData->setRgb(color);
             }
             invalidateLODForPoint(pointData);
             return;
@@ -3437,7 +3444,7 @@ public:
     bool setTransmission(const Vec3& pos, float transmission, float tolerance = EPSILON) {
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
-        pointData->color.w() = std::clamp(1.0f - transmission, 0.0f, 1.0f);
+        pointData->setOpacity(1.0f - transmission);
         brickRefreshVoxel(pointData);
         return true;
     }
@@ -3451,6 +3458,17 @@ public:
     float objectSmoothness(int objectId) const {
         const std::shared_ptr<GridObject> obj = getObject(objectId);
         return obj ? obj->smoothness() : 0.0f;
+    }
+
+    ///@brief Varies an object's colors a little, all three channels together
+    ///@param range How far each channel goes up and down, 0 to 1 of itself
+    ///@param size Width of the variations, 0 for one voxel
+    ///@param group Color group it applies to, -1 for all
+    void setObjectNoise(int objectId, const Vec3& range, float size = 0.0f, int group = -1) {
+        std::array<uint32_t, COLOR_GROUPS>& noise = getOrCreateObject(objectId)->noise;
+        if (group < 0) noise.fill(packNoise(range, size));
+        else noise[size_t(group) % COLOR_GROUPS] = packNoise(range, size);
+        bricksDirty_ = true;
     }
 
     void setMaterialByObjectId(int objectId, float emittance, float roughness, float metallic) {
@@ -3791,9 +3809,10 @@ private:
     bool prepareWavefrontScene(Vec3& boundsMin, Vec3& boundsMax, int& emissiveCount);
     ///@brief Queue the radiance volume update matching the last ensureBricksUploaded
     void updateBrickRadianceVolume(const Camera& cam, const Vec3& boundsMin, const Vec3& boundsMax);
-    ///@brief Sets PALETTE_FLAG_REUSE on palette entries whose surfaces can use cached lighting
+    void refreshObjectFrames();
+    ///@brief Gives palette entries their group's noise and marks those whose surfaces can use cached lighting
     ///@param g Flattened brick world, before upload
-    void markReusablePalette(BrickGPUData& g) const;
+    void finishPalette(BrickGPUData& g) const;
     ///@brief Drops the temporal history if this frame is a camera cut or follows a lighting edit
     bool detectHistoryCut(const Camera& cam);
     ///@brief Places the irradiance probe grid: spread over the scene on axes where it fits,
@@ -3835,15 +3854,23 @@ private:
         if (n->isLoaded()) {
             for (const std::shared_ptr<NodeData>& pt : pointsView(idx)) {
                 if (!pt || !pt->isActive() || !pt->isVisible()) continue;
-                brickInsertVoxel(world, VoxelSource{pt->position, pt->size, packRGBA8(pt->color),
+                brickInsertVoxel(world, VoxelSource{pt->position, pt->size, pt->rgba,
                                                     pt->renderMatIdx, pt->physMatIdx, pt->objectId,
-                                                    uint16_t(pt->isStatic() ? PALETTE_FLAG_STATIC : 0)});
+                                                    uint16_t((pt->isStatic() ? PALETTE_FLAG_STATIC : 0) | pt->colorBits())});
             }
         }
         if (n->isLeaf() || n->firstChild == INVALID_IDX) return;
         for (int i = 7; i >= 0; --i) {
             if (n->hasChild(i)) insertBrickVoxels(n->firstChild + i, world);
         }
+    }
+
+    void copyObjectLook(BrickObject& obj) const {
+        const std::shared_ptr<GridObject> from = getObject(obj.objectId);
+        if (!from) return;
+        obj.smoothness = from->smoothness();
+        obj.noise = from->noise;
+        obj.frame = from->frame;
     }
 
     ///@brief Builds the bricks of every visible voxel in the tree
@@ -3860,7 +3887,7 @@ private:
         insertBrickVoxels(root_, world);
         for (auto& kv : world.objects) {
             kv.second.pruneEmpty();
-            kv.second.smoothness = objectSmoothness(kv.first);
+            copyObjectLook(kv.second);
         }
         if (voxelSize <= 0.0f) {
             for (const auto& kv : world.objects) lowerPitch(world.voxelSize, kv.second.voxelSize);
@@ -3885,7 +3912,7 @@ private:
             bricksDirty_ = true;
             return;
         }
-        const uint32_t color = packRGBA8(node.color);
+        const uint32_t color = node.rgba;
         VoxelSource v{oldPos, node.size, color, node.renderMatIdx, node.physMatIdx, node.objectId};
         brickRasterizeVoxel(brickWorld_, obj, v, BRICK_EMPTY);
         if (!node.isActive() || !node.isVisible()) return;
@@ -3893,8 +3920,10 @@ private:
         size_t brickCountBefore = obj.bricks.size();
         size_t paletteBefore = obj.palette.size();
         v.position = node.position;
-        uint8_t pal = obj.paletteIndex(PaletteEntry{color, node.renderMatIdx, node.physMatIdx, 0});
+        uint8_t pal = obj.paletteIndex(PaletteEntry{color, node.renderMatIdx, node.physMatIdx,
+                                                    uint16_t((node.isStatic() ? PALETTE_FLAG_STATIC : 0) | node.colorBits())});
         brickRasterizeVoxel(brickWorld_, obj, v, pal);
+        obj.recolor = true;
         // a new brick changes the BLAS primitive set, and a new palette entry does not fit the
         // GPU palette packed per object (an edit made a new colour or material): both need a full rebuild
         if (obj.bricks.size() != brickCountBefore || obj.palette.size() != paletteBefore) bricksDirty_ = true;
@@ -3925,6 +3954,7 @@ private:
             cells[a] = int(std::ceil((m.extentMax[a] - m.extentMin[a]) / v)) + 1;   // +1: the origin snaps down
         }
         obj.originSet = true;
+        obj.frame.origin = m.anchor;
         const Eigen::Vector3i bricks = (cells.array() + (BRICK_DIM - 1)) / BRICK_DIM;
         if (allocate) {
             for (int z = 0; z < bricks.z(); ++z)
@@ -4063,7 +4093,7 @@ public:
         double avgPointsPerLeaf = totalNodes > 0 ? (double)actualPoints / totalNodes : 0.0;
         
         size_t nodeMem = totalNodes * sizeof(OctreeNode);
-        size_t dataMem = actualPoints * (sizeof(NodeData) + 16); 
+        size_t dataMem = store_.points.memoryUsage(actualPoints);
 
         os << "========================================\n";
         os << "             OCTREE STATS               \n";

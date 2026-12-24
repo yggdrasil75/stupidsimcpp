@@ -89,7 +89,7 @@ void main() {
         HitData hit = w.hit;
         GPURenderData hitData = hit.pt;
         
-        vec4 albedo = unpackAlbedo(hitData.color);
+        vec4 albedo = surfaceColor(hit, ray.origin + ray.dir * hit.t);
         float alpha = albedo.a;
         GPUMaterial mat = materials[hitData.materialIdx];
 
@@ -157,7 +157,7 @@ void main() {
         more = max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w);
     }
     
-    vec3 finalRGB = accum + trans * sampleSkybox(rayDir);
+    vec3 finalRGB = accum + trans * (sampleSkybox(rayDir) + starlight(rayDir, pixelAngle()));
     
     finalRGB = clamp(finalRGB, 0.0, cam.skyEast.w);
 

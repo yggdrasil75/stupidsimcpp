@@ -4,9 +4,6 @@
 #extension GL_GOOGLE_include_directive : require
 #include "wf_common.glsl"
 
-///@property How far above a smooth surface its light rays start, in voxels, clear of the steps around the hit
-const float SMOOTH_LIFT = 1.5;
-
 const float SHADOW_FULL_SKYLIGHT = 0.2;
 const float SHADOW_MIN_CHANCE = 0.1;
 
@@ -117,26 +114,25 @@ void main() {
         offsetNorm = -normal;
     }
 
-    if (entering == 1 && BRICK_INFO(hitId.brick).normalOffset != 0xFFFFFFFFu) {
+    uint surfacePal = brickIdPalette(hitId);
+    vec3 surfaceColor = blendedColor(hitId.brick, surfacePal, hitPoint);
+    if (bounce == 0 && transp == 0) {
+        float pixel = 2.0 * cam.tanfovy / float(max(cam.guideHeight, cam.height)) * distance(hitPoint, cam.origin);
+        surfaceColor *= colorNoise(hitId.brick, surfacePal, hitPoint, pixel);
+    }
+    vec4 albedo = vec4(srgbToLinear(surfaceColor), unpackRGBA8(hitData.color).a);
+    if (entering == 1 && BRICK_INFO(hitId.brick).detailOffset != BRICK_NO_DETAIL) {
         ivec3 cell;
         int level;
         brickIdCell(hitId, cell, level);
         offsetNorm = smoothNormal(hitId.brick, cell, level, normal, dir);
-        if (offsetNorm != normal) {
-            vec3 lifted = hitPoint + offsetNorm * hitData.size * SMOOTH_LIFT;
-            GPUBrick g = BRICK(hitId.brick);
-            ivec3 over = ivec3(floor((lifted - brickMin(g)) / hitData.size));
-            bool inBrick = over == clamp(over, ivec3(0), ivec3(brickLevelDim(level) - 1));
-            if (inBrick && brickOccupied(g, hitId.brick, over, level)) offsetNorm = normal;
-            else hitPoint = lifted;
-        }
+        if (offsetNorm != normal) hitPoint += offsetNorm * hitData.size * SMOOTH_LIFT;
     }
 
     bool continuePath = true;
 
     {
         GPUMaterial surfaceMat = materials[hitData.materialIdx];
-        vec4 albedo = unpackAlbedo(hitData.color);
         float opacity = albedo.a;
         float transmission = 1.0 - opacity;
         float roughness, metallic;

@@ -14,13 +14,13 @@ struct GPUBrickInfo {
     uint objectId;
     uint paletteOffset;
     uint matWordOffset;
-    uint normalOffset;
+    uint detailOffset;
 };
 
 struct GPUPaletteEntry {
     uint colorRGBA8;
     uint renderMatIdx;
-    uint physMatIdx;
+    uint noise;
     uint flags;
 };
 
@@ -70,7 +70,6 @@ uint brickRank(GPUBrick h, uint b, int level, int slot) {
     return r + bitCount(l23);
 }
 
-///@brief Index in palette of the entry a cell uses
 uint brickCellPalette(GPUBrick h, uint b, int level, int slot) {
     uint code = (h.coarse[2] >> 19u) & 7u;
     GPUBrickInfo info = BRICK_INFO(b);
@@ -81,4 +80,51 @@ uint brickCellPalette(GPUBrick h, uint b, int level, int slot) {
     uint bit = brickRank(h, b, level, slot) * bits;
     uint idx = (brickMatWord(off + paletteWords + (bit >> 5u)) >> (bit & 31u)) & ((1u << bits) - 1u);
     return info.paletteOffset + ((brickMatWord(off + (idx >> 2u)) >> ((idx & 3u) * 8u)) & 0xFFu);
+}
+
+const uint BRICK_NO_DETAIL = 0xFFFFFFFFu;
+const uint COLOR_BLENDED = 2u;
+const int BLEND_FAR_CELLS = 4;
+
+uint brickColorWords(GPUBrick h) { return brickFarLevel(h) > 0u ? 125u : 8u; }
+uint brickNormalsAt(GPUBrick h, uint at, uint header) { return at + 1u + uint(bitCount(header & 0xFF00u)) * brickColorWords(h); }
+
+vec3 brickCornerColor(uint i) { return unpackUnorm4x8(brickMatWord(i)).rgb; }
+
+vec3 blendedColor(uint b, uint pal, vec3 p) {
+    vec3 own = unpackUnorm4x8(palette[pal].colorRGBA8).rgb;
+    uint flags = palette[pal].flags;
+    if (((flags >> 2u) & 3u) != COLOR_BLENDED) return own;
+    uint at = BRICK_INFO(b).detailOffset;
+    if (at == BRICK_NO_DETAIL) return own;
+    uint header = brickMatWord(at), group = 1u << (8u + ((flags >> 4u) & 7u));
+    if ((header & group) == 0u) return own;
+    GPUBrick h = BRICK(b);
+    int cells = brickFarLevel(h) > 0u ? BLEND_FAR_CELLS : 1;
+    at += 1u + uint(bitCount(header & 0xFF00u & (group - 1u))) * brickColorWords(h);
+    vec3 q = clamp((p - brickMin(h)) / (h.pitch * float(BRICK_DIM)), 0.0, 1.0) * float(cells);
+    ivec3 c = min(ivec3(q), ivec3(cells - 1));
+    vec3 f = q - vec3(c);
+    uint y = uint(cells + 1), z = y * y;
+    at += uint(c.x) + uint(c.y) * y + uint(c.z) * z;
+    vec3 low = mix(mix(brickCornerColor(at), brickCornerColor(at + 1u), f.x), mix(brickCornerColor(at + y), brickCornerColor(at + y + 1u), f.x), f.y);
+    at += z;
+    vec3 high = mix(mix(brickCornerColor(at), brickCornerColor(at + 1u), f.x), mix(brickCornerColor(at + y), brickCornerColor(at + y + 1u), f.x), f.y);
+    return mix(low, high, f.z);
+}
+
+vec3 colorNoise(uint b, uint pal, vec3 p, float footprint) {
+    uint noise = palette[pal].noise;
+    if ((noise & 0xFFFFFFu) == 0u) return vec3(1.0);
+    float wave = 0.0005 * exp2(float(noise >> 24) / 12.0);
+    if (wave <= footprint) return vec3(1.0);
+    GPUBrickInfo info = BRICK_INFO(b);
+    GPUPaletteEntry frame = palette[info.paletteOffset];
+    p -= uintBitsToFloat(uvec3(frame.colorRGBA8, frame.renderMatIdx, frame.noise));
+    vec3 turn = (vec3(uvec3(frame.flags, frame.flags >> 10u, frame.flags >> 20u) & 1023u) - 511.0) / 511.0;
+    if (turn != vec3(0.0)) {
+        float w = sqrt(max(0.0, 1.0 - dot(turn, turn)));
+        p += 2.0 * cross(turn, cross(turn, p) - w * p);
+    }
+    return vec3(1.0) + unpackUnorm4x8(noise).rgb * detailNoise(p, info.objectId * 0x9e3779b9u, wave, footprint);
 }

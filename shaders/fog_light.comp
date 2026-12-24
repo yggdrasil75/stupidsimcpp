@@ -64,7 +64,7 @@ void main() {
             return;
         }
         aEnd = at;
-        vec4 alb = unpackAlbedo(hp.color);
+        vec4 alb = averageColor(ai, hitPt);
         La = vec3(0.0);
         if (cam.ddgiEnabled != 0.0) La += alb.rgb * ddgiIrradianceAt(hitPt, nrm, ad) * (1.0 / PI);
     }

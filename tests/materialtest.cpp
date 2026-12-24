@@ -702,8 +702,8 @@ int main() {
             if (f < releaseFrame) {
                 for (auto& wp : dropVoxels) {
                     if (auto sp = wp.lock()) {
-                        sp->physics.velocity = Eigen::Vector3f::Zero();
-                        sp->physics.force = Eigen::Vector3f::Zero();
+                        sp->physics->velocity = Eigen::Vector3f::Zero();
+                        sp->physics->force = Eigen::Vector3f::Zero();
                         sp->size += 0.00035f;
                     }
                 }

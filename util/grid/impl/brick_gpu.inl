@@ -362,7 +362,7 @@ void copyBricks(const BrickGPUData& g, size_t index, uint32_t k, uint32_t count,
     for (uint32_t i = 0; i < count; ++i) {
         infos[i] = g.infos[first + i];
         if ((g.bricks[first + i].coarse[2] >> BRICK_PAL_SHIFT & 7u) != 0u) infos[i].matWordOffset = slot.matAt[k + i];
-        if (infos[i].normalOffset != BRICK_NO_NORMALS) infos[i].normalOffset += slot.matAt[k + i];
+        if (infos[i].detailOffset != BRICK_NO_DETAIL) infos[i].detailOffset += slot.matAt[k + i];
     }
     const BrickPool::Bank& bank = brickPool.bankOf(slot.bricks.at);
     const VkDeviceSize at = slot.bricks.at - bank.base + k, occBytes = BRICK_OCC_FINE_WORDS * sizeof(uint32_t);
@@ -456,9 +456,8 @@ void uploadBricksFull(const BrickGPUData& g, uint64_t budgetBytes) {
     sizeBrickPool(brickMatPool, uint64_t(double(matWords) * share) + 1);
 
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    const VkDeviceSize paletteBytes = g.palette.size() * sizeof(GPUPaletteEntry);
-    ensureBrickBuffer(brickPalette, paletteBytes, storage, false);
-    uploadBrickRegions({{brickPalette, 0, g.palette.data(), paletteBytes}});
+    ensureBrickBuffer(brickPalette, g.palette.size() * sizeof(GPUPaletteEntry), storage, false);
+    uploadBrickPalette(g);
     brickParams.voxelSize = g.voxelSize;
     brickParams.brickCount = brickCount;
     writeBrickParams();
@@ -484,6 +483,10 @@ size_t brickSlotOf(uint32_t brick) const {
     uint32_t level = 0;
     while (level < BRICK_FAR_LEVELS && brick >= brickRegions[lo].first[level] + brickRegions[lo].count[level]) ++level;
     return size_t(lo) * BRICK_LEVELS + level;
+}
+
+void uploadBrickPalette(const BrickGPUData& g) {
+    uploadBrickRegions({{brickPalette, 0, g.palette.data(), g.palette.size() * sizeof(GPUPaletteEntry)}});
 }
 
 ///@brief Uploads the bricks listed in touched (from brickFlattenDirty), where loaded

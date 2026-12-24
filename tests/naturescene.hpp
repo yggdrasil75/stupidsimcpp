@@ -6,7 +6,7 @@
 //   - water          a pond (Sellmeier water, blue-green absorption) over a sand and mud bed,
 //                    with lily pads floating on it; a stream that runs down into it from the
 //                    north-east and out of it to the south-east, a path along its north bank
-//   - stone          a dirt mound with moss and a gold vein, a quartz crystal cluster (dispersive)
+//   - stone          a dirt mound with a cave that opens toward the campfire: quartz crystals (dispersive), a gold vein
 //                    and a glassy obsidian boulder
 //   - plants         broadleaf trees with translucent leaves and conifers over the hills, berry
 //                    bushes, grass tufts and flowers in the meadow
@@ -31,6 +31,7 @@
 using Vec3 = Eigen::Vector3f;
 using Octree = Grid::Octree<int>;
 using Grid::VoxelMat;
+using Grid::ColorRole;
 
 namespace cfg {
     // world
@@ -76,13 +77,13 @@ namespace cfg {
 namespace site {
     const Vec3 pond(5.0f, -4.0f, 0.0f);
     constexpr float pondRadius = 8.0f;
-    const Vec3 mound(-7.0f, 6.0f, 0.0f);
-    constexpr float moundRadius = 4.5f;
-    constexpr float moundHeight = 3.2f;
+    const Vec3 mound(-5.7f, 8.7f, 0.0f);
+    constexpr float moundRadius = 7.5f;
+    constexpr float moundHeight = 5.4f;
     const Vec3 broadleaf(-6.0f, -14.0f, 0.0f);
     const Vec3 conifer(-12.0f, -4.0f, 0.0f);
     const Vec3 campfire(4.5f, 11.0f, 0.0f);
-    const Vec3 obsidian(-2.0f, 6.5f, 0.0f);
+    const Vec3 obsidian(-9.0f, -1.5f, 0.0f);
     const Vec3 gravelBed(10.5f, 5.0f, 0.0f);
 }
 
@@ -364,17 +365,38 @@ static float streamEdgeDistance(float x, float y) {
     return best;
 }
 
-///@brief How far the dirt mound raises the ground at (x, y)
+///@brief A point relative to the mound: x along the way from its middle to the campfire, y across it
+static Eigen::Vector2f moundLocal(float x, float y) {
+    const Eigen::Vector2f out = (site::campfire - site::mound).head<2>().normalized();
+    const Eigen::Vector2f d = Eigen::Vector2f(x, y) - site::mound.head<2>();
+    return Eigen::Vector2f(d.dot(out), out.x() * d.y() - out.y() * d.x());
+}
+
+///@brief Headroom of the mound's cave above its floor: a chamber and the passage from it to the campfire's side
+static float caveHeight(float x, float y) {
+    const Eigen::Vector2f p = moundLocal(x, y);
+    if (std::abs(p.x()) > site::moundRadius + 1.0f || std::abs(p.y()) > 4.0f) return 0.0f;
+    const float rough = 0.88f + 0.24f * noise.normalizedNoise(Vec3(x * 0.9f, y * 0.9f, 21.0f));
+    const float across = p.y() / (1.9f * rough);
+    const float room = 1.0f - std::pow((p.x() + 0.4f) / 3.5f, 2.0f) - std::pow(p.y() / 3.1f, 2.0f);
+    const float passage = p.x() > 0.0f ? 1.0f - std::pow(across, 4.0f) : 0.0f;
+    const float headroom = rough * std::max(3.0f * std::pow(std::max(room, 0.0f), 0.45f), 2.8f * std::sqrt(std::max(passage, 0.0f)));
+    return headroom > 0.8f ? headroom : 0.0f;
+}
+
+///@brief How far the dirt mound raises the ground at (x, y); nothing where the way into its cave is open to the sky
 static float moundRise(float x, float y) {
     const float r2 = (Eigen::Vector2f(x, y) - site::mound.head<2>()).squaredNorm() / (site::moundRadius * site::moundRadius);
     if (r2 >= 1.0f) return 0.0f;
     const float lumps = noise.normalizedNoise(Vec3(x * 0.7f, y * 0.7f, 1.0f)) + 0.5f * noise.normalizedNoise(Vec3(x * 1.9f, y * 1.9f, 5.0f));
-    return site::moundHeight * (1.0f - r2) * (1.0f - r2) * (0.65f + 0.4f * lumps);
+    const float rise = site::moundHeight * std::pow(1.0f - r2, 1.4f) * (0.8f + 0.25f * lumps);
+    const float cave = caveHeight(x, y);
+    return cave > 0.0f && cave + 0.35f >= rise ? 0.0f : rise;
 }
 
 ///@brief Unsnapped ground height at (x, y), z-up: a rolling meadow with a bowl carved for the pond,
 ///       hills that grow away from the middle, and the streams' valleys and channels
-static float rawGroundHeight(float x, float y) {
+static float groundUnderMound(float x, float y) {
     // the meadow sits above the water level everywhere; only the pond bowl dips below it
     float h = 0.45f + noise.fractalNoise(Eigen::Vector2f(x * 0.06f, y * 0.06f), 4, 0.5f, 2.0f) * 0.6f;
     h += noise.fractalNoise(Eigen::Vector2f(x * 0.5f + 70.0f, y * 0.5f), 2, 0.5f, 2.0f) * 0.06f;
@@ -394,8 +416,10 @@ static float rawGroundHeight(float x, float y) {
     const bool inStream = streamAt(x, y, bed, surface, valley, valleyHeight);
     if (valley > 0.0f && d >= 1.0f) h = h + (valleyHeight - h) * valley;
     if (inStream) h = std::min(h, bed);
-    return h + moundRise(x, y);
+    return h;
 }
+
+static float rawGroundHeight(float x, float y) { return groundUnderMound(x, y) + moundRise(x, y); }
 
 ///@brief Centre of the top ground voxel at (x, y). Heights sit on the same 0.1 lattice as the
 ///       water, so the pond's surface is flush with its banks instead of standing a step above them
@@ -419,63 +443,97 @@ static float pathDistance(float x, float y) {
     return best;
 }
 
+///@brief The same random number, 0 to 1, for the same place
+static float placeChance(const Vec3& p, uint32_t salt = 0u) {
+    const Eigen::Vector3i c = (p * 1000.0f).array().round().matrix().cast<int>();
+    uint32_t h = salt ^ uint32_t(c.x()) * 0x8da6b343u ^ uint32_t(c.y()) * 0xd8163841u ^ uint32_t(c.z()) * 0xcb1ab31fu;
+    h = (h ^ (h >> 15)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12)) * 0x297a2d39u;
+    return float((h ^ (h >> 15)) >> 8) / 16777216.0f;
+}
+
+///@brief Leaves a voxel to be colored by its group, or in a few places gives it a color between two for the others to take
+///@param share How many get a color of their own
+static void scatterColor(VoxelMat& m, const Vec3& a, const Vec3& b, const Vec3& at, float share, int group = 0) {
+    constexpr float SHADES = 8.0f;
+    m.group = uint8_t(group);
+    m.role = placeChance(at) < share ? ColorRole::SPREADS : ColorRole::BLENDED;
+    m.albedo = 0.5f * (a + b);
+    if (m.role == ColorRole::SPREADS) m.albedo = a + (b - a) * (std::floor(placeChance(at, 7u) * SHADES) / (SHADES - 1.0f));
+}
+
+///@brief A kind of ground, its color wandering between two
+struct GroundKind {
+    int oid;
+    Vec3 color, second;
+    float patch;
+    float rough;
+    float sheen = 0.0f;
+
+    VoxelMat material(float x, float y) const {
+        VoxelMat m = mat::make(color, rough);
+        scatterColor(m, color, second, Vec3(x, y, 0.0f), cfg::step * cfg::step / (patch * patch));
+        m.sheen = sheen;
+        return m;
+    }
+};
+
+///@property Color group of what lies under the meadow; everything else on the ground is in group 0
+constexpr uint8_t GROUP_SUBSOIL = 1;
+
+namespace ground {
+    const GroundKind meadow{cfg::OID_SOIL, Vec3(0.17f, 0.29f, 0.08f), Vec3(0.42f, 0.47f, 0.17f), 1.2f, 0.9f};
+    const GroundKind dirt{cfg::OID_PATH, Vec3(0.48f, 0.36f, 0.24f), Vec3(0.31f, 0.22f, 0.14f), 0.8f, 0.95f};
+    const GroundKind earth{cfg::OID_PATH, Vec3(0.54f, 0.42f, 0.29f), Vec3(0.36f, 0.27f, 0.18f), 0.8f, 0.97f};
+    const GroundKind sand{cfg::OID_SAND, Vec3(0.82f, 0.74f, 0.56f), Vec3(0.68f, 0.59f, 0.42f), 1.0f, 0.92f};
+    const GroundKind wetSand{cfg::OID_SAND, Vec3(0.51f, 0.45f, 0.33f), Vec3(0.41f, 0.35f, 0.25f), 0.8f, 0.45f};
+    const GroundKind mud{cfg::OID_MUD, Vec3(0.23f, 0.18f, 0.12f), Vec3(0.15f, 0.12f, 0.08f), 0.8f, 0.6f};
+    const GroundKind gravel{cfg::OID_GRAVEL, Vec3(0.60f, 0.58f, 0.55f), Vec3(0.34f, 0.33f, 0.31f), 0.8f, 0.75f};
+    const GroundKind pebbles{cfg::OID_SAND, Vec3(0.47f, 0.40f, 0.29f), Vec3(0.40f, 0.39f, 0.37f), 0.8f, 0.55f};
+    const GroundKind moss{cfg::OID_MOSS, Vec3(0.10f, 0.23f, 0.06f), Vec3(0.21f, 0.36f, 0.10f), 0.8f, 0.98f, 0.3f};
+}
+
+///@brief How far the edge between two kinds of ground wanders from its line at (x, y)
+static float raggedEdge(float x, float y) {
+    return 0.9f * (noise.normalizedNoise(Vec3(x * 2.1f, y * 2.1f, 21.0f)) - 0.5f) + 0.5f * (placeChance(Vec3(x, y, 0.0f), 3u) - 0.5f);
+}
+
 ///@brief Surface material of the ground column at (x, y) with height h
 static VoxelMat groundMaterial(float x, float y, float h, int& oid) {
-    float t = noise.normalizedNoise(Vec3(x * 1.3f, y * 1.3f, 3.0f));
-    float pondD = (Eigen::Vector2f(x, y) - site::pond.head<2>()).norm();
-    float gravelD = (Eigen::Vector2f(x, y) - site::gravelBed.head<2>()).norm();
-
+    const float t = noise.normalizedNoise(Vec3(x * 1.3f, y * 1.3f, 3.0f));
+    const float pondD = (Eigen::Vector2f(x, y) - site::pond.head<2>()).norm();
+    const float gravelD = (Eigen::Vector2f(x, y) - site::gravelBed.head<2>()).norm();
     const bool inPond = pondD < site::pondRadius * 1.3f;
     if (inPond && h < cfg::waterLevel - 0.35f) {
         oid = cfg::OID_MUD;
-        return mat::make(Vec3(0.20f, 0.16f, 0.11f), 0.6f);
+        return ground::mud.material(x, y);
     }
-    if (inPond && h < cfg::waterLevel + 0.5f * cfg::step) {   // shallow pond bed and the wet sand line
+    if (inPond && h < cfg::waterLevel + 0.5f * cfg::step) {
         oid = cfg::OID_SAND;
-        return mat::make(Vec3(0.47f, 0.41f, 0.30f), 0.45f);
+        return ground::wetSand.material(x, y);
     }
-    if (pondD < site::pondRadius * 1.25f) {
-        oid = cfg::OID_SAND;
-        return mat::make(Vec3(0.78f, 0.70f, 0.52f), 0.92f);
-    }
-    if (gravelD < 2.2f + 0.6f * t) {
-        oid = cfg::OID_GRAVEL;
-        return mat::make(Vec3(0.5f, 0.485f, 0.46f), 0.75f);
-    }
-    if (streamEdgeDistance(x, y) < 1.0f + 0.4f * t) {
-        // stream bed and its banks: wet sand and pebbles
-        oid = cfg::OID_SAND;
-        return frand(0.0f, 1.0f) < 0.3f ? mat::make(Vec3(0.45f, 0.437f, 0.414f), 0.7f)   // pebbles
-                                        : mat::make(Vec3(0.45f, 0.39f, 0.28f), 0.5f);
-    }
-    if (pathDistance(x, y) < 0.7f + 0.2f * t || streamPathDistance(x, y) < 0.8f + 0.25f * t) {
-        oid = cfg::OID_PATH;
-        return mat::make(Vec3(0.45f, 0.34f, 0.22f), 0.95f);
-    }
+    const Eigen::Vector2f m = moundLocal(x, y);
     const float rise = moundRise(x, y);
-    if (rise > 0.3f) {
+    std::vector<std::pair<float, const GroundKind*>> kinds = {
+        {site::pondRadius * 1.25f - pondD, &ground::sand},
+        {2.2f + 0.6f * t - gravelD, &ground::gravel},
+        {1.0f + 0.4f * t - streamEdgeDistance(x, y), &ground::pebbles},
+        {0.7f + 0.2f * t - std::min(pathDistance(x, y), streamPathDistance(x, y)), &ground::dirt},
+        {1.9f + 0.4f * t - (Eigen::Vector2f(x, y) - site::campfire.head<2>()).norm(), &ground::dirt},
+        {rise > 0.0f ? -1.0f : std::min(1.8f + 0.4f * t - std::abs(m.y()), std::min(m.x(), 9.5f - m.x())), &ground::dirt},
+    };
+    if (rise > 0.0f) {
         const float e = cfg::step;
         const float slope = std::hypot(moundRise(x + e, y) - moundRise(x - e, y), moundRise(x, y + e) - moundRise(x, y - e)) / (2.0f * e);
-        if (y < site::mound.y() - 0.5f && std::abs(rise - 1.4f - 0.3f * std::sin(x * 1.7f)) < 0.06f) {
-            oid = cfg::OID_GOLD;
-            return mat::make(Vec3(1.0f, 0.77f, 0.33f), 0.3f, 1.0f);
-        }
-        if (noise.normalizedNoise(Vec3(x * 0.9f, y * 0.9f, 11.0f)) > 0.6f) {
-            oid = cfg::OID_MOSS;
-            VoxelMat moss = mat::make(Vec3(0.12f, 0.26f, 0.07f), 0.98f);
-            moss.sheen = 0.3f;
-            return moss;
-        }
-        if (slope > 0.65f + 0.3f * t) {
-            oid = cfg::OID_PATH;
-            return mat::make(Vec3(0.34f, 0.24f, 0.15f), 0.97f);
-        }
+        kinds.push_back({4.0f * (noise.normalizedNoise(Vec3(x * 0.6f, y * 0.6f, 11.0f)) - 0.6f), &ground::moss});
+        kinds.push_back({slope - (0.75f + 0.3f * t), &ground::dirt});
     }
-    oid = cfg::OID_SOIL;   // meadow: grassy soil
-    // the grass tint changes by region, in a few shades (a colour per voxel would fill every brick's palette)
-    Vec3 a(0.20f, 0.32f, 0.10f), b(0.34f, 0.42f, 0.14f);
-    const float band = std::floor(std::clamp(t, 0.0f, 0.999f) * 4.0f) / 3.0f;
-    return mat::make(a + (b - a) * band, 0.9f);
+    size_t best = 0;
+    for (size_t i = 0; i < kinds.size() && kinds[best].first <= 0.0f; ++i)
+        if (kinds[i].first > kinds[best].first) best = i;
+    const GroundKind& kind = kinds[best].first + raggedEdge(x, y) > 0.0f ? *kinds[best].second : ground::meadow;
+    oid = kind.oid;
+    return kind.material(x, y);
 }
 
 ///@brief The ground and its water: columns of cfg::step voxels whose centres lie within half of the
@@ -497,21 +555,19 @@ static size_t buildTerrain(Octree& octree, float half = cfg::groundHalf) {
     for (int i = 0; i <= n; ++i)
         for (int j = 0; j <= n; ++j) {
             const float x = -half + i * s, y = -half + j * s;
+            if ((Eigen::Vector2f(x, y) - site::mound.head<2>()).norm() < site::moundRadius) continue;
             const size_t c = size_t(i + 1) * w + (j + 1);
             const float h = heights[c];
             int oid = 0;
             VoxelMat top = groundMaterial(x, y, h, oid);
-            VoxelMat below = mat::make(Vec3(0.30f, 0.21f, 0.13f), 0.97f);   // subsoil
+            VoxelMat below = mat::make(Vec3(0.30f, 0.21f, 0.13f), 0.97f);
+            below.group = GROUP_SUBSOIL;
             // each column reaches down to its lowest neighbour, so steps never show a gap
             const float lowest = std::min(std::min(heights[c - w], heights[c + w]), std::min(heights[c - 1], heights[c + 1]));
             const int layers = std::max(2, int(std::round((h - lowest) / s)) + 1);
-            // the layer under the surface keeps its colour: the sides of small steps are grass and
-            // sand, not subsoil (the 0.1 m meadow showed brown patchwork from above)
-            VoxelMat side = top;
-            side.albedo *= 0.85f;
             for (int layer = 0; layer < layers; ++layer) {
-                octree.addVoxel(Vec3(x, y, h - layer * s), layer <= 1 ? oid : cfg::OID_SOIL, s,
-                                layer == 0 ? top : (layer == 1 ? side : below));
+                octree.addVoxel(Vec3(x, y, h - layer * s), layer <= 3 ? oid : cfg::OID_SOIL, s,
+                                layer <= 3 ? top : below);
                 ++count;
             }
             // water: the pond up to its level, the streams up to theirs
@@ -531,6 +587,58 @@ static size_t buildTerrain(Octree& octree, float half = cfg::groundHalf) {
             }
         }
     return count;
+}
+
+///@brief The mound and the cave in it, only the voxels within two of open air
+static void buildMound(Octree& octree) {
+    const float s = cfg::step;
+    const int half = int(site::moundRadius / s) + 3, w = 2 * half + 1;
+    const Eigen::Vector2f corner = ((site::mound.head<2>() / s).array().round() - float(half)) * s;
+    struct Column { int floor, roof, top; };
+    std::vector<Column> columns(size_t(w) * w);
+    for (int i = 0; i < w; ++i)
+        for (int j = 0; j < w; ++j) {
+            const float x = corner.x() + i * s, y = corner.y() + j * s, floor = groundUnderMound(x, y), rise = moundRise(x, y);
+            Column& c = columns[size_t(i) * w + j];
+            c.floor = int(std::round(floor / s));
+            c.top = int(std::round((floor + rise) / s));
+            c.roof = rise > 0.0f ? c.floor + int(std::round(caveHeight(x, y) / s)) : c.floor;
+        }
+    const int steps[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (int i = 2; i < w - 2; ++i)
+        for (int j = 2; j < w - 2; ++j) {
+            const float x = corner.x() + i * s, y = corner.y() + j * s;
+            if ((Eigen::Vector2f(x, y) - site::mound.head<2>()).norm() >= site::moundRadius) continue;
+            const Column& c = columns[size_t(i) * w + j];
+            const Eigen::Vector2f p = moundLocal(x, y);
+            int outsideOid = 0;
+            const VoxelMat outside = groundMaterial(x, y, c.top * s, outsideOid);
+            const float veinHeight = 1.2f + 0.3f * std::sin(p.x() * 2.2f);
+            for (int k = c.floor - 3; k <= c.top; ++k) {
+                if (k > c.floor && k <= c.roof) continue;
+                bool shows = k == c.floor;
+                for (int d = 0; d < 12 && !shows; ++d) {
+                    const int far = 1 + d / 6, *to = steps[d % 6];
+                    const Column& n = columns[size_t(i + far * to[0]) * w + j + far * to[1]];
+                    const int nk = k + far * to[2];
+                    shows = nk > n.top || (nk > n.floor && nk <= n.roof);
+                }
+                if (!shows) continue;
+                const Vec3 at(x, y, k * s);
+                const bool vein = k > c.floor && p.y() < -0.8f && p.x() > 1.0f && p.x() < 4.6f && std::abs((k - c.floor) * s - veinHeight) < 0.13f;
+                if (k > c.top - 2) octree.addVoxel(at, outsideOid, s, outside);
+                else if (vein) octree.addVoxel(at, cfg::OID_GOLD, s, mat::make(Vec3(1.0f, 0.77f, 0.33f), 0.5f, 1.0f));
+                else octree.addVoxel(at, cfg::OID_PATH, s, (k > c.floor ? ground::earth : ground::dirt).material(x + 0.37f * k * s, y));
+            }
+        }
+}
+
+///@brief A point in or before the cave
+///@param along From the middle of the mound toward the campfire
+static Vec3 caveSpot(float along, float across, float height) {
+    const Eigen::Vector2f out = (site::campfire - site::mound).head<2>().normalized();
+    const Eigen::Vector2f p = site::mound.head<2>() + out * along + Eigen::Vector2f(-out.y(), out.x()) * across;
+    return Vec3(p.x(), p.y(), std::round(groundUnderMound(p.x(), p.y()) / cfg::step) * cfg::step + 0.5f * cfg::step + height);
 }
 
 ///@brief One hexagonal quartz prism with a pyramid tip, growing from base along axis
@@ -553,22 +661,18 @@ static void quartzPrism(Octree& octree, const Vec3& base, Vec3 axis, float radiu
     }
 }
 
-///@brief Where the quartz cluster grows: the mound's south flank, facing the pond and the sun
-static Vec3 quartzAnchor() {
-    Vec3 anchor = site::mound + Vec3(0.6f, -site::moundRadius * 0.7f, 0.0f);
-    anchor.z() = groundHeight(anchor.x(), anchor.y());
-    return anchor;
-}
+///@brief Where the quartz cluster grows: the foot of the wall just inside the cave
+static Vec3 quartzAnchor() { return caveSpot(3.4f, 1.8f, 0.2f); }
 
 static void buildQuartzCluster(Octree& octree) {
     const Vec3 anchor = quartzAnchor();
+    const Vec3 along = (caveSpot(1.0f, 0.0f, 0.0f) - caveSpot(0.0f, 0.0f, 0.0f)).cwiseProduct(Vec3(1.0f, 1.0f, 0.0f)).normalized();
+    const Vec3 inward(along.y(), -along.x(), 0.0f);
     for (int i = 0; i < 9; ++i) {
-        // fan out from the rock: mostly south and up, spread along the flank. Two clear points
-        // among the amethyst, so dispersion shows without the purple absorbing it
-        float spread = (i - 4) / 4.0f;
-        Vec3 axis(spread * 0.7f + frand(-0.15f, 0.15f), frand(-0.9f, -0.5f), frand(0.4f, 0.9f));
-        quartzPrism(octree, anchor + Vec3(spread * 0.7f, frand(-0.05f, 0.05f), frand(-0.05f, 0.1f)),
-                    axis, frand(0.12f, 0.2f), frand(0.6f, 1.1f), i != 2 && i != 6);
+        const float spread = (i - 4) / 4.0f;
+        const Vec3 axis = along * (spread * 0.6f + frand(-0.15f, 0.15f)) + inward * frand(0.4f, 0.8f) + Vec3::UnitZ() * frand(0.4f, 0.9f);
+        quartzPrism(octree, anchor + along * (spread * 0.8f) + Vec3(0.0f, 0.0f, frand(-0.1f, 0.1f)),
+                    axis, frand(0.12f, 0.2f), frand(0.5f, 0.9f), i != 2 && i != 6);
     }
 }
 
@@ -619,13 +723,17 @@ struct TreeStyle {
 };
 static const TreeStyle FINE_TREE = {cfg::fineStep, cfg::leafStep, cfg::OID_BARK, cfg::OID_LEAF, cfg::OID_NEEDLE};
 
+///@property How much of the bark has a color of its own, and the color group of the conifers'
+constexpr float BARK_SHARE = 0.004f;
+constexpr int GROUP_CONIFER = 1;
+
 static void branch(Octree& octree, const Vec3& base, Vec3 dir, float length, float radius, int depth,
                    const TreeStyle& st = FINE_TREE) {
     dir.normalize();
     const float s = st.barkStep;
     Vec3 up = std::abs(dir.z()) < 0.9f ? Vec3(0, 0, 1) : Vec3(1, 0, 0);
     Vec3 t1 = dir.cross(up).normalized(), t2 = dir.cross(t1).normalized();
-    const Vec3 barkA(0.22f, 0.15f, 0.09f), barkB(0.38f, 0.28f, 0.18f);
+    VoxelMat bark = mat::make(Vec3(0.20f, 0.13f, 0.08f), 0.94f);
     int steps = std::max(1, int(length / s));
     Vec3 tip = base;
     for (int i = 0; i <= steps; ++i) {
@@ -639,10 +747,8 @@ static void branch(Octree& octree, const Vec3& base, Vec3 dir, float length, flo
                 if (rr > r * r) continue;
                 if (r > 3.0f * s && rr < (r - 2.0f * s) * (r - 2.0f * s)) continue;   // hollow
                 Vec3 p = c + t1 * a + t2 * b;
-                float n = noise.normalizedNoise(Vec3(p * 6.0f));
-                // roughness in a few steps: each distinct value is its own render material
-                const float rough = 0.9f + 0.08f * std::round(n * 4.0f) / 4.0f;
-                octree.addVoxel(p, st.barkOid, s, mat::make(barkA + (barkB - barkA) * n, rough));
+                scatterColor(bark, Vec3(0.20f, 0.13f, 0.08f), Vec3(0.40f, 0.30f, 0.19f), p, BARK_SHARE);
+                octree.addVoxel(p, st.barkOid, s, bark);
             }
     }
     if (depth >= 4 || radius < 0.05f) { leafCluster(octree, tip + dir * 0.25f, frand(0.6f, 0.95f), st.leafStep, st.leafOid); return; }
@@ -666,32 +772,58 @@ static void buildBroadleaf(Octree& octree) {
     broadleafAt(octree, site::broadleaf.x(), site::broadleaf.y(), 1.0f, FINE_TREE);
 }
 
-///@brief A conifer standing at (x, y)
-///@param size Scale of its height and tiers (1: the original tree)
+///@brief A conifer standing at (x, y): a trunk that narrows to its tip, rings of drooping branches, needles along their twigs
+///@param size Scale of its height and branches (1: 7.5 m tall)
 static void coniferAt(Octree& octree, float x, float y, float size, const TreeStyle& st) {
-    const float s = st.barkStep;
-    const float ls = st.leafStep;
-    Vec3 base(x, y, groundHeight(x, y) - 0.2f);
-    const float height = 7.5f * size, trunkR = std::max(0.22f * size, 1.5f * s);
-    for (float z = 0.0f; z <= height; z += s)
-        for (float a = -trunkR; a <= trunkR; a += s)
-            for (float b = -trunkR; b <= trunkR; b += s) {
-                float rr = a * a + b * b;
-                if (rr > trunkR * trunkR || rr < (trunkR - 2.0f * s) * (trunkR - 2.0f * s)) continue;
-                octree.addVoxel(base + Vec3(a, b, z), st.barkOid, s, mat::make(Vec3(0.28f, 0.18f, 0.12f), 0.92f));
+    const float s = st.barkStep, ls = st.leafStep;
+    const Vec3 base(x, y, groundHeight(x, y) - 0.2f);
+    const float height = 7.5f * size, trunkR = 0.2f * size;
+    VoxelMat bark = mat::make(Vec3(0.24f, 0.15f, 0.10f), 0.94f);
+    VoxelMat needles = mat::plant(Vec3(0.07f, 0.20f, 0.09f), 0.85f, 0.4f, 0.1f);
+    for (float z = 0.0f; z <= height; z += s) {
+        const float r = std::max(trunkR * (1.0f - z / height), 0.6f * s), hollow = std::max(0.0f, r - 2.0f * s);
+        for (float a = -r; a <= r; a += s)
+            for (float b = -r; b <= r; b += s)
+                if (a * a + b * b <= r * r && a * a + b * b >= hollow * hollow) {
+                    const Vec3 p = base + Vec3(a, b, z);
+                    scatterColor(bark, Vec3(0.24f, 0.15f, 0.10f), Vec3(0.38f, 0.26f, 0.18f), p, BARK_SHARE, GROUP_CONIFER);
+                    octree.addVoxel(p, st.barkOid, s, bark);
+                }
+    }
+    const float lowest = 1.1f * size;
+    float turn = frand(0.0f, 6.2832f);
+    for (float z = lowest; z < height - 0.15f * size; z += (0.42f - 0.2f * z / height) * size) {
+        const float up = (z - lowest) / (height - lowest), reach = (2.1f * (1.0f - up) + 0.15f) * size;
+        const int count = up < 0.7f ? 7 : 5;
+        turn += 0.7f;
+        for (int b = 0; b < count; ++b) {
+            const float angle = turn + 6.2832f * b / count + frand(-0.2f, 0.2f), length = reach * frand(0.85f, 1.1f);
+            const Vec3 out(std::cos(angle), std::sin(angle), 0.0f), side(-out.y(), out.x(), 0.0f);
+            const float start = trunkR * (1.0f - z / height) - s, thick = std::max(s, 0.035f * size * (1.0f - up));
+            const float droop = 0.4f * (1.0f - up) - 0.25f * up + frand(-0.08f, 0.08f), from = z + frand(-0.14f, 0.14f) * size;
+            for (float d = start; d < length; d += s) {
+                const float f = d / length, r = thick * (1.0f - 0.8f * f);
+                const Vec3 at = base + out * d + Vec3(0.0f, 0.0f, from - droop * d + 0.12f * d * f);
+                for (float i = -r; i <= r; i += s)
+                    for (float j = -r; j <= r; j += s) {
+                        const Vec3 p = at + side * i + Vec3(0.0f, 0.0f, j);
+                        scatterColor(bark, Vec3(0.24f, 0.15f, 0.10f), Vec3(0.38f, 0.26f, 0.18f), p, BARK_SHARE, GROUP_CONIFER);
+                        octree.addVoxel(p, st.barkOid, s, bark);
+                    }
             }
-    // needle tiers: stacked cones, sparse so light gets in
-    for (int tier = 0; tier < 6; ++tier) {
-        float z0 = (1.4f + tier * 1.0f) * size, tierH = 1.6f * size, r0 = 2.2f * size * (1.0f - tier / 7.0f);
-        int n = int(r0 * r0 * tierH * 1.05f * 0.25f / (ls * ls * ls) * 0.12f);
-        for (int i = 0; i < n; ++i) {
-            float h = frand(0.0f, tierH), r = r0 * (1.0f - h / tierH) * std::sqrt(frand(0.0f, 1.0f));
-            float ang = frand(0.0f, 6.2832f);
-            Vec3 p = base + Vec3(r * std::cos(ang), r * std::sin(ang), z0 + h);
-            octree.addVoxel(p, st.needleOid, ls,
-                            mat::plant(Vec3(0.07f, 0.20f, 0.09f), 0.85f, 0.3f, 0.1f));
+            for (float d = std::max(0.25f * length, trunkR + ls); d <= length + ls; d += 1.6f * ls) {
+                const float f = d / length, twig = (0.10f + 0.36f * (1.0f - f)) * std::min(1.0f, reach);
+                const Vec3 at = base + out * d + Vec3(0.0f, 0.0f, from - droop * d + 0.12f * d * f);
+                for (int hand = -1; hand <= 1; hand += 2)
+                    for (float e = 1.2f * ls; e <= twig + ls; e += ls) {
+                        const Vec3 p = at + (side * float(hand) + out * 0.6f).normalized() * e + Vec3(0.0f, 0.0f, frand(-0.6f, 0.4f) * ls - 0.35f * e);
+                        scatterColor(needles, Vec3(0.07f, 0.20f, 0.09f), Vec3(0.12f, 0.29f, 0.12f), p, 0.03f);
+                        octree.addVoxel(p, st.needleOid, ls, needles);
+                    }
+            }
         }
     }
+    for (float z = height - 0.2f * size; z <= height + ls; z += ls) octree.addVoxel(base + Vec3(0.0f, 0.0f, z), st.needleOid, ls, needles);
 }
 
 static void buildConifer(Octree& octree) {
@@ -865,14 +997,14 @@ static void buildCampfire(Octree& octree) {
     glow.emittance = 1.0f;
     for (int i = 0; i < 70; ++i)
         addFireVoxel(octree, glow, c + Vec3(frand(-0.32f, 0.32f), frand(-0.32f, 0.32f), frand(0.05f, 0.2f)), s,
-             Vec3(1.0f, frand(0.30f, 0.50f), frand(0.04f, 0.10f)), frand(5.0f, 9.0f));
+             Vec3(1.0f, frand(0.48f, 0.64f), frand(0.14f, 0.24f)), frand(14.0f, 24.0f));
     for (int i = 0; i < 90; ++i) {
         float h = frand(0.0f, 1.0f);                   // 0 at the logs, 1 at the tip
         float r = 0.28f * (1.0f - h) * std::sqrt(frand(0.0f, 1.0f));
         float a = frand(0.0f, 6.2832f);
         float edge = r / std::max(0.28f * (1.0f - h), 1e-3f);
-        Vec3 hue(1.0f, 0.85f - 0.5f * std::max(edge, h), 0.35f * (1.0f - std::max(edge, h)));
-        addFireVoxel(octree, glow, c + Vec3(r * std::cos(a), r * std::sin(a), 0.22f + 0.7f * h), s, hue, frand(10.0f, 16.0f));
+        Vec3 hue(1.0f, 0.86f - 0.32f * std::max(edge, h), 0.5f - 0.34f * std::max(edge, h));
+        addFireVoxel(octree, glow, c + Vec3(r * std::cos(a), r * std::sin(a), 0.22f + 0.7f * h), s, hue, frand(28.0f, 44.0f));
     }
 }
 
@@ -886,6 +1018,7 @@ static void buildLogAndMushrooms(Octree& octree) {
     axis /= len;
     Vec3 u = axis.cross(Vec3(0, 0, 1)).normalized(), v = axis.cross(u).normalized();
     const float R = 0.22f;
+    VoxelMat bark = mat::make(Vec3(0.17f, 0.11f, 0.06f), 0.95f);
     for (float t = 0.0f; t <= len; t += s)
         for (float i = -R; i <= R; i += s)
             for (float j = -R; j <= R; j += s) {
@@ -899,8 +1032,8 @@ static void buildLogAndMushrooms(Octree& octree) {
                     float ring = 0.5f + 0.5f * std::sin(std::sqrt(rr) * 90.0f);
                     octree.addVoxel(p, cfg::OID_WOOD, s, mat::make(Vec3(0.78f, 0.62f, 0.42f) * (ring > 0.5f ? 1.0f : 0.85f), 0.7f));
                 } else {
-                    float n = noise.normalizedNoise(Vec3(p * 8.0f));
-                    octree.addVoxel(p, cfg::OID_LOG, s, mat::make(Vec3(0.25f, 0.17f, 0.10f) * (0.8f + 0.2f * std::floor(std::clamp(n, 0.0f, 0.999f) * 3.0f)), 0.95f));
+                    scatterColor(bark, Vec3(0.17f, 0.11f, 0.06f), Vec3(0.31f, 0.21f, 0.13f), p, BARK_SHARE);
+                    octree.addVoxel(p, cfg::OID_LOG, s, bark);
                 }
             }
     // mushrooms along the log
@@ -929,6 +1062,8 @@ struct LightingPass {
     Vec3 moonDir;
     float moonIrradiance;
     float pondMist;
+    float stars;
+    float exposure = 2.0f;
 };
 
 static void applyLighting(Octree& octree, const LightingPass& p, const Grid::AtmosphereSettings& air = {}) {
@@ -938,9 +1073,11 @@ static void applyLighting(Octree& octree, const LightingPass& p, const Grid::Atm
     octree.removeSkyBody(cfg::SKY_MOON);
     octree.setBackgroundColor(Vec3(0.012f, 0.016f, 0.04f));
     octree.setAtmosphere(air);
-    octree.setExposure(2.0f);
+    octree.setExposure(p.exposure);
     octree.addSkyBody(cfg::SKY_SUN, p.sunDir, 1.5f * float(M_PI) / 180.0f, 255, 255, 255, 255, p.sunIrradiance);
-    octree.addSkyBody(cfg::SKY_MOON, p.moonDir, 1.0f * float(M_PI) / 180.0f, 200, 205, 235, 120, p.moonIrradiance);
+    octree.addSkyBody(cfg::SKY_MOON, p.moonDir, 1.0f * float(M_PI) / 180.0f, 225, 228, 240, 105, p.moonIrradiance);
+    octree.setSkyBodyFace(cfg::SKY_MOON, 0.55f);
+    octree.setStars(p.stars);
     octree.bakeSkyBody(cfg::SKY_SUN);
     octree.bakeSkyBody(cfg::SKY_MOON);
     octree.clearFogVolumes();
@@ -961,9 +1098,9 @@ static Vec3 aboveGround(float x, float y, float height) {
 ///@brief The day, sunset and night lighting passes
 static std::vector<LightingPass> lightingPasses() {
 return {
-    {"day",    Vec3(0.40f, -0.35f, 0.85f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.0f},
-    {"sunset", Vec3(0.574f, -0.819f, 0.045f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.35f},
-    {"night",  -Vec3::UnitZ(), 0.0f, Vec3(-0.35f, 0.25f, 0.75f).normalized(), 0.02f, 0.15f},
+    {"day",    Vec3(0.40f, -0.35f, 0.85f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.0f, 0.0f},
+    {"sunset", Vec3(0.574f, -0.819f, 0.045f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.35f, 0.0f},
+    {"night",  -Vec3::UnitZ(), 0.0f, Vec3(-0.80f, -0.40f, 0.50f).normalized(), 0.05f, 0.15f, 0.15f, 4.0f},
 };
 }
 
@@ -979,10 +1116,22 @@ static void setupWorldPhysics(Octree& octree) {
 
 ///@brief Builds the whole world into octree, printing what it is building
 static void smoothSurfaces(Octree& octree) {
-    const int ground[] = {cfg::OID_SOIL, cfg::OID_PATH, cfg::OID_SAND, cfg::OID_MUD, cfg::OID_GRAVEL, cfg::OID_MOSS, cfg::OID_GOLD};
+    const int ground[] = {cfg::OID_SOIL, cfg::OID_PATH, cfg::OID_SAND, cfg::OID_MUD, cfg::OID_GRAVEL, cfg::OID_MOSS};
     for (int id : ground) octree.setObjectSmoothness(id, 0.6f);
     octree.setObjectSmoothness(cfg::OID_BARK, 1.0f);
     octree.setObjectSmoothness(cfg::OID_LOG, 1.0f);
+}
+
+static void varyColors(Octree& octree) {
+    octree.setObjectNoise(cfg::OID_SOIL, Vec3(0.30f, 0.22f, 0.30f), 0.35f);
+    octree.setObjectNoise(cfg::OID_PATH, Vec3(0.18f, 0.20f, 0.22f), 0.25f);
+    octree.setObjectNoise(cfg::OID_SAND, Vec3(0.08f, 0.09f, 0.11f), 0.15f);
+    octree.setObjectNoise(cfg::OID_MUD, Vec3(0.15f, 0.15f, 0.15f), 0.3f);
+    octree.setObjectNoise(cfg::OID_GRAVEL, Vec3(0.35f, 0.35f, 0.35f), 0.15f);
+    octree.setObjectNoise(cfg::OID_MOSS, Vec3(0.30f, 0.20f, 0.30f), 0.15f);
+    octree.setObjectNoise(cfg::OID_BARK, Vec3(0.30f, 0.32f, 0.34f), 0.12f);
+    octree.setObjectNoise(cfg::OID_LOG, Vec3(0.30f, 0.32f, 0.34f), 0.12f);
+    octree.setObjectNoise(cfg::OID_NEEDLE, Vec3(0.20f, 0.15f, 0.20f), 0.2f);
 }
 
 static void buildWorld(Octree& octree) {
@@ -990,6 +1139,7 @@ static void buildWorld(Octree& octree) {
     size_t terrain = buildTerrain(octree);
     std::cout << "  ground and water voxels: " << terrain << std::endl;
     std::cout << "Stone..." << std::endl;
+    buildMound(octree);
     buildQuartzCluster(octree);
     buildObsidian(octree);
     std::cout << "Plants..." << std::endl;
@@ -1004,4 +1154,5 @@ static void buildWorld(Octree& octree) {
     buildCampfire(octree);
     buildLogAndMushrooms(octree);
     smoothSurfaces(octree);
+    varyColors(octree);
 }

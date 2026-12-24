@@ -55,12 +55,10 @@ SUPPORT_OBJS = $(addprefix $(OBJ_DIR)/, $(addsuffix .o, $(basename $(notdir $(SU
 OBJS = $(addprefix $(OBJ_DIR)/, $(addsuffix .o, $(basename $(notdir $(SRC)))))
 EDITOR_OBJS = $(OBJ_DIR)/editor.o $(OBJ_DIR)/imgui_impl_vulkan.o $(SUPPORT_OBJS)
 NATUREWALK_OBJS = $(OBJ_DIR)/naturewalk.o $(OBJ_DIR)/imgui_impl_vulkan.o $(SUPPORT_OBJS)
-CHARACTER_OBJS = $(OBJ_DIR)/charactertest.o $(SUPPORT_OBJS)
 UNAME_S := $(shell uname -s)
 EXE := $(BIN_DIR)/g2gradc
 EDITOR_EXE := $(BIN_DIR)/editor
 NATUREWALK_EXE := $(BIN_DIR)/naturewalk
-CHARACTER_EXE := $(BIN_DIR)/charactertest
 
 GLSLC := glslc --target-env=vulkan1.3
 
@@ -96,7 +94,7 @@ $(OBJ_DIR)/%.o: $(GRID_DIR)/%.cpp
 PRIMARY_TESTS := materialtestv2 physicsroom naturetest naturetestv2
 PRIMARY_EXES := $(addprefix $(BIN_DIR)/,$(PRIMARY_TESTS))
 
-all: $(EXE) $(PRIMARY_EXES) $(EDITOR_EXE) $(NATUREWALK_EXE) $(CHARACTER_EXE) $(SHADER_SPVS)
+all: $(EXE) $(PRIMARY_EXES) $(EDITOR_EXE) $(NATUREWALK_EXE) $(SHADER_SPVS)
 	@echo "Build complete for $(UNAME_S)"
 
 $(PRIMARY_EXES): $(BIN_DIR)/%: $(OBJ_DIR)/%.o $(SUPPORT_OBJS)
@@ -105,7 +103,7 @@ $(PRIMARY_EXES): $(BIN_DIR)/%: $(OBJ_DIR)/%.o $(SUPPORT_OBJS)
 tests: $(EXE) $(PRIMARY_EXES) $(SHADER_SPVS)
 	@echo "Primary tests built: materialtest ($(EXE)) $(PRIMARY_TESTS)"
 
-.PHONY: all tests editor charactertest clean
+.PHONY: all tests editor clean
 
 -include $(wildcard $(BIN_DIR)/*.spv.d)
 
@@ -125,14 +123,8 @@ editor: $(EDITOR_EXE) $(SHADER_SPVS)
 $(NATUREWALK_EXE): $(NATUREWALK_OBJS)
 	$(CXX) -o $@ $^ $(CXXFLAGS) $(LIBS)
 
-$(CHARACTER_EXE): $(CHARACTER_OBJS)
-	$(CXX) -o $@ $^ $(CXXFLAGS) $(LIBS)
-
-charactertest: $(CHARACTER_EXE) $(SHADER_SPVS)
-	@echo "Character generator build complete for $(UNAME_S)"
-
 -include $(wildcard $(OBJ_DIR)/*.d)
 
 clean:
 	rm -f $(OBJ_DIR)/*.d $(BIN_DIR)/*.spv.d
-	rm -f $(EXE) $(PRIMARY_EXES) $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(PRIMARY_TESTS))) $(EDITOR_EXE) $(NATUREWALK_EXE) $(CHARACTER_EXE) $(OBJS) $(EDITOR_OBJS) $(NATUREWALK_OBJS) $(CHARACTER_OBJS) $(SHADER_SPVS)
+	rm -f $(EXE) $(PRIMARY_EXES) $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(PRIMARY_TESTS))) $(EDITOR_EXE) $(NATUREWALK_EXE) $(OBJS) $(EDITOR_OBJS) $(NATUREWALK_OBJS) $(SHADER_SPVS)
