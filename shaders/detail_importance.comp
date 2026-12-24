@@ -8,7 +8,7 @@ layout(push_constant) uniform Push {
     float floorImportance;
 } pc;
 
-const int GUIDE_STRIDE = 8;
+const int GUIDE_STRIDE = 9;
 layout(std430, binding = 0) readonly buffer GuideBuf { float guide[]; };
 layout(std430, binding = 1) writeonly buffer ImportanceBuf { float importance[]; };
 layout(std430, binding = 2) buffer StatsBuf { uint stats[]; };

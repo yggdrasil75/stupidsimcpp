@@ -10,7 +10,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 #endif
 
 const int COEFF_STRIDE = 24;
-const int GUIDE_STRIDE = 8;
+const int GUIDE_STRIDE = 9;
 
 layout(push_constant) uniform Push {
     int width;

@@ -8,8 +8,36 @@
 using Eigen::Vector3f;
 using Eigen::Matrix3f;
 
+///@brief A position to use like any other, which also remembers what floats round away far from the world's center
+class ExactPosition : public Vector3f {
+    Vector3f rest = Vector3f::Zero();
+
+    ExactPosition(double px, double py, double pz) : Vector3f(float(px), float(py), float(pz)), rest(float(px - double(x())), float(py - double(y())), float(pz - double(z()))) {}
+
+public:
+    ExactPosition() : Vector3f(Vector3f::Zero()) {}
+    ExactPosition(const Vector3f& p) : Vector3f(p) {}
+    ExactPosition(const Eigen::Vector3d& p) : ExactPosition(p.x(), p.y(), p.z()) {}
+    template<typename D> ExactPosition(const Eigen::MatrixBase<D>& p) : ExactPosition(typename D::PlainObject(p)) {}
+    template<typename D> ExactPosition& operator=(const Eigen::MatrixBase<D>& p) { return *this = ExactPosition(p); }
+    template<typename D> ExactPosition& operator+=(const Eigen::MatrixBase<D>& by) { return *this = *this + by; }
+    template<typename D> ExactPosition& operator-=(const Eigen::MatrixBase<D>& by) { return *this = *this - by; }
+    template<typename D> ExactPosition operator+(const Eigen::MatrixBase<D>& other) const {
+        const typename D::PlainObject by(other);
+        return ExactPosition(at(0) + double(by[0]), at(1) + double(by[1]), at(2) + double(by[2]));
+    }
+    template<typename D> ExactPosition operator-(const Eigen::MatrixBase<D>& other) const {
+        const typename D::PlainObject by(other);
+        return ExactPosition(at(0) - double(by[0]), at(1) - double(by[1]), at(2) - double(by[2]));
+    }
+    Vector3f operator-(const ExactPosition& from) const { return Vector3f(float(at(0) - from.at(0)), float(at(1) - from.at(1)), float(at(2) - from.at(2))); }
+
+    double at(int axis) const { return double((*this)[axis]) + double(rest[axis]); }
+    Eigen::Vector3d exact() const { return Eigen::Vector3d(at(0), at(1), at(2)); }
+};
+
 struct Camera {
-    Vector3f origin;
+    ExactPosition origin;
     Vector3f direction;
     Vector3f up;
     float fov;
@@ -18,7 +46,7 @@ struct Camera {
 
     Camera() : origin(Vector3f(0,0,0)), direction(Vector3f(0,0,0)), up(Vector3f(0,0,0)), fov(80), movementSpeed(10), rotationSpeed(10) {}
     
-    Camera(const Vector3f& pos, const Vector3f& viewdir, const Vector3f& up, float fov = 80,
+    Camera(const ExactPosition& pos, const Vector3f& viewdir, const Vector3f& up, float fov = 80,
            float moveSpeed = 1.0f, float rotSpeed = 0.5f) 
         : origin(pos), direction(viewdir.normalized()), up(up.normalized()), fov(fov), movementSpeed(moveSpeed), rotationSpeed(rotSpeed) {}
     
@@ -111,7 +139,7 @@ struct Camera {
         return fov * (M_PI / 180.0f);
     }
     
-    void lookAt(const Vector3f& target) {
+    void lookAt(const ExactPosition& target) {
         direction = (target - origin).normalized();
         
         Vector3f worldUp(0, 1, 0);
@@ -123,7 +151,7 @@ struct Camera {
         up = right.cross(direction).normalized();
     }
     
-    void setPosition(const Vector3f& pos) {
+    void setPosition(const ExactPosition& pos) {
         origin = pos;
     }
     

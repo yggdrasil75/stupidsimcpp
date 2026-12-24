@@ -97,6 +97,7 @@ uint32_t brickMatBankBits = 29;
 GpuBuffer brickPalette;
 GpuBuffer brickAabbs;
 GpuBuffer brickParamBuffer;
+GpuBuffer brickFrameBuffer;
 uint32_t brickCount = 0;
 
 std::vector<BrickRegion> brickRegions;
@@ -628,23 +629,36 @@ size_t buildBrickBlases(const std::vector<size_t>& indices) {
     return built;
 }
 
-///@brief Builds the TLAS: one instance per region, of the level brickRegionLevel holds for it
-void buildBrickTlas() {
+void uploadBrickFrames(const BrickGPUData& g) {
+    std::vector<GPUFrame> frames(g.regions.size() + 1);
+    for (size_t i = 0; i < frames.size(); ++i) {
+        const bool region = i < g.regions.size();
+        const ViewFrame& view = region ? g.regions[i].view : g.lights;
+        GPUFrame& f = frames[i];
+        for (int r = 0; r < 3; ++r) {
+            Eigen::Map<Eigen::Vector4f>(f.rows[r]) << view.turn.row(r).transpose(), view.at[r];
+        }
+        f.offset = region ? Vec3(worldMeters(g.regions[i].offset).cast<float>()) : Vec3::Zero();
+        f.turned = view.turn.isIdentity(0.0f) ? 0.0f : 1.0f;
+    }
+    uploadDeviceLocal(brickFrameBuffer, frames.data(), frames.size() * sizeof(GPUFrame), frames.size() * sizeof(GPUFrame),
+                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+}
+
+void buildBrickTlas(const BrickGPUData& g) {
     std::vector<VkAccelerationStructureInstanceKHR> instances;
     instances.reserve(brickRegions.size());
     for (size_t r = 0; r < brickRegions.size(); ++r) {
         const size_t index = r * BRICK_LEVELS + brickRegionLevel[r];
+        VkAccelerationStructureInstanceKHR& inst = instances.emplace_back(VkAccelerationStructureInstanceKHR{});
+        const ViewFrame& view = g.regions[r].view;
+        for (int row = 0; row < 3; ++row) Eigen::Map<Eigen::Vector4f>(inst.transform.matrix[row]) << view.turn.row(row).transpose(), view.at[row];
         if (!brickSlots[index].loaded) continue;
-        VkAccelerationStructureInstanceKHR inst{};
-        inst.transform = {1.0f, 0.0f, 0.0f, 0.0f,
-                          0.0f, 1.0f, 0.0f, 0.0f,
-                          0.0f, 0.0f, 1.0f, 0.0f};
         inst.instanceCustomIndex = uint32_t(brickSlots[index].bricks.at) & 0xFFFFFFu;
         inst.instanceShaderBindingTableRecordOffset = uint32_t(brickSlots[index].bricks.at) >> 24;
         inst.mask = 0xFF;
         inst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         inst.accelerationStructureReference = brickSlots[index].address;
-        instances.push_back(inst);
     }
     if (instances.empty()) return;
     uploadDeviceLocal(brickInstanceBuffer, instances.data(), instances.size() * sizeof(VkAccelerationStructureInstanceKHR),
@@ -695,15 +709,16 @@ void buildBrickTlas() {
     brickTlasDirty = false;
 }
 
-///@brief Most memory bricks may take without being told: three quarters of the GPU's own
-uint64_t automaticBrickBudget() {
+uint64_t gpuMemoryBytes() const {
     VkPhysicalDeviceMemoryProperties memory;
     vkGetPhysicalDeviceMemoryProperties(primaryDevice, &memory);
     uint64_t largest = 0;
     for (uint32_t i = 0; i < memory.memoryHeapCount; ++i)
         if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) largest = std::max<uint64_t>(largest, memory.memoryHeaps[i].size);
-    return largest / 4 * 3;
+    return largest;
 }
+
+uint64_t automaticBrickBudget() const { return gpuMemoryBytes() / 4 * 3; }
 
 ///@brief Chooses each region's level of detail, loads what that needs and unloads what is in the way
 ///@param minDistance Regions nearer than this draw in full while memory lasts
@@ -722,13 +737,8 @@ void selectBrickRegions(const BrickGPUData& g, const Vec3& camPos, float minDist
     std::vector<std::pair<float, uint32_t>> order;
     uint64_t planned = 0;
     for (size_t r = 0; r < brickRegions.size(); ++r) {
-        const BrickRegion& reg = brickRegions[r];
-        float d2 = 0.0f;
-        for (int k = 0; k < 3; ++k) {
-            const float v = camPos[k] < reg.lo[k] ? reg.lo[k] - camPos[k] : (camPos[k] > reg.hi[k] ? camPos[k] - reg.hi[k] : 0.0f);
-            d2 += v * v;
-        }
-        dist[r] = std::sqrt(d2);
+        const BrickRegion& reg = g.regions[r];
+        dist[r] = reg.box.exteriorDistance(reg.view.toLocal(camPos));
         for (uint32_t level = reg.streams() ? 1 : 0; level < BRICK_LEVELS; ++level) planned += brickSlots[r * BRICK_LEVELS + level].bytes;
         const bool finer = budgetBytes > 0 || !enabled || dist[r] <= minDistance || reg.brickSize >= dist[r] * pixelAngle;
         if (reg.streams() && finer) order.push_back({dist[r], uint32_t(r)});
@@ -785,7 +795,7 @@ void selectBrickRegions(const BrickGPUData& g, const Vec3& camPos, float minDist
             brickTlasDirty = true;
         }
     }
-    if (brickTlasDirty) buildBrickTlas();
+    if (brickTlasDirty) buildBrickTlas(g);
 }
 
 void writeFastDescriptors() {
@@ -793,7 +803,7 @@ void writeFastDescriptors() {
         {0, nodeBuffer}, {1, fastPointBuffer}, {2, outBuffer}, {3, uboBuffer}, {4, skyboxBuffer}, {5, lightBuffer},
         {6, &brickTlas}, {7, adaptiveBuffer}, {8, materialBuffer},
         {9, VkDescriptorImageInfo{vctSampler, vctSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
-        {10, vctParamBuf}, {14, brickPalette},
+        {10, vctParamBuf}, {14, brickPalette}, {19, brickFrameBuffer},
         {15, brickParamBuffer}, {16, guideBuffer},
         {17, fogBuffer ? fogBuffer.buffer : materialBuffer.buffer}   // fog volumes (the guide folds in their transmittance)
     });

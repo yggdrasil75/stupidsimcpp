@@ -387,12 +387,12 @@ inline size_t bindJoints(Grid::Octree<T>& octree, const CharacterRig& rig,
         auto near = octree.findInRadius(j.position, cuff + rig.geom.scale * 0.03f, -1);
         std::vector<std::shared_ptr<Grid::NodeData_<T>>> parentSide, childSide;
         for (auto& n : near) {
-            if (n->objectId == j.parentObjId) parentSide.push_back(n);
-            else if (n->objectId == j.childObjId) childSide.push_back(n);
+            if (n->objectId() == j.parentObjId) parentSide.push_back(n);
+            else if (n->objectId() == j.childObjId) childSide.push_back(n);
         }
         for (auto& a : parentSide)
         for (auto& b : childSide) {
-            float rest = (a->position - b->position).norm();
+            float rest = (a->position() - b->position()).norm();
             if (rest < 1e-5f || rest > cuff * 1.5f) continue;
             octree.addJointBond(a, b, rest, strength, jointStiffness);
             ++bondsMade;
@@ -477,7 +477,7 @@ inline size_t wireMusculature(Grid::Octree<T>& octree, const CharacterRig& rig,
         octree.collectNodesByObjectId(rig.muscleObjId, mv);
         for (auto& nd : mv) {
             if (!nd) continue;
-            int mid = nearestStrandMuscle(rig.geom, nd->position);
+            int mid = nearestStrandMuscle(rig.geom, nd->position());
             if (mid >= 0) nd->subObjectId = rig.muscleSubObjectId(mid);
         }
     }
@@ -509,7 +509,7 @@ inline size_t wireMusculature(Grid::Octree<T>& octree, const CharacterRig& rig,
                 std::shared_ptr<NodeT> best; float bd = 1e30f;
                 for (auto& n : v) {
                     if (!n) continue;
-                    float d = (n->position - p).squaredNorm();
+                    float d = (n->position() - p).squaredNorm();
                     if (d < bd) { bd = d; best = n; }
                 }
                 return best;

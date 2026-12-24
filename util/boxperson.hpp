@@ -1,8 +1,6 @@
-// boxperson.hpp - a simple voxel character made of boxes: head, torso, two arms, two legs
+// boxperson.hpp - a character that walks: steps up ledges, slides along walls and falls, and turns to face its way
 //
-// Geometry, walking and a walk cycle. Each frame the parts are posed (legs and arms swing about
-// the hips and shoulders) and rasterized onto the voxel lattice, ready for Octree::setMovingObject.
-// Physical interaction comes later, once the physics can drive it.
+// It is not drawn. Its body comes with the physics that can move one.
 //
 // The world is z-up. The body frame is x forward, y left, z up, with its origin between the feet.
 #pragma once
@@ -21,22 +19,9 @@ class BoxPerson {
 public:
     using Vec3 = Eigen::Vector3f;
 
-    ///@brief Colours of the parts
-    struct Palette {
-        Vec3 skin = Vec3(0.86f, 0.66f, 0.52f);
-        Vec3 hair = Vec3(0.20f, 0.13f, 0.08f);
-        Vec3 eyes = Vec3(0.05f, 0.05f, 0.07f);
-        Vec3 shirt = Vec3(0.18f, 0.42f, 0.70f);
-        Vec3 trousers = Vec3(0.22f, 0.22f, 0.28f);
-        Vec3 shoes = Vec3(0.30f, 0.18f, 0.10f);
-    };
-
     Vec3 position = Vec3::Zero();
     float yaw = 0.0f;
     float height = 1.8f;
-    float voxel = 0.05f;
-    bool drawHead = true;
-    Palette colors;
 
     float walkSpeed = 1.6f;
     float runSpeed = 4.0f;
@@ -61,7 +46,7 @@ public:
         for (int tries = 0; tries < 32; ++tries) {
             typename Grid::Octree<T>::RayHit hit;
             if (!octree.raycast(from, down, depth - travelled, hit, skip)) return false;
-            const int oid = hit.node ? hit.node->objectId : -1;
+            const int oid = hit.node ? hit.node->objectId() : -1;
             if (std::find(passThrough.begin(), passThrough.end(), oid) == passThrough.end()) {
                 out = hit.hitPoint.z();
                 return true;
@@ -74,7 +59,7 @@ public:
     }
 
     ///@brief Walks one frame: moves along wish, steps up ledges up to stepHeight, slides along
-    ///       what it cannot climb, falls when the ground drops away, and animates
+    ///       what it cannot climb, and falls when the ground drops away
     ///@param wish Horizontal direction to walk in, length 0..1 (0 = stand still)
     ///@param run Run instead of walk
     ///@param dt Frame time in seconds
@@ -119,7 +104,7 @@ public:
                 fallSpeed_ = 0.0f;
             }
         }
-        animate(moved.norm(), dir, dt);
+        face(dir, dt);
     }
 
     ///@brief Puts the character on the ground below (x, y)
@@ -131,20 +116,10 @@ public:
         fallSpeed_ = 0.0f;
     }
 
-    ///@brief Advances the walk cycle and the facing for a step already taken
-    ///@param moved Distance travelled this frame (horizontal)
+    ///@brief Turns to face the way it goes
     ///@param travel Direction of travel (horizontal; zero when standing)
     ///@param dt Frame time in seconds
-    void animate(float moved, const Vec3& travel, float dt) {
-        const float speed = dt > 0.0f ? moved / dt : 0.0f;
-        // swing grows with speed, and eases back to standing when it stops
-        const float target = std::clamp(speed / runSpeed, 0.0f, 1.0f);
-        const float ease = 1.0f - std::exp(-dt * 8.0f);
-        stride_ += (target - stride_) * ease;
-        // one full cycle (two steps) per stride length, about 0.8 of the height
-        phase_ = std::fmod(phase_ + moved / (0.8f * height) * 2.0f * float(M_PI), 2.0f * float(M_PI));
-        if (moved <= 1e-5f) phase_ *= (1.0f - ease);   // feet come together when standing
-
+    void face(const Vec3& travel, float dt) {
         if (travel.head<2>().squaredNorm() > 1e-8f) {
             const float want = std::atan2(travel.y(), travel.x());
             float d = std::remainder(want - yaw, 2.0f * float(M_PI));
@@ -153,14 +128,7 @@ public:
         }
     }
 
-    ///@brief Box around position that holds every pose (for Octree::setMovingObject)
-    void extent(Vec3& lo, Vec3& hi) const {
-        const float s = height / 1.8f;
-        lo = Vec3(-0.65f, -0.65f, -0.05f) * s;
-        hi = Vec3(0.65f, 0.65f, 1.85f) * s;
-    }
-
-    ///@brief Eye position, for a camera looking out of the head (draw it with drawHead off)
+    ///@brief Eye position, for a camera looking out of the head
     Vec3 eye() const {
         const float s = height / 1.8f;
         return position + Vec3(0, 0, 1.58f * s) + forward() * (0.06f * s);
@@ -171,95 +139,8 @@ public:
         return Vec3(std::cos(yaw), std::sin(yaw), 0.0f);
     }
 
-    ///@brief The posed character as voxels: cell centres on the voxel lattice
-    std::vector<Grid::ObjectVoxel> voxels() const {
-        std::vector<Grid::ObjectVoxel> out;
-        out.reserve(1500);
-        const float s = height / 1.8f;   // proportions are for a 1.8 m person
-        const float legSwing = (0.25f + 0.45f * stride_) * std::sin(phase_) * std::min(1.0f, stride_ * 6.0f);
-        const float armSwing = -0.8f * legSwing;
-
-        // legs hang from the hips, arms from the shoulders; torso and head are fixed
-        const float hip = 0.84f * s;
-        addPart(out, Part::LEG, Vec3(0, 0.10f * s, hip), Vec3(0.07f, 0.07f, 0.42f) * s, legSwing);
-        addPart(out, Part::LEG, Vec3(0, -0.10f * s, hip), Vec3(0.07f, 0.07f, 0.42f) * s, -legSwing);
-        addPart(out, Part::TORSO, Vec3(0, 0, hip), Vec3(0.11f, 0.20f, 0.28f) * s, 0.0f);
-        const float shoulder = 1.36f * s;
-        addPart(out, Part::ARM, Vec3(0, 0.255f * s, shoulder), Vec3(0.055f, 0.055f, 0.31f) * s, armSwing);
-        addPart(out, Part::ARM, Vec3(0, -0.255f * s, shoulder), Vec3(0.055f, 0.055f, 0.31f) * s, -armSwing);
-        if (drawHead) addPart(out, Part::HEAD, Vec3(0, 0, 1.43f * s), Vec3(0.12f, 0.11f, 0.13f) * s, 0.0f);
-        return out;
-    }
-
 private:
-    enum class Part { LEG, TORSO, ARM, HEAD };
-
-    float phase_ = 0.0f;
-    float stride_ = 0.0f;
     float fallSpeed_ = 0.0f;
-
-    ///@brief Colour of a part at a point given in the part's frame (x forward, z up, origin at
-    ///       the box centre)
-    Vec3 colorAt(Part part, const Vec3& local, const Vec3& half) const {
-        const float fromBottom = local.z() + half.z();
-        const float fromTop = half.z() - local.z();
-        switch (part) {
-            case Part::LEG:
-                return fromBottom < 0.12f * height / 1.8f ? colors.shoes : colors.trousers;
-            case Part::ARM:
-                return fromBottom < 0.11f * height / 1.8f ? colors.skin : colors.shirt;
-            case Part::TORSO:
-                return colors.shirt;
-            case Part::HEAD: {
-                if (fromTop < 0.055f * height / 1.8f) return colors.hair;
-                const bool front = local.x() > half.x() - voxel;
-                const bool eyeRow = std::abs(local.z() - 0.02f * height / 1.8f) < 0.5f * voxel;
-                const bool eyeCol = std::abs(std::abs(local.y()) - 0.05f * height / 1.8f) < 0.5f * voxel;
-                if (front && eyeRow && eyeCol) return colors.eyes;
-                const bool back = local.x() < -half.x() + voxel;
-                if (back && fromTop < 0.12f * height / 1.8f) return colors.hair;
-                return colors.skin;
-            }
-        }
-        return colors.skin;
-    }
-
-    ///@brief Rasterizes one box onto the lattice
-    ///@param pivot Joint in the body frame: the box hangs below it (legs, arms) or stands on it
-    ///             (torso, head)
-    ///@param half Half extents of the box
-    ///@param swing Rotation about the body's left axis, positive swinging the part forward
-    void addPart(std::vector<Grid::ObjectVoxel>& out, Part part, const Vec3& pivot, const Vec3& half, float swing) const {
-        const bool hangs = part == Part::LEG || part == Part::ARM;
-        // body frame -> world: yaw about z, then translate to the feet
-        const Eigen::Matrix3f body = Eigen::AngleAxisf(yaw, Vec3::UnitZ()).toRotationMatrix();
-        // swing about the body's y (left) axis: positive moves a hanging part's end forward
-        const Eigen::Matrix3f swingRot = Eigen::AngleAxisf(-swing, Vec3::UnitY()).toRotationMatrix();
-        const Eigen::Matrix3f rot = body * swingRot;
-        const Vec3 centreFromPivot = Vec3(0, 0, hangs ? -half.z() : half.z());
-        const Vec3 centre = position + body * pivot + rot * centreFromPivot;
-
-        Vec3 lo = Vec3::Constant(1e30f), hi = Vec3::Constant(-1e30f);
-        for (int c = 0; c < 8; ++c) {
-            const Vec3 corner((c & 1 ? 1.0f : -1.0f) * half.x(), (c & 2 ? 1.0f : -1.0f) * half.y(), (c & 4 ? 1.0f : -1.0f) * half.z());
-            const Vec3 p = centre + rot * corner;
-            lo = lo.cwiseMin(p);
-            hi = hi.cwiseMax(p);
-        }
-        const Eigen::Matrix3f toLocal = rot.transpose();
-        const Eigen::Vector3i k0 = (lo / voxel).array().floor().cast<int>();
-        const Eigen::Vector3i k1 = (hi / voxel).array().floor().cast<int>();
-        for (int z = k0.z(); z <= k1.z(); ++z) {
-            for (int y = k0.y(); y <= k1.y(); ++y) {
-                for (int x = k0.x(); x <= k1.x(); ++x) {
-                    const Vec3 cell = (Eigen::Vector3i(x, y, z).cast<float>() + Vec3::Constant(0.5f)) * voxel;
-                    const Vec3 local = toLocal * (cell - centre);
-                    if (std::abs(local.x()) > half.x() || std::abs(local.y()) > half.y() || std::abs(local.z()) > half.z()) continue;
-                    out.push_back(Grid::ObjectVoxel{cell, colorAt(part, local, half)});
-                }
-            }
-        }
-    }
 };
 
 }  // namespace Character

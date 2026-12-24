@@ -356,15 +356,13 @@ public:
     }
 
     void setOriginColor(const NodeType& pt, const v3& color) {
-        grid.setColor(pt->position, color);
+        grid.setColor(pt->position(), color);
     }
 
     void changeNodeObject(const v3& pos, int newObjectId) {
         auto pt = grid.find(pos, -2, config.voxelSize * 0.5f);
-        if (pt && pt->objectId != newObjectId) {
-            
-            auto newObj = grid.getOrCreateObject(newObjectId);
-            pt->objectId = newObjectId;
+        if (pt && pt->objectId() != newObjectId) {
+            grid.setObjectId(pos, newObjectId, config.voxelSize * 0.5f);
         }
     }
 
@@ -531,7 +529,7 @@ public:
                     auto sNode = grid.find(config.surfaceNodes[seedIndex], -2, config.voxelSize * 0.5f);
                     if (sNode) {
                         changeNodeObject(config.surfaceNodes[seedIndex], i);
-                        plates[i].plateEulerPolep = sNode->position;
+                        plates[i].plateEulerPolep = sNode->position();
                     }
 
                     float colorVal = static_cast<float>(seedid) / config.surfaceNodes.size();
@@ -559,7 +557,7 @@ public:
                 auto sNode = grid.find(config.surfaceNodes[seedIndex], -2, config.voxelSize * 0.5f);
                 if (sNode) {
                     changeNodeObject(config.surfaceNodes[seedIndex], i);
-                    plates[i].plateEulerPolep = sNode->position;
+                    plates[i].plateEulerPolep = sNode->position();
                 }
 
                 float colorVal = static_cast<float>(seedIndex) / config.surfaceNodes.size();
@@ -644,7 +642,7 @@ public:
                 std::cout << "gpr couldnt find" << std::endl;
                 continue;
             }
-            int pID = node->objectId;
+            int pID = node->objectId();
             if (pID == UNASSIGNED_PLATE) {
                 unassignedCount++;
             } else {
@@ -653,7 +651,7 @@ public:
                     int nIdx = node->data.nearNeighbors[n].index;
                     if (nIdx == -1) break;
                     auto nNode = grid.find(config.surfaceNodes[nIdx], -2, config.voxelSize * 0.5f);
-                    if (nNode && nNode->objectId == UNASSIGNED_PLATE) {
+                    if (nNode && nNode->objectId() == UNASSIGNED_PLATE) {
                         frontiers[pID].push_back(nIdx);
                     }
                 }
@@ -696,7 +694,7 @@ public:
                 frontiers[selPlate].pop_back();
 
                 auto candNode = grid.find(config.surfaceNodes[candIdx], -2, config.voxelSize * 0.5f);
-                if (candNode && candNode->objectId == UNASSIGNED_PLATE) {
+                if (candNode && candNode->objectId() == UNASSIGNED_PLATE) {
                     changeNodeObject(config.surfaceNodes[candIdx], selPlate);
                     
                     plates[selPlate].assignedNodes.push_back(candIdx);
@@ -707,7 +705,7 @@ public:
                         int nIdx = candNode->data.nearNeighbors[n].index;
                         if (nIdx == -1) break;
                         auto nNode = grid.find(config.surfaceNodes[nIdx], -2, config.voxelSize * 0.5f);
-                        if (nNode && nNode->objectId == UNASSIGNED_PLATE) {
+                        if (nNode && nNode->objectId() == UNASSIGNED_PLATE) {
                             frontiers[selPlate].push_back(nIdx);
                         }
                     }
@@ -734,7 +732,7 @@ public:
         int unassignedCount = 0;
         for (const auto& pos : config.surfaceNodes) {
             auto node = grid.find(pos, -2, config.voxelSize * 0.5f);
-            if (node && node->objectId == UNASSIGNED_PLATE) unassignedCount++;
+            if (node && node->objectId() == UNASSIGNED_PLATE) unassignedCount++;
         }
 
         while (unassignedCount > 0) {
@@ -745,8 +743,8 @@ public:
                 auto node = grid.find(config.surfaceNodes[i], -2, config.voxelSize * 0.5f);
                 if (!node) continue;
                 
-                if (node->objectId != UNASSIGNED_PLATE) {
-                    nextState[i] = node->objectId;
+                if (node->objectId() != UNASSIGNED_PLATE) {
+                    nextState[i] = node->objectId();
                 } else {
                     std::unordered_map<int, int> counts;
                     int bestPlate = -1;
@@ -758,7 +756,7 @@ public:
                         auto nNode = grid.find(config.surfaceNodes[nIdx], -2, config.voxelSize * 0.5f);
                         if (!nNode) continue;
                         
-                        int pID = nNode->objectId;
+                        int pID = nNode->objectId();
                         if (pID != UNASSIGNED_PLATE) {
                             counts[pID]++;
                             if (counts[pID] > maxCount || (counts[pID] == maxCount && (rng() % 2 == 0))) {
@@ -776,7 +774,7 @@ public:
             
             for (int i = 0; i < config.surfaceNodes.size(); i++) {
                 auto node = grid.find(config.surfaceNodes[i], -2, config.voxelSize * 0.5f);
-                if (node && node->objectId == UNASSIGNED_PLATE && nextState[i] != -1) {
+                if (node && node->objectId() == UNASSIGNED_PLATE && nextState[i] != -1) {
                     changeNodeObject(config.surfaceNodes[i], nextState[i]);
                     plates[nextState[i]].assignedNodes.push_back(i);
                     unassignedCount--;
@@ -786,7 +784,7 @@ public:
             if (assignedThisRound == 0 && unassignedCount > 0) {
                 for (int i = 0; i < config.surfaceNodes.size(); i++) {
                     auto node = grid.find(config.surfaceNodes[i], -2, config.voxelSize * 0.5f);
-                    if (node && node->objectId == UNASSIGNED_PLATE) {
+                    if (node && node->objectId() == UNASSIGNED_PLATE) {
                         int closestPlate = 0;
                         float minDist = std::numeric_limits<float>::max();
                         for (int p = 0; p < config.numPlates; p++) {
@@ -819,16 +817,16 @@ public:
                 if (!node) continue;
                 
                 std::unordered_map<int, int> counts;
-                counts[node->objectId]++;
+                counts[node->objectId()]++;
                 
                 for (int n = 0; n < 8; n++) {
                     int nIdx = node->data.nearNeighbors[n].index;
                     if (nIdx == -1) break;
                     auto nNode = grid.find(config.surfaceNodes[nIdx], -2, config.voxelSize * 0.5f);
-                    if (nNode) counts[nNode->objectId]++;
+                    if (nNode) counts[nNode->objectId()]++;
                 }
                 
-                int bestPlate = node->objectId;
+                int bestPlate = node->objectId();
                 int maxCount = 0;
                 for (auto& pair : counts) {
                     if (pair.second > maxCount) {
@@ -841,7 +839,7 @@ public:
             
             for (int i = 0; i < config.surfaceNodes.size(); i++) {
                 auto node = grid.find(config.surfaceNodes[i], -2, config.voxelSize * 0.5f);
-                if (node && nextPlateID[i] != -1 && nextPlateID[i] != UNASSIGNED_PLATE && node->objectId != nextPlateID[i]) {
+                if (node && nextPlateID[i] != -1 && nextPlateID[i] != UNASSIGNED_PLATE && node->objectId() != nextPlateID[i]) {
                     changeNodeObject(config.surfaceNodes[i], nextPlateID[i]);
                 }
             }
@@ -852,8 +850,8 @@ public:
         }
         for (int i = 0; i < config.surfaceNodes.size(); i++) {
             auto node = grid.find(config.surfaceNodes[i], -2, config.voxelSize * 0.5f);
-            if (node && node->objectId != UNASSIGNED_PLATE) {
-                plates[node->objectId].assignedNodes.push_back(i);
+            if (node && node->objectId() != UNASSIGNED_PLATE) {
+                plates[node->objectId()].assignedNodes.push_back(i);
             }
         }
     }
@@ -911,7 +909,7 @@ public:
                         }
                         auto bestNode = grid.find(config.surfaceNodes[bestNodeIdx], -2, config.voxelSize * 0.5f);
                         if (bestNode) {
-                            plates[i].plateEulerPolep = bestNode->position;
+                            plates[i].plateEulerPolep = bestNode->position();
                         }
                     }
                 }
@@ -986,7 +984,7 @@ public:
                 if (!node) continue;
                 Particle p = node->data;
 
-                int myPlate = node->objectId;
+                int myPlate = node->objectId();
                 if (myPlate == UNASSIGNED_PLATE) continue;
                 
                 Eigen::Vector3f myPos = p.altPos->originalPos.normalized();
@@ -1003,7 +1001,7 @@ public:
                     auto nNode = grid.find(config.surfaceNodes[nIdx], -2, config.voxelSize * 0.5f);
                     if (!nNode) continue;
 
-                    int nPlate = nNode->objectId;
+                    int nPlate = nNode->objectId();
                     if (nPlate != UNASSIGNED_PLATE && myPlate != nPlate) {
                         boundaryCount++;
                         Eigen::Vector3f nPos = nNode->data.altPos->originalPos.normalized();
@@ -1256,13 +1254,13 @@ public:
                     int newPtObjectId = -1;
                     v3 newPtColor(1,1,1);
                     if (w1 > w2 && w1 > w3) {
-                        newPtObjectId = pt1->objectId;
+                        newPtObjectId = pt1->objectId();
                         newPtColor = getOriginColor(pt1);
                     } else if (w2 > w3) {
-                        newPtObjectId = pt2->objectId;
+                        newPtObjectId = pt2->objectId();
                         newPtColor = getOriginColor(pt2);
                     } else {
-                        newPtObjectId = pt3->objectId;
+                        newPtObjectId = pt3->objectId();
                         newPtColor = getOriginColor(pt3);
                     }
 
@@ -1446,9 +1444,9 @@ public:
         for (auto& n : affected) {
             if (!n->isActive()) continue;
             
-            float dist = (n->position - impactCenter).norm();
+            float dist = (n->position() - impactCenter).norm();
             if (dist < astRadius) {
-                toRemove.push_back(n->position);
+                toRemove.push_back(n->position());
             } else {
                 Particle p = n->data;
                 float falloff = 1.0f - ((dist - astRadius) / (affectRadius - astRadius));
@@ -1463,10 +1461,10 @@ public:
                 setOriginColor(n, newCol);
                 
                 // Push nodes out slightly to form a crater rim
-                v3 pushDir = (n->position - impactCenter).normalized();
-                p.currentPos = n->position + pushDir * (falloff * config.voxelSize * 2.0f);
+                v3 pushDir = (n->position() - impactCenter).normalized();
+                p.currentPos = n->position() + pushDir * (falloff * config.voxelSize * 2.0f);
                 
-                toUpdate.push_back({n->position, p, newCol});
+                toUpdate.push_back({n->position(), p, newCol});
             }
         }
         
@@ -1499,9 +1497,9 @@ public:
             
             for (auto& n : affected) {
                 if (!n->isActive()) continue;
-                float dist = (n->position - currentPos).norm();
+                float dist = (n->position() - currentPos).norm();
                 if (dist < currentRadius) {
-                    toRemove.push_back(n->position);
+                    toRemove.push_back(n->position());
                 } else {
                     Particle p = n->data;
                     float falloff = 1.0f - ((dist - currentRadius) / (affectRadius - currentRadius));
@@ -1514,7 +1512,7 @@ public:
                     v3 newCol = (origCol * (1.0f - falloff) + burnCol * falloff);
                     setOriginColor(n, newCol);
                     
-                    toUpdate.push_back({n->position, p, newCol});
+                    toUpdate.push_back({n->position(), p, newCol});
                 }
             }
             
@@ -1549,9 +1547,9 @@ public:
             
             for (auto& n : affected) {
                 if (!n->isActive()) continue;
-                float dist = (n->position - fragPos).norm();
+                float dist = (n->position() - fragPos).norm();
                 if (dist < fragRadius) {
-                    toRemove.push_back(n->position);
+                    toRemove.push_back(n->position());
                 } else {
                     Particle p = n->data;
                     float falloff = 1.0f - ((dist - fragRadius) / (fragRadius * 0.5f));
@@ -1563,7 +1561,7 @@ public:
                     v3 newCol = (origCol * (1.0f - falloff) + dustCol * falloff);
                     setOriginColor(n, newCol);
                     
-                    toUpdate.push_back({n->position, p, newCol});
+                    toUpdate.push_back({n->position(), p, newCol});
                 }
             }
             
@@ -1599,10 +1597,10 @@ public:
             
             for(auto& n : possibleNodes) {
                 if(!n->isActive()) continue;
-                float d = (n->position - config.center).norm();
+                float d = (n->position() - config.center).norm();
                 if(d > maxDist) {
                     maxDist = d;
-                    actualPos = n->position;
+                    actualPos = n->position();
                     found = true;
                 }
             }
@@ -1638,28 +1636,28 @@ public:
         std::vector<std::pair<std::shared_ptr<Grid::Octree<Particle>::NodeData>, v3>> smoothMoves;
         
         for (auto& n : allNodes) {
-            if (!n->isActive() || n->objectId == config.numPlates) continue;
+            if (!n->isActive() || n->objectId() == config.numPlates) continue;
             
-            auto neighbors = grid.findInRadius(n->position, config.voxelSize * 1.5f);
+            auto neighbors = grid.findInRadius(n->position(), config.voxelSize * 1.5f);
             if (neighbors.size() > 20) continue;
             
             v3 avgPos = v3::Zero();
             int count = 0;
             for (auto& neighbor : neighbors) {
-                if (neighbor->isActive() && neighbor->objectId != config.numPlates) {
-                    avgPos += neighbor->position;
+                if (neighbor->isActive() && neighbor->objectId() != config.numPlates) {
+                    avgPos += neighbor->position();
                     count++;
                 }
             }
             if (count > 0) {
                 avgPos /= static_cast<float>(count);
-                v3 newP = n->position * 0.5f + avgPos * 0.5f;
+                v3 newP = n->position() * 0.5f + avgPos * 0.5f;
                 smoothMoves.push_back({n, newP});
             }
         }
         
         for (auto& m : smoothMoves) {
-            v3 oldP = m.first->position;
+            v3 oldP = m.first->position();
             m.first->data.currentPos = m.second;
             grid.move(oldP, m.second);
         }

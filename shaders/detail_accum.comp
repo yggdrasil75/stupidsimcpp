@@ -18,7 +18,7 @@ layout(push_constant) uniform Push {
     float maxCount;
 } pc;
 
-const int GUIDE_STRIDE = 8;
+const int GUIDE_STRIDE = 9;
 const int HIST_STRIDE = 7;
 const float DECAY = 0.92;
 

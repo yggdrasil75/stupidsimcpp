@@ -116,8 +116,8 @@ void vctInit() {
 
     // brick voxelizer: 0 bricks, 1 mat words, 2 occupancy, 3 palette, 4 materials,
     // 5 volume image, 6 VCT params, 7 brick params, 8 brick index list, 9 sums,
-    // 10 object headers
-    vctBrickVoxLayout = makeComputeLayout(11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    // 10 object headers, 11 frames
+    vctBrickVoxLayout = makeComputeLayout(12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                           {{5, IMAGE}, {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                                            {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}, sizeof(VCTVoxelizePush), true, {0, 1, 2, 10});
 
@@ -178,7 +178,7 @@ void vctUploadBrickList(uint32_t slot, const std::vector<uint32_t>& list) {
 ///@param dirtyBricks Bricks changed since the last update, when not rebuilt
 void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
                           const BrickGPUData& bricks, bool bricksRebuilt, const std::vector<uint32_t>& dirtyBricks,
-                          const std::vector<GPUAabb>& vacated) {
+                          const std::vector<Eigen::AlignedBox3f>& vacated) {
     if (!vctReady) return;
     if (!vctBrickVoxPipe || !vctBrickVoxLayout.sets[0] || !vctResolvePipe || brickCount == 0) enabled = false;
 
@@ -204,13 +204,10 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
 
     if (boundsChanged || bricksRebuilt) {
         vctPending.list.clear();
-        const Vec3 vmax = vmin + vext;
+        const Eigen::AlignedBox3f volume(vmin, vmin + vext);
         for (uint32_t i = 0; i < brickCount; ++i) {
             if (brickFarLevelOf(bricks.bricks[i]) != 0) continue;
-            const GPUAabb& a = bricks.aabbs[i];
-            if (a.maxX < vmin.x() || a.maxY < vmin.y() || a.maxZ < vmin.z() ||
-                a.minX > vmax.x() || a.minY > vmax.y() || a.minZ > vmax.z()) continue;
-            vctPending.list.push_back(i);
+            if (volume.intersects(brickViewBox(bricks, i))) vctPending.list.push_back(i);
         }
         vctPending.active = true;
         vctPending.full = true;
@@ -224,16 +221,14 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
     // the boundary is re-evaluated on both sides
     Eigen::Vector3i rmin = Eigen::Vector3i::Constant(int(VCT_RES));
     Eigen::Vector3i rmax = Eigen::Vector3i::Constant(-1);
-    const Vec3 vmax = vmin + vext;
-    std::vector<GPUAabb> boxes;
+    const Eigen::AlignedBox3f volume(vmin, vmin + vext);
+    std::vector<Eigen::AlignedBox3f> boxes = vacated;
     boxes.reserve(dirtyBricks.size() + vacated.size());
-    for (uint32_t i : dirtyBricks) boxes.push_back(bricks.aabbs[i]);
-    boxes.insert(boxes.end(), vacated.begin(), vacated.end());
-    for (const GPUAabb& a : boxes) {
-        if (a.maxX < vmin.x() || a.maxY < vmin.y() || a.maxZ < vmin.z() ||
-            a.minX > vmax.x() || a.minY > vmax.y() || a.minZ > vmax.z()) continue;
+    for (uint32_t i : dirtyBricks) boxes.push_back(brickViewBox(bricks, i));
+    for (const Eigen::AlignedBox3f& box : boxes) {
+        if (!volume.intersects(box)) continue;
         Eigen::Vector3i cmin, cmax;
-        vctCellRange(Vec3(a.minX, a.minY, a.minZ), Vec3(a.maxX, a.maxY, a.maxZ), cmin, cmax);
+        vctCellRange(box.min(), box.max(), cmin, cmax);
         rmin = rmin.cwiseMin(cmin);
         rmax = rmax.cwiseMax(cmax);
     }
@@ -246,9 +241,9 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
     touching.reserve(dirtyBricks.size() * 4);
     for (uint32_t i = 0; i < brickCount; ++i) {
         if (brickFarLevelOf(bricks.bricks[i]) != 0) continue;
-        const GPUAabb& a = bricks.aabbs[i];
+        const Eigen::AlignedBox3f box = brickViewBox(bricks, i);
         Eigen::Vector3i cmin, cmax;
-        vctCellRange(Vec3(a.minX, a.minY, a.minZ), Vec3(a.maxX, a.maxY, a.maxZ), cmin, cmax);
+        vctCellRange(box.min(), box.max(), cmin, cmax);
         if ((cmax.array() < rmin.array()).any() || (cmin.array() > rmax.array()).any()) continue;
         touching.push_back(i);
     }
@@ -261,7 +256,7 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
 void vctWriteBrickVoxDescriptors(uint32_t slot) {
     writeSet(vctBrickVoxLayout, frameSet(vctBrickVoxLayout), {
         {3, brickPalette}, {4, materialBuffer},
-        {7, brickParamBuffer}, {8, vctBrickListBuf[slot]}
+        {7, brickParamBuffer}, {8, vctBrickListBuf[slot]}, {11, brickFrameBuffer}
     });
 }
 

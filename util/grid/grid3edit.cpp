@@ -9,7 +9,7 @@ static const std::array<Vec3, 6> kFaceDirs = {
 };
 
 template<typename T>
-void Octree<T>::pixelToRay(const Camera& cam, int px, int py, int width, int height, Vec3& outOrigin, Vec3& outDir) const {
+void Octree<T>::pixelToRay(const Camera& cam, int px, int py, int width, int height, ExactPosition& outOrigin, Vec3& outDir) const {
     const float aspect = static_cast<float>(width) / height;
     const float tanHalfFov = std::tan(cam.fovRad() * 0.5f);
     const float tanfovx = tanHalfFov * aspect;
@@ -24,7 +24,8 @@ void Octree<T>::pixelToRay(const Camera& cam, int px, int py, int width, int hei
 
 template<typename T>
 bool Octree<T>::raycastFromCamera(const Camera& cam, int px, int py, int width, int height, RayHit& hit, float maxDist) {
-    Vec3 origin, dir;
+    ExactPosition origin;
+    Vec3 dir;
     pixelToRay(cam, px, py, width, height, origin, dir);
     return raycast(origin, dir, maxDist, hit);
 }
@@ -34,13 +35,12 @@ bool Octree<T>::addVoxelAtPixel(const Camera& cam, int px, int py, int width, in
     RayHit hit;
     if (!raycastFromCamera(cam, px, py, width, height, hit)) return false;
     auto& src = hit.node;
-    int targetObj = (objectId == -2) ? src->objectId : objectId;
-    Vec3 newPos = src->position + hit.normal * src->size;
+    int targetObj = (objectId == -2) ? src->objectId() : objectId;
+    const ExactPosition newPos = src->position() + hit.normal * src->size;
     if (find(newPos, targetObj, src->size * 0.25f)) return false;
 
     RenderMaterial rmat = getRenderMaterial(src->renderMatIdx);
-    PhysicsMaterial_ pmat;
-    if (auto obj = getObject(src->objectId)) pmat = obj->getPhysicsMaterial(src->physMatIdx);
+    const PhysicsMaterial_ pmat = src->object->getPhysicsMaterial(src->physMatIdx);
     float transmission = 1.0f - src->color().w();
     return insertMaterial(T{}, newPos, true, color, src->size, true, targetObj, rmat, transmission, pmat.type, pmat.mass);
 }
@@ -49,7 +49,7 @@ template<typename T>
 bool Octree<T>::removeVoxelAtPixel(const Camera& cam, int px, int py, int width, int height) {
     RayHit hit;
     if (!raycastFromCamera(cam, px, py, width, height, hit)) return false;
-    return remove(hit.node->position, hit.node->size * 0.25f);
+    return remove(hit.node->position(), hit.node->size * 0.25f);
 }
 
 template<typename T>
@@ -79,7 +79,7 @@ bool Octree<T>::bevelObject(int objectId, int layers) {
         for (auto& n : nodes) {
             int exposed = 0;
             for (const auto& d : kFaceDirs) {
-                auto nb = find(n->position + d * n->size, objectId, n->size * 0.25f);
+                auto nb = find(n->position() + n->object->fromOrigin(d * n->size), objectId, n->size * 0.25f);
                 if (!nb || !nb->isActive()) exposed++;
             }
             if (exposed >= 2) {
@@ -88,9 +88,7 @@ bool Octree<T>::bevelObject(int objectId, int layers) {
             }
         }
         if (toRemoveVec.empty()) break;
-        BoundingBox b = getNodesBounds(toRemoveVec);
-        int depth = 0;
-        uint32_t start = getHighestCommonNode(b, root_, 0, depth);
+        const uint32_t start = getHighestCommonNode(getNodesBounds(toRemoveVec));
         size -= removeSpecificNodesBatchRecursive(start, toRemove);
         any = true;
     }
@@ -112,7 +110,7 @@ bool Octree<T>::filletObject(int objectId, int layers) {
         collectNodesByObjectId(objectId, nodes);
         if (nodes.empty()) break;
 
-        std::vector<Vec3> toAdd;
+        std::vector<ExactPosition> toAdd;
         float step = nodes[0]->size;
         rmat = getRenderMaterial(nodes[0]->renderMatIdx);
         pmat = obj->getPhysicsMaterial(nodes[0]->physMatIdx);
@@ -121,11 +119,11 @@ bool Octree<T>::filletObject(int objectId, int layers) {
 
         for (auto& n : nodes) {
             for (const auto& d : kFaceDirs) {
-                Vec3 cand = n->position + d * step;
+                const ExactPosition cand = n->position() + n->object->fromOrigin(d * step);
                 if (find(cand, objectId, step * 0.25f)) continue;
                 int solid = 0;
                 for (const auto& e : kFaceDirs) {
-                    auto nb = find(cand + e * step, objectId, step * 0.25f);
+                    auto nb = find(cand + n->object->fromOrigin(e * step), objectId, step * 0.25f);
                     if (nb && nb->isActive()) solid++;
                 }
                 if (solid >= 3) toAdd.push_back(cand);
@@ -148,7 +146,7 @@ bool Octree<T>::extrudeFace(const Camera& cam, int px, int py, int width, int he
     RayHit hit;
     if (!raycastFromCamera(cam, px, py, width, height, hit)) return false;
     auto& src = hit.node;
-    int objectId = src->objectId;
+    int objectId = src->objectId();
     float step = src->size;
     RenderMaterial rmat = getRenderMaterial(src->renderMatIdx);
     PhysicsMaterial_ pmat;
@@ -158,7 +156,7 @@ bool Octree<T>::extrudeFace(const Camera& cam, int px, int py, int width, int he
 
     bool any = false;
     for (int l = 1; l <= layers; ++l) {
-        Vec3 p = src->position + hit.normal * (step * l);
+        const ExactPosition p = src->position() + hit.normal * (step * l);
         if (find(p, objectId, step * 0.25f)) continue;
         if (insertMaterial(T{}, p, true, color, step, true, objectId, rmat, transmission, pmat.type, pmat.mass,
                            4000.0f, 60.0f, 0.4f, src->colorBits()))
@@ -171,24 +169,22 @@ template<typename T>
 bool Octree<T>::flattenSurface(const Camera& cam, int px, int py, int width, int height, float radius) {
     RayHit hit;
     if (!raycastFromCamera(cam, px, py, width, height, hit)) return false;
-    Vec3 planePoint = hit.node->position;
+    const ExactPosition planePoint = hit.node->position();
     Vec3 normal = hit.normal.normalized();
 
-    auto nodes = findInRadius(hit.node->position, radius, hit.node->objectId);
+    auto nodes = findInRadius(hit.node->position(), radius, hit.node->objectId());
     if (nodes.empty()) return false;
 
     std::unordered_set<std::shared_ptr<NodeData>> toRemove;
     std::vector<std::shared_ptr<NodeData>> toRemoveVec;
     for (auto& n : nodes) {
-        if (normal.dot(n->position - planePoint) > n->size * 0.5f) {
+        if (normal.dot(n->position() - planePoint) > n->size * 0.5f) {
             toRemove.insert(n);
             toRemoveVec.push_back(n);
         }
     }
     if (toRemoveVec.empty()) return false;
-    BoundingBox b = getNodesBounds(toRemoveVec);
-    int depth = 0;
-    uint32_t start = getHighestCommonNode(b, root_, 0, depth);
+    const uint32_t start = getHighestCommonNode(getNodesBounds(toRemoveVec));
     size -= removeSpecificNodesBatchRecursive(start, toRemove);
     return true;
 }

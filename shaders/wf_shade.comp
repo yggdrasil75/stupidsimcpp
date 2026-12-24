@@ -81,7 +81,7 @@ void main() {
         if (entering == 1) {
             float tIn2, tOut2;
             vec3 n2, p2;
-            rayCubeIntersect(hitPoint + dir * DIST_EPSILON, dir, invD, hitData, tIn2, n2, p2, tOut2);
+            rayCubeIntersect(hitPoint + dir * smallStep(hitPoint, hitData.size), dir, invD, hitData, tIn2, n2, p2, tOut2);
             walked += tIn2;
             exitPoint = p2;
             exitNormal = n2;
@@ -93,12 +93,13 @@ void main() {
             uint nb = cur.brick;
             GPUBrick solid = BRICK(nb);
             if (brickSolidPalette(solid) != 0u) {
-                walked += crossUniformBrick(solid, nb, dir, invD, exitPoint, exitNormal, cur);
+                walked += crossUniformBrick(solid, nb, dir, exitPoint, exitNormal, cur);
                 continue;
             }
             float tIn2, tOut2;
             vec3 n2, p2;
-            rayCubeIntersect(exitPoint + dir * DIST_EPSILON, dir, invD, brickPoint(cur), tIn2, n2, p2, tOut2);
+            GPURenderData voxel = brickPoint(cur);
+            rayCubeIntersect(exitPoint + dir * smallStep(exitPoint, voxel.size), dir, invD, voxel, tIn2, n2, p2, tOut2);
             walked += tIn2;
             exitPoint = p2;
             exitNormal = n2;
@@ -114,19 +115,23 @@ void main() {
         offsetNorm = -normal;
     }
 
+    float gap = smallStep(hitPoint, hitData.size);
     uint surfacePal = brickIdPalette(hitId);
-    vec3 surfaceColor = blendedColor(hitId.brick, surfacePal, hitPoint);
+    vec3 localPoint = toLocal(hitData.frame, hitPoint);
+    vec3 surfaceColor = blendedColor(hitId.brick, surfacePal, localPoint);
     if (bounce == 0 && transp == 0) {
         float pixel = 2.0 * cam.tanfovy / float(max(cam.guideHeight, cam.height)) * distance(hitPoint, cam.origin);
-        surfaceColor *= colorNoise(hitId.brick, surfacePal, hitPoint, pixel);
+        surfaceColor *= colorNoise(hitId.brick, surfacePal, localPoint, pixel);
     }
     vec4 albedo = vec4(srgbToLinear(surfaceColor), unpackRGBA8(hitData.color).a);
     if (entering == 1 && BRICK_INFO(hitId.brick).detailOffset != BRICK_NO_DETAIL) {
         ivec3 cell;
         int level;
         brickIdCell(hitId, cell, level);
-        offsetNorm = smoothNormal(hitId.brick, cell, level, normal, dir);
-        if (offsetNorm != normal) hitPoint += offsetNorm * hitData.size * SMOOTH_LIFT;
+        vec3 face = turnToLocal(hitData.frame, normal);
+        vec3 smoothed = smoothNormal(hitId.brick, cell, level, face, turnToLocal(hitData.frame, dir));
+        offsetNorm = smoothed == face ? normal : turnToView(hitData.frame, smoothed);
+        if (smoothed != face) hitPoint += offsetNorm * hitData.size * SMOOTH_LIFT;
     }
 
     bool continuePath = true;
@@ -276,7 +281,7 @@ void main() {
                        && !probeVertex;
 
         if (neeDone) {
-            vec3 shadowOrigin = hitPoint + offsetNorm * DIST_EPSILON;
+            vec3 shadowOrigin = hitPoint + offsetNorm * gap;
 
             SurfCtx cs;
             cs.pos = shadowOrigin;
@@ -313,9 +318,6 @@ void main() {
             reservoirFinalize(res);
 
             res.nrmPacked = packNormalOct(offsetNorm);
-            res.posX = shadowOrigin.x;
-            res.posY = shadowOrigin.y;
-            res.posZ = shadowOrigin.z;
             res.roughness = roughness;
             res.albedoPacked = packRGBA8f(vec4(albedo.rgb, opacity));
             res.metalPacked = uint(clamp(metallic, 0.0, 1.0) * 255.0 + 0.5);
@@ -323,10 +325,15 @@ void main() {
             bool cacheOn = (cam.wcCapacity > 0u);
             uint rkey = 0u;
             uint rslot = 0u;
+            int power = lightCellPower(hitData.size);
+            vec3 corner = vec3(0.0);
             if (cacheOn) {
-                rslot = reservoirSlot(shadowOrigin, offsetNorm, rkey);
+                rslot = reservoirSlot(shadowOrigin, offsetNorm, power, rkey, corner);
                 outSlot = rslot;
             }
+            res.posX = shadowOrigin.x - corner.x;
+            res.posY = shadowOrigin.y - corner.y;
+            res.posZ = shadowOrigin.z - corner.z;
 
             bool reuseOn = cacheOn && (cam.wcEnabled != 0) && extentIsReusable(hitData.extent);
             if (reuseOn) {
@@ -338,11 +345,11 @@ void main() {
                 srcS[0] = cs;
                 int nSrc = 1;
 
-                float cellSize = (cam.wcInvCellSize > 0.0) ? (1.0 / cam.wcInvCellSize) : 1.0;
+                float cellSize = exp2(-float(power));
                 float planeTol = cellSize * 1.5;
 
                 Reservoir tr;
-                if (reservoirFetch(shadowOrigin, offsetNorm, shadowOrigin, offsetNorm, planeTol, tr)) {
+                if (reservoirFetch(shadowOrigin, offsetNorm, power, shadowOrigin, offsetNorm, planeTol, tr)) {
                     tr.M = min(tr.M, RESTIR_M_CAP);
                     srcR[nSrc] = tr;
                     srcS[nSrc] = surfFromReservoir(tr);
@@ -353,7 +360,7 @@ void main() {
                     vec3 jit = vec3(nextFloat(grng), nextFloat(grng), nextFloat(grng)) * 2.0 - 1.0;
                     vec3 probe = shadowOrigin + (jit - offsetNorm * dot(jit, offsetNorm)) * cellSize * 1.75;
                     Reservoir sr;
-                    if (reservoirFetch(probe, offsetNorm, shadowOrigin, offsetNorm, planeTol, sr)) {
+                    if (reservoirFetch(probe, offsetNorm, power, shadowOrigin, offsetNorm, planeTol, sr)) {
                         sr.M = min(sr.M, RESTIR_M_CAP);
                         srcR[nSrc] = sr;
                         srcS[nSrc] = surfFromReservoir(sr);
@@ -408,7 +415,7 @@ void main() {
                 vec3 L = toLight / distToLight;
                 float NdotL = dot(offsetNorm, L);
                 float cosAtLight = dot(lightNrm, -L);
-                float shadowMaxDist = distToLight - DIST_EPSILON * 2.0;
+                float shadowMaxDist = distToLight - gap * 2.0;
 
                 if (NdotL > 0.0 && cosAtLight > 0.0 && shadowMaxDist > 0.0) {
                     vec4 lightAlbedo = unpackAlbedo(lightPt.color);
@@ -487,12 +494,12 @@ void main() {
                 vec3 evalBRDF = diffuseBRDF * opacity * (1.0 - metallic) + specBRDF;
 
                 ShadowRay sr;
-                sr.o_tmax   = vec4(hitPoint + offsetNorm * DIST_EPSILON, cam.maxDist);
+                sr.o_tmax   = vec4(hitPoint + offsetNorm * gap, cam.maxDist);
                 sr.dir      = L;
                 sr.slot     = slot;
                 sr.contrib  = E * evalBRDF * NdotL;
                 if (NdotL <= 0.0) {
-                    sr.o_tmax.xyz = hitPoint + L * (leaveVoxel(hitData, hitPoint, L) + DIST_EPSILON);
+                    sr.o_tmax.xyz = hitPoint + L * (leaveVoxel(hitData, hitPoint, L) + gap);
                     sr.contrib    = E * through * (-NdotL / PI);
                 }
                 sr.lightIdx = 0xFFFFFFFFu;   // the sky: no light voxel to skip, no distance fog
@@ -524,7 +531,7 @@ void main() {
 
         if (r_type < pspec) {
             newDir = normalize(2.0 * VdotH * H - V);
-            newOrigin = hitPoint + offsetNorm * DIST_EPSILON;
+            newOrigin = hitPoint + offsetNorm * gap;
             float NDotL = dot(offsetNorm, newDir);
             if (NDotL > 0.0) {
                 weight = F * (smith(NDotL, alpha2) / pspec);
@@ -548,10 +555,10 @@ void main() {
             leftBehind = r_type >= pspec + pfront;
             newDir = normalize(tangent * L_local.x + bitangent * L_local.y + (leftBehind ? -offsetNorm : offsetNorm) * L_local.z);
             if (leftBehind) {
-                newOrigin = hitPoint + newDir * (leaveVoxel(hitData, hitPoint, newDir) + DIST_EPSILON);
+                newOrigin = hitPoint + newDir * (leaveVoxel(hitData, hitPoint, newDir) + gap);
                 weight = through / (pdiff - pfront);
             } else {
-                newOrigin = hitPoint + offsetNorm * DIST_EPSILON;
+                newOrigin = hitPoint + offsetNorm * gap;
                 weight = (albedo.rgb * (vec3(1.0) - F) + PI * sheenAt(surfaceMat.materialProps, albedo.rgb, dot(V, normalize(V + newDir)))) * opacity / pfront;
             }
             lastBounceSpecular = false;
@@ -576,7 +583,7 @@ void main() {
             float sinThetaT2 = eta * eta * (1.0 - VdotH * VdotH);
             if (sinThetaT2 >= 1.0 || NDotH <= 1e-4) {
                 newDir = normalize(2.0 * VdotH * H - V);
-                newOrigin = hitPoint + offsetNorm * DIST_EPSILON;
+                newOrigin = hitPoint + offsetNorm * gap;
                 float NDotL = dot(offsetNorm, newDir);
                 if (NDotL > 0.0) {
                     weight = dispersionMask * transmission * (smith(NDotL, alpha2) / pTrans);
@@ -585,10 +592,10 @@ void main() {
                 vec3 L = refract(-V, H, eta);
                 if (dot(L, L) < 1e-8) {
                     newDir = normalize(2.0 * VdotH * H - V);
-                    newOrigin = hitPoint + offsetNorm * DIST_EPSILON;
+                    newOrigin = hitPoint + offsetNorm * gap;
                 } else {
                     newDir = normalize(L);
-                    newOrigin = hitPoint - offsetNorm * DIST_EPSILON;
+                    newOrigin = hitPoint - offsetNorm * gap;
                     float NdotL = abs(dot(offsetNorm, newDir));
                     if (NdotL > 1e-4) {
                         weight = (vec3(1.0) - F) * dispersionMask * transmission

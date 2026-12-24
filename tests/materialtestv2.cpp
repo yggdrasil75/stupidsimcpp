@@ -498,7 +498,7 @@ int main() {
     auto moveOrb = [&](std::vector<std::weak_ptr<Grid::Octree<int>::NodeData>>& orb, Vec3& cur, const Vec3& target) {
         Vec3 delta = target - cur;
         if (delta.norm() > 1e-4f) {
-            for (auto& wp : orb) if (auto sp = wp.lock()) octree.move(sp->position, sp->position + delta);
+            for (auto& wp : orb) if (auto sp = wp.lock()) octree.move(sp->position(), sp->position() + delta);
             cur = target;
         }
     };
@@ -540,7 +540,7 @@ int main() {
                 float n = smoothNoise(1.3f, ph, 2.2f, 1.0f);
                 float level = (n > 0.30f) ? BRIGHT_EMIT : BRIGHT_EMIT * 0.06f;
                 for (auto& wp : octree.getWeakNodesByObjectId(OID::FLICKER_CEIL))
-                    if (auto sp = wp.lock()) octree.setEmittance(sp->position, BRIGHT_LIGHT * level, 0.01f);
+                    if (auto sp = wp.lock()) octree.setEmittance(sp->position(), BRIGHT_LIGHT * level, 0.01f);
             }
 
             {
@@ -558,7 +558,7 @@ int main() {
                     col = green * (1 - k) + blue * k;
                 }
                 for (auto& wp : octree.getWeakNodesByObjectId(OID::COLOR_CEIL))
-                    if (auto sp = wp.lock()) octree.setEmittance(sp->position, col * BRIGHT_EMIT, 0.01f);
+                    if (auto sp = wp.lock()) octree.setEmittance(sp->position(), col * BRIGHT_EMIT, 0.01f);
             }
 
             {
@@ -573,7 +573,7 @@ int main() {
                 float a = globalFrame * 0.10f, R = 2.8f;
                 moveOrb(roveGreen, roveGreenCur, Vec3(R * std::cos(a), cy + R * std::sin(a), 3.2f));
                 for (auto& wp : roveGreen)
-                    if (auto sp = wp.lock()) octree.setEmittance(sp->position, Vec3(0.1f, 1.0f, 0.2f) * 7.0f, 0.02f);
+                    if (auto sp = wp.lock()) octree.setEmittance(sp->position(), Vec3(0.1f, 1.0f, 0.2f) * 7.0f, 0.02f);
             }
 
             // Grid::InFlightFrame next = octree.beginFastRenderFrameVulkan(cam, height, width, frame::colormap::RGB);

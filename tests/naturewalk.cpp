@@ -1,15 +1,3 @@
-// naturewalk.cpp - walk around naturetestv2's world as a box person
-//
-// The world is naturetestv2's (naturescene.hpp). The character is a simple box person
-// (util/boxperson.hpp) drawn by the renderer only; physical interaction comes with physics.
-//
-// Controls, laid out like the editor's:
-//   Walk camera  first person: WASD walk (relative to the view), Shift run, Q/E turn, MB3 drag
-//                look around; scroll out for a camera behind the character, back in for the eyes
-//   Free camera  WASD move, Z/X up/down, Q/E turn, MB3 drag pan, Shift+MB3 orbit the point at
-//                the screen centre, scroll forward/back
-//   Tab          switch between the two
-
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -54,7 +42,6 @@ struct RenderSettings {
 
 class WalkUI {
 public:
-    static constexpr int OID_PERSON = 100;
 
     WalkUI() : octree(Vec3::Constant(-cfg::worldHalf), Vec3::Constant(cfg::worldHalf), "output/naturewalkscene", 32) {
         std::cout << "Building the nature world..." << std::endl;
@@ -74,7 +61,6 @@ public:
         cam.up = Vec3(0, 0, 1);
         cam.fov = 60.0f;
         updateWalkCamera();
-        cloth.roughness = 0.9f;
     }
 
     VulkanWindow* window = nullptr;   
@@ -101,7 +87,6 @@ private:
     int passIndex = 0;
 
     Character::BoxPerson person;
-    VoxelMat cloth;
     /// not ground to stand on: the character walks through these
     const std::vector<int> passThrough = {cfg::OID_GRASS, cfg::OID_FLOWER, cfg::OID_LILY,
                                           cfg::OID_LEAF, cfg::OID_NEEDLE, cfg::OID_BERRY, cfg::OID_EMBER};
@@ -166,14 +151,6 @@ private:
         }
         cam.direction = look;
         cam.up = Vec3(0, 0, 1);
-    }
-
-    ///@brief Draws the character where it is this frame
-    void placeCharacter() {
-        Vec3 lo, hi;
-        person.extent(lo, hi);
-        person.drawHead = viewDistance > 0.0f;   // the camera is inside it in first person
-        octree.setMovingObject(OID_PERSON, person.voxel, person.position, lo, hi, person.voxels(), cloth);
     }
 
     void toggleCameraMode() {
@@ -350,7 +327,6 @@ private:
         ImGui::SetNextWindowPos(ImVec2(350, 10), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSize(ImVec2(1240, 740), ImGuiCond_FirstUseEver);
         ImGui::Begin("Viewport");
-        placeCharacter();
         const double t0 = glfwGetTime();
         renderCurrent();   // presents on the GPU into the window's display image: nothing comes back
         frameMs = float((glfwGetTime() - t0) * 1000.0);

@@ -72,6 +72,7 @@ void main() {
             vec3 nrm, hitPoint;
             rayCubeIntersect(probePos, dir, invD, hp, tHit, nrm, hitPoint, tExit);
             if (dot(dir, nrm) > 0.0) nrm = -nrm;
+            float gap = smallStep(hitPoint, hp.size);
 
             vec3 emit = unpackRGB9E5(hm.chromaticity);
             radiance = albedo.rgb * emit;
@@ -96,7 +97,7 @@ void main() {
                         vec3 sInvD = safe_invDir(L);
                         VoxelId sIdx;
                         float sT;
-                        int occl = voxelTraverse(hitPoint + nrm * 1e-3, L, sInvD, dL - 1e-2, sIdx, sT);
+                        int occl = voxelTraverse(hitPoint + nrm * gap, L, sInvD, dL - 2.0 * smallStep(lpos, lp.size), sIdx, sT);
                         if (occl != 1) {
                             vec4 la = unpackAlbedo(lp.color);
                             GPUMaterial lm = materials[lp.materialIdx];
@@ -117,9 +118,9 @@ void main() {
                 float ndl = dot(nrm, L);
                 vec3 lit = ndl > 0.0 ? albedo.rgb * ndl : through * -ndl;
                 if (max(lit.r, max(lit.g, lit.b)) > 0.0) {
-                    vec3 ro = ndl > 0.0 ? hitPoint + nrm * 1e-3 : hitPoint + L * (leaveVoxel(hp, hitPoint, L) + 1e-3);
+                    vec3 ro = ndl > 0.0 ? hitPoint + nrm * gap : hitPoint + L * (leaveVoxel(hp, hitPoint, L) + gap);
                     vec3 sInvD = safe_invDir(L);
-                    vec3 tr = shadowTransmit(ro, L, sInvD, cam.maxDist, -1);
+                    vec3 tr = shadowTransmit(ro, L, cam.maxDist, -1);
                     if (cam.fogVolumeCount > 0 && max(max(tr.x, tr.y), tr.z) > 0.0)
                         tr *= fogTransmittanceGrid(ro, L, sInvD, cam.maxDist, rng);
                     radiance += lit * E * tr / PI;

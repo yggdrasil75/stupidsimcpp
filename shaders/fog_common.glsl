@@ -34,7 +34,7 @@ float fogShape(FogVolume fv, vec3 x) {
     float s = 1.0;
     if (fv.shape.w > 0.0) s *= exp(-max(0.0, x.z - fv.minB.z) / fv.shape.w);
     if (fv.scatter.w > 0.0 && fv.absorb.w > 0.0) {
-        vec3 q = (x - fv.shape.xyz * float(cam.frameCount)) * fv.scatter.w * vec3(1.0, 1.0, 2.5);
+        vec3 q = (x + cam.viewOrigin - fv.shape.xyz * float(cam.frameCount)) * fv.scatter.w * vec3(1.0, 1.0, 2.5);
         q += 0.6 * vec3(fogNoise(q * 0.5 + 17.0), fogNoise(q * 0.5 + 41.0), 0.0);
         float n = 0.5 * fogNoise(q) + 0.25 * fogNoise(q * 2.03) + 0.125 * fogNoise(q * 4.01) + 0.0625 * fogNoise(q * 8.07);
         n = smoothstep(0.3, 0.75, n / 0.9375);

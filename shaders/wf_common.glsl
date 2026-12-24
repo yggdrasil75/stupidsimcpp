@@ -4,8 +4,6 @@
 #define PI 3.14159265359
 const float EPS  = 1e-8;
 const float LARGE = 1e30;
-const float GAP_EPSILON  = 1e-2;
-const float DIST_EPSILON = 1e-4;
 
 const int MAX_TRANSPARENT_BOUNCES = 12;
 const int MAX_VOLUMETRIC_BOUNCES  = 8;
@@ -20,6 +18,7 @@ struct GPUMaterial {
     uint look;
 };
 
+///@brief A voxel or light box, in its frame
 struct GPURenderData {
     vec3 position;
     float size;
@@ -27,6 +26,7 @@ struct GPURenderData {
     uint materialIdx;
     int  objectId;
     uint extent;
+    uint frame;
 };
 
 vec3 unpackExtent(uint e) {
@@ -148,8 +148,8 @@ layout(binding = 0) uniform CameraData {
     int wcMaxAge;
     int guideWidth;
     int guideHeight;
-    vec3 wcOrigin;
-    float wcInvCellSize;
+    vec3 viewOrigin;
+    float pad0;
     vec3 ddgiOrigin;
     float ddgiEnabled;
     vec3 ddgiSpacing;
@@ -216,7 +216,7 @@ layout(std430, binding = 15) readonly buffer SellmeierBuffer { float sellmeierLU
 
 // full-resolution guide: rgb (composited through transparency), depth, object id, normal
 layout(std430, binding = 30) readonly buffer GuideBuffer { float guide[]; };
-const int GUIDE_STRIDE = 8;
+const int GUIDE_STRIDE = 9;
 
 ///@brief Whether this dispatch's paths aim at guide pixels (base tiles of a superblended frame), so
 ///       the path tracer's albedo per pixel is the guide's colour there
@@ -449,10 +449,6 @@ vec3 safe_invDir(vec3 d) {
         abs(d.z) < EPS ? (d.z < 0.0 ? -LARGE : LARGE) : 1.0 / d.z);
 }
 
-float leaveVoxel(GPURenderData v, vec3 p, vec3 d) {
-    vec3 t = (mix(ptBoundsMin(v), ptBoundsMax(v), greaterThan(d, vec3(0.0))) - p) * safe_invDir(d);
-    return max(0.0, min(t.x, min(t.y, t.z)));
-}
 uint pcg_hash(uint seed) {
     uint state = seed * 747796405u + 2891336453u;
     uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -811,7 +807,7 @@ vec3 fogLocalGlow(vec3 ro, vec3 rd, vec3 invD, float tMax) {
             float s0 = max(a, tc - halfChord);
             float s1 = min(b, tc + halfChord);
             if (s1 <= s0) continue;
-            float h = max(sqrt(h2), max(lc.centerRadius.w, 0.05));   // off the light's own volume
+            float h = max(sqrt(h2), lc.centerRadius.w);   // off the light's own volume
             float th0 = atan((s0 - tc) / h);
             float th1 = atan((s1 - tc) / h);
             float dth = (th1 - th0) / float(FOG_GLOW_STEPS);
@@ -870,6 +866,12 @@ uint wcTick() {
     return cam.wcFrame * WC_TICK_STRIDE + uint(clamp(pc.sampleIndex, 0, int(WC_TICK_STRIDE) - 1));
 }
 
+#define BRICK_BINDING_BASE 22
+#define BRICK_INFO_BINDING 35
+#define FRAME_BINDING 36
+#include "brick_common.glsl"
+
+///@param refPoint In the light's frame
 void lightDominantFace(GPURenderData lp, vec3 refPoint, out int axis, out float sgn) {
     vec3 bMin = ptBoundsMin(lp);
     vec3 bMax = ptBoundsMax(lp);
@@ -882,6 +884,7 @@ void lightDominantFace(GPURenderData lp, vec3 refPoint, out int axis, out float 
 
 void lightSampleFace(GPURenderData lp, vec3 refPoint, float u1, float u2,
                      out vec3 pos, out vec3 nrm, out float area) {
+    refPoint = toLocal(lp.frame, refPoint);
     vec3 bMin = ptBoundsMin(lp);
     vec3 bMax = ptBoundsMax(lp);
     vec3 ext  = max(bMax - bMin, vec3(1e-6));
@@ -898,9 +901,12 @@ void lightSampleFace(GPURenderData lp, vec3 refPoint, float u1, float u2,
     pos[a1] = bMin[a1] + u1 * ext[a1];
     pos[a2] = bMin[a2] + u2 * ext[a2];
     area = max(ext[a1] * ext[a2], 1e-12);
+    pos = toView(lp.frame, pos);
+    nrm = turnToView(lp.frame, nrm);
 }
 
 float lightFaceArea(GPURenderData lp, vec3 refPoint, out vec3 nrm) {
+    refPoint = toLocal(lp.frame, refPoint);
     vec3 bMin = ptBoundsMin(lp);
     vec3 bMax = ptBoundsMax(lp);
     vec3 ext  = max(bMax - bMin, vec3(1e-6));
@@ -909,16 +915,14 @@ float lightFaceArea(GPURenderData lp, vec3 refPoint, out vec3 nrm) {
     lightDominantFace(lp, refPoint, axis, sgn);
     nrm = vec3(0.0);
     nrm[axis] = sgn;
+    nrm = turnToView(lp.frame, nrm);
     return max(ext[(axis + 1) % 3] * ext[(axis + 2) % 3], 1e-12);
 }
 
-///@brief The light proxy whose slab contains `p`. A BSDF ray hits one lattice cell of a
-///       light; NEE samples the merged proxy, so MIS must weigh both with the proxy's area.
-///       Falls back to `cell` when no proxy contains the point.
-///@brief Index of the light proxy holding point p on a light voxel (0xFFFFFFFF if none): searched
-///       among the clusters whose bounding sphere holds p
 uint lightProxyIndexAt(vec3 p, GPURenderData cell) {
     const float eps = cell.size * 0.01;
+    uint frame = NO_FRAME;
+    vec3 q = p;
     for (int c = 0; c < lightClusters.length(); ++c) {
         LightCluster lc = lightClusters[c];
         if (lc.count == 0u || distance(p, lc.centerRadius.xyz) > lc.centerRadius.w + cell.size) continue;
@@ -926,22 +930,14 @@ uint lightProxyIndexAt(vec3 p, GPURenderData cell) {
             uint idx = emissiveIndices[lc.first + m];
             GPURenderData lp = points[idx];
             if (lp.objectId != cell.objectId) continue;
-            if (all(greaterThanEqual(p, ptBoundsMin(lp) - vec3(eps))) && all(lessThanEqual(p, ptBoundsMax(lp) + vec3(eps)))) return idx;
+            if (lp.frame != frame) {
+                frame = lp.frame;
+                q = toLocal(frame, p);
+            }
+            if (all(greaterThanEqual(q, ptBoundsMin(lp) - vec3(eps))) && all(lessThanEqual(q, ptBoundsMax(lp) + vec3(eps)))) return idx;
         }
     }
     return 0xFFFFFFFFu;
-}
-
-GPURenderData lightProxyAt(vec3 p, GPURenderData cell) {
-    const float eps = cell.size * 0.01;
-    for (int i = 0; i < cam.emissiveCount; ++i) {
-        GPURenderData lp = points[emissiveIndices[i]];
-        if (lp.objectId != cell.objectId) continue;
-        vec3 bMin = ptBoundsMin(lp) - vec3(eps);
-        vec3 bMax = ptBoundsMax(lp) + vec3(eps);
-        if (all(greaterThanEqual(p, bMin)) && all(lessThanEqual(p, bMax))) return lp;
-    }
-    return cell;
 }
 
 ///@brief The light grid cell holding x: its first entry in lightGrid and how many clusters reach
@@ -1011,10 +1007,6 @@ layout(std430, binding = 21) buffer GBufferBuffer { float gbuf[]; };
 // indexed by entry, not by pixel
 layout(std430, binding = 27) readonly buffer PixelListBuffer { uint pixelList[]; };
 
-#define BRICK_BINDING_BASE 22
-#define BRICK_INFO_BINDING 35
-#include "brick_common.glsl"
-
 const float RESTIR_M_CAP = 32.0;
 const int RESTIR_CANDIDATES = 8;
 const int RESTIR_SPATIAL_TAPS = 3;
@@ -1072,10 +1064,9 @@ float reservoirTargetAt(SurfCtx s, uint lightIdx) {
     GPUMaterial  lm  = materials[lp.materialIdx];
     if (lm.chromaticity == 0u) return 0.0;
 
-    vec3 lnrm;
-    float area = lightFaceArea(lp, s.pos, lnrm);
-    vec3 bMin = ptBoundsMin(lp), bMax = ptBoundsMax(lp);
-    vec3 lpos = (bMin + bMax) * 0.5 + lnrm * (0.5 * abs(dot(bMax - bMin, lnrm)));
+    vec3 lnrm, lpos;
+    float area;
+    lightSampleFace(lp, s.pos, 0.5, 0.5, lpos, lnrm, area);
 
     vec3 to = lpos - s.pos;
     float d2 = dot(to, to);
@@ -1148,7 +1139,7 @@ void reservoirInit(out Reservoir r) {
     r.varBsdf = 0.0;
 }
 
-// Reservoir table hashing: a world grid cell (cam.wcOrigin, cam.wcInvCellSize) and the axis the
+// Reservoir table hashing: a world grid cell as large as the voxels there and the axis the
 // surface faces, into cam.wcCapacity slots
 uint wcQuantizeNormal(vec3 n) {
     vec3 a = abs(n);
@@ -1158,34 +1149,27 @@ uint wcQuantizeNormal(vec3 n) {
     return major * 2u + (n[major] < 0.0 ? 1u : 0u);
 }
 
-uint wcKey(ivec3 c, uint nb) {
-    uint h = uint(c.x) * 73856093u;
-    h ^= uint(c.y) * 19349663u;
-    h ^= uint(c.z) * 83492791u;
-    h ^= nb * 0x9e3779b9u;
-    h ^= h >> 16;
-    return h == 0u ? 1u : h;
-}
-
-ivec3 wcCell(vec3 p) {
-    return ivec3(floor((p - cam.wcOrigin) * cam.wcInvCellSize));
-}
+ivec3 wcCell(vec3 p, int power) { return ivec3(floor(p * exp2(float(power)))); }
 
 uint wcSlot(uint key) {
     return key & (cam.wcCapacity - 1u);
 }
 
-uint reservoirSlot(vec3 p, vec3 n, out uint outKey) {
-    outKey = wcKey(wcCell(p), wcQuantizeNormal(n));
+///@param corner Receives the corner of p's cell, which positions in reservoirs are measured from
+uint reservoirSlot(vec3 p, vec3 n, int power, out uint outKey, out vec3 corner) {
+    ivec3 c = wcCell(p, power);
+    corner = vec3(c) * exp2(-float(power));
+    outKey = lightCellKey(c + (ivec3(cam.viewOrigin / VIEW_CELL) << (power + 5)), power, wcQuantizeNormal(n));
     return wcSlot(outKey);
 }
 
-bool reservoirFetch(vec3 p, vec3 n, vec3 planeP, vec3 planeN, float planeTol,
+bool reservoirFetch(vec3 p, vec3 n, int power, vec3 planeP, vec3 planeN, float planeTol,
                     out Reservoir r) {
     reservoirInit(r);
     if (cam.wcCapacity == 0u) return false;
     uint key;
-    uint slot = reservoirSlot(p, n, key);
+    vec3 corner;
+    uint slot = reservoirSlot(p, n, power, key, corner);
     Reservoir e = reservoirs[slot];
     if (e.key != key) return false;
     if (e.M <= 0.0 || e.W <= 0.0 || e.targetPdf <= 0.0) return false;
@@ -1193,7 +1177,10 @@ bool reservoirFetch(vec3 p, vec3 n, vec3 planeP, vec3 planeN, float planeTol,
     if (e.lightIdx >= uint(points.length())) return false;
     vec3 en = unpackNormalOct(e.nrmPacked);
     if (dot(en, planeN) < 0.906) return false;
-    vec3 ep = vec3(e.posX, e.posY, e.posZ);
+    vec3 ep = vec3(e.posX, e.posY, e.posZ) + corner;
+    e.posX = ep.x;
+    e.posY = ep.y;
+    e.posZ = ep.z;
     if (abs(dot(ep - planeP, planeN)) > planeTol) return false;
     r = e;
     return true;
@@ -1254,8 +1241,18 @@ void vaUpdateBsdf(uint slot, float moment) {
     reservoirs[slot].varBsdf = mix(prev, max(moment, VA_FLOOR), VA_EMA);
 }
 
-bool rayCubeIntersect(vec3 ro, vec3 rd, vec3 invD, GPURenderData pt,
+///@brief Distance from p to where direction d leaves a voxel
+float leaveVoxel(GPURenderData v, vec3 p, vec3 d) {
+    p = toLocal(v.frame, p);
+    d = turnToLocal(v.frame, d);
+    vec3 t = (mix(ptBoundsMin(v), ptBoundsMax(v), greaterThan(d, vec3(0.0))) - p) * safe_invDir(d);
+    return max(0.0, min(t.x, min(t.y, t.z)));
+}
+
+bool rayCubeIntersect(vec3 origin, vec3 dir, vec3 invD, GPURenderData pt,
                       out float t, out vec3 normal, out vec3 hitPoint, out float tExit) {
+    vec3 ro = toLocal(pt.frame, origin), rd = turnToLocal(pt.frame, dir);
+    if (frames[pt.frame].turned != 0.0) invD = safe_invDir(rd);
     vec3 bMin = ptBoundsMin(pt);
     vec3 bMax = ptBoundsMax(pt);
     vec3 t0 = (bMin - ro) * invD;
@@ -1268,12 +1265,12 @@ bool rayCubeIntersect(vec3 ro, vec3 rd, vec3 invD, GPURenderData pt,
     if (tMax < max(0.0, tMin)) {
         t = 0.0;
         normal = vec3(0.0);
-        hitPoint = ro;
+        hitPoint = origin;
         return false;
     }
     bool inside = tMin < 0.0;
     t = inside ? tMax : tMin;
-    hitPoint = ro + rd * t;
+    hitPoint = origin + dir * t;
 
     vec3 sgn = vec3(rd.x < 0.0 ? 1.0 : -1.0,
                     rd.y < 0.0 ? 1.0 : -1.0,
@@ -1284,19 +1281,19 @@ bool rayCubeIntersect(vec3 ro, vec3 rd, vec3 invD, GPURenderData pt,
     if (key == slab.x) mask = vec3(1.0, 0.0, 0.0);
     else if (key == slab.y) mask = vec3(0.0, 1.0, 0.0);
     else mask = vec3(0.0, 0.0, 1.0);
-    normal = (inside ? -sgn : sgn) * mask;
+    normal = turnToView(pt.frame, (inside ? -sgn : sgn) * mask);
     return true;
 }
 
 vec4 averageColor(VoxelId id, vec3 p) {
     uint pal = brickIdPalette(id);
-    return vec4(srgbToLinear(blendedColor(id.brick, pal, p)), unpackRGBA8(palette[pal].colorRGBA8).a);
+    return vec4(srgbToLinear(blendedColor(id.brick, pal, toLocal(BRICK_INFO(id.brick).frame, p))), unpackRGBA8(palette[pal].colorRGBA8).a);
 }
 
 int voxelTraverse(vec3 ro, vec3 rd, vec3 invD, float maxDist,
                   out VoxelId hitId, out float outT) {
     BrickHit h;
-    bool found = brickTrace(ro, rd, invD, maxDist, -1, h);
+    bool found = brickTrace(ro, rd, maxDist, -1, h);
     if (found) {
         hitId = brickVoxelId(h.brick, h.cell, h.level);
         outT = h.t;
@@ -1320,17 +1317,18 @@ void mediumSegment(int pal, float dist, inout vec3 throughput, inout vec3 radian
     throughput *= segTrans;
 }
 
-VoxelId getMediumVoxelAt(vec3 hitPoint, vec3 normal, int targetObjectId, VoxelId ignored) {
+///@param voxel Size of the voxels across the face
+VoxelId getMediumVoxelAt(vec3 hitPoint, vec3 normal, float voxel, int targetObjectId, VoxelId ignored) {
     if (targetObjectId == -1) return VoxelId(0u, -1);
-    vec3 q = hitPoint + normal * (0.5 * bp.voxelSize);
+    vec3 q = hitPoint + normal * (0.5 * voxel);
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, q, 0.0, normal, DIST_EPSILON);
+    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, q, 0.0, normal, 0.1 * voxel);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
         uint b = brickCandidate(rq);
         GPUBrick g = BRICK(b);
         if (brickFarLevel(g) != 0u || int(BRICK_INFO(b).objectId) != targetObjectId) continue;
-        ivec3 c = ivec3(floor((q - brickMin(g)) / g.pitch));
+        ivec3 c = ivec3(floor((rayQueryGetIntersectionObjectRayOriginEXT(rq, false) - brickMin(g)) / g.pitch));
         if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(BRICK_DIM)))) continue;
         if (!brickOccupied(g, b, c, 0)) continue;
         VoxelId id = brickVoxelId(b, c, 0);
@@ -1345,10 +1343,11 @@ VoxelId getMediumVoxelAt(vec3 hitPoint, vec3 normal, int targetObjectId, VoxelId
 VoxelId nextMediumVoxel(vec3 exitPoint, vec3 normal, int objId, VoxelId cur) {
     uint b = cur.brick;
     GPUBrick g = BRICK(b);
-    ivec3 c = ivec3(floor((exitPoint + normal * (0.5 * g.pitch) - brickMin(g)) / g.pitch));
+    uint frame = BRICK_INFO(b).frame;
+    ivec3 c = ivec3(floor((toLocal(frame, exitPoint) + turnToLocal(frame, normal) * (0.5 * g.pitch) - brickMin(g)) / g.pitch));
     if (all(greaterThanEqual(c, ivec3(0))) && all(lessThan(c, ivec3(BRICK_DIM))))
         return brickOccupied(g, b, c, 0) ? brickVoxelId(b, c, 0) : VoxelId(0u, -1);
-    return getMediumVoxelAt(exitPoint, normal, objId, cur);
+    return getMediumVoxelAt(exitPoint, normal, g.pitch, objId, cur);
 }
 
 ///@brief Crosses a brick whose occupied box is solid medium in one step: from p (inside the box,
@@ -1357,18 +1356,21 @@ VoxelId nextMediumVoxel(vec3 exitPoint, vec3 normal, int objId, VoxelId cur) {
 ///@param exitNormal Out: the side it leaves through
 ///@param voxel    Out: the brick's voxel at the exit
 ///@return Distance covered
-float crossUniformBrick(GPUBrick g, uint b, vec3 dir, vec3 invD, inout vec3 p, out vec3 exitNormal, out VoxelId voxel) {
+float crossUniformBrick(GPUBrick g, uint b, vec3 dir, inout vec3 p, out vec3 exitNormal, out VoxelId voxel) {
     float pitch = g.pitch;
+    uint frame = BRICK_INFO(b).frame;
+    vec3 q = toLocal(frame, p), d = turnToLocal(frame, dir), invD = safe_invDir(d);
     vec3 lo, hi;
     brickOccupiedBox(g, lo, hi);
-    vec3 tFar = max((lo - p) * invD, (hi - p) * invD);
+    vec3 tFar = max((lo - q) * invD, (hi - q) * invD);
     float t = max(min(tFar.x, min(tFar.y, tFar.z)), 0.0);
     int axis = (tFar.x <= tFar.y && tFar.x <= tFar.z) ? 0 : (tFar.y <= tFar.z ? 1 : 2);
     exitNormal = vec3(0.0);
-    exitNormal[axis] = dir[axis] >= 0.0 ? 1.0 : -1.0;
+    exitNormal[axis] = d[axis] >= 0.0 ? 1.0 : -1.0;
     p += dir * t;
-    ivec3 c = clamp(ivec3(floor((p - exitNormal * (0.5 * pitch) - brickMin(g)) / pitch)), ivec3(0), ivec3(BRICK_DIM - 1));
+    ivec3 c = clamp(ivec3(floor((q + d * t - exitNormal * (0.5 * pitch) - brickMin(g)) / pitch)), ivec3(0), ivec3(BRICK_DIM - 1));
     voxel = brickVoxelId(b, c, 0);
+    exitNormal = turnToView(frame, exitNormal);
     return t;
 }
 
@@ -1376,7 +1378,7 @@ float crossUniformBrick(GPUBrick g, uint b, vec3 dir, vec3 invD, inout vec3 p, o
 ///       absorbs it. lightPtIdx is the light voxel the ray aims at (skipped), or negative for the
 ///       sky (sun, moon, sky samples). The distance fog applies to rays toward light voxels only:
 ///       applied over a ray into the sky (cam.maxDist long) it cut the sun to a quarter
-vec3 shadowTransmit(vec3 ro, vec3 rd, vec3 invD, float maxDist, int lightPtIdx) {
+vec3 shadowTransmit(vec3 ro, vec3 rd, float maxDist, int lightPtIdx) {
     vec3 transmittance = vec3(1.0);
     if (cam.invFogRange > 0.0 && lightPtIdx >= 0) transmittance *= exp(-vec3(cam.invFogRange) * maxDist);
     int lightObjId = -1;
@@ -1387,14 +1389,17 @@ vec3 shadowTransmit(vec3 ro, vec3 rd, vec3 invD, float maxDist, int lightPtIdx) 
     // give the same answer). Transparent voxels only attenuate, so they are walked through
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ro, 0.0f, rd, maxDist);
+    LocalRay r;
+    r.frame = NO_FRAME;
     float tBest = maxDist;
     bool blocked = false;
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
         uint b = brickCandidate(rq);
         GPUBrick g = BRICK(b);
+        enterFrame(rq, r);
         float tIn, tOut;
-        if (!brickBounds(g, ro, invD, tIn, tOut)) continue;
+        if (!brickBounds(g, r.ro, r.invD, tIn, tOut)) continue;
         if (tIn >= tBest) continue;
         if (lightObjId != -1 && int(BRICK_INFO(b).objectId) == lightObjId) continue;
         // a solid occupied box of one stuff: one step for the whole box
@@ -1412,7 +1417,7 @@ vec3 shadowTransmit(vec3 ro, vec3 rd, vec3 invD, float maxDist, int lightPtIdx) 
             break;
         }
         BrickDDA dda;
-        brickDDAStart(g, ro, rd, invD, max(tIn, 0.0), dda);
+        brickDDAStart(g, r.ro, r.rd, r.invD, max(tIn, 0.0), dda);
         BrickHit h;
         // runs of voxels of one palette entry (water, glass) absorb as one: one material lookup
         // and one exp per run instead of per voxel

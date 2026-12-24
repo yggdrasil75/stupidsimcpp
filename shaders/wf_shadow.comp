@@ -18,7 +18,7 @@ void main() {
     vec3 thp = sr.thp;
 
     vec3 invD = safe_invDir(rd);
-    vec3 transmittance = shadowTransmit(ro, rd, invD, maxDist, lightPtIdx);
+    vec3 transmittance = shadowTransmit(ro, rd, maxDist, lightPtIdx);
     if (all(lessThanEqual(transmittance, vec3(0.0)))) return;
     if (cam.fogVolumeCount > 0) transmittance *= fogTransmittanceGrid(ro, rd, invD, maxDist, gid ^ pcg_hash(cam.frameCount));
 

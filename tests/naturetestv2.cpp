@@ -53,7 +53,7 @@
 #include "../util/timing_decorator.hpp"
 #include "../util/timing_decorator.cpp"
 #include "naturescene.hpp"
-#include "../util/boxhorse.hpp"
+// #include "../util/boxhorse.hpp"
 
 namespace cfg {
     // render: stills at 1080p, videos at twice that, like materialtest
@@ -72,10 +72,10 @@ namespace cfg {
     constexpr float nightSec        = 15.0f;   // one orbit of the campfire
     constexpr float rainSec         = 8.0f;
     constexpr int   physicsSubsteps = 10;
-    constexpr bool  horseVideo      = false;   // the horse video; off for now
-    constexpr float horseSpeed      = 7.0f;    // metres per second, a gallop
-    constexpr float horseShore      = site::pondRadius * 1.24f;   // radius of its lap round the pond
-    constexpr int   OID_HORSE       = 40;
+    // constexpr bool  horseVideo      = false;   // the horse video; off for now
+    // constexpr float horseSpeed      = 7.0f;    // metres per second, a gallop
+    // constexpr float horseShore      = site::pondRadius * 1.24f;   // radius of its lap round the pond
+    // constexpr int   OID_HORSE       = 40;
     constexpr bool  dayNightVideo   = false;    // the noon to night video
     constexpr float dayNightSec     = 600.0f;
     constexpr float dayNightTurn    = 1.72f;   // radians the sky turns over the video
@@ -150,79 +150,79 @@ static void finishSection(Grid::FrameWriter& writer) {
     FunctionTimer::printStats(FunctionTimer::Mode::ENHANCED);
 }
 
-///@brief Point at t (0 south end, 1 north end) on the dirt path (naturescene.hpp's pathDistance)
-static Eigen::Vector2f pathPoint(float t) {
-    return Eigen::Vector2f(-1.0f + 4.5f * t + 2.0f * std::sin(t * 3.0f), -17.0f + 23.0f * t);
-}
+// ///@brief Point at t (0 south end, 1 north end) on the dirt path (naturescene.hpp's pathDistance)
+// static Eigen::Vector2f pathPoint(float t) {
+//     return Eigen::Vector2f(-1.0f + 4.5f * t + 2.0f * std::sin(t * 3.0f), -17.0f + 23.0f * t);
+// }
 
-///@brief The horse's route: in from the south end of the dirt path to the pond shore, once round
-///       the pond, and back out along the path. The path runs through the pond, so it is left
-///       where it reaches the shore. Corners are rounded off (Chaikin)
-static std::vector<Eigen::Vector2f> horseRoute() {
-    const Eigen::Vector2f pond = site::pond.head<2>();
-    // where the path comes within the lap's radius of the pond
-    float tShore = 0.0f;
-    while (tShore < 1.0f && (pathPoint(tShore) - pond).norm() > cfg::horseShore) tShore += 0.002f;
-    std::vector<Eigen::Vector2f> pts;
-    for (float t = 0.0f; t < tShore; t += 0.02f) pts.push_back(pathPoint(t));
-    const Eigen::Vector2f join = pathPoint(tShore) - pond;
-    const float a0 = std::atan2(join.y(), join.x());
-    // clockwise, which turns least sharply off the path (it heads north, the lap starts heading west)
-    for (int k = 0; k <= 72; ++k) {
-        const float a = a0 - k * 6.2832f / 72.0f;
-        pts.push_back(pond + cfg::horseShore * Eigen::Vector2f(std::cos(a), std::sin(a)));
-    }
-    for (float t = tShore; t >= 0.0f; t -= 0.02f) pts.push_back(pathPoint(t));
-    pts.push_back(pathPoint(0.0f));
-    for (int pass = 0; pass < 4; ++pass) {
-        std::vector<Eigen::Vector2f> cut;
-        cut.push_back(pts.front());
-        for (size_t i = 0; i + 1 < pts.size(); ++i) {
-            cut.push_back(0.75f * pts[i] + 0.25f * pts[i + 1]);
-            cut.push_back(0.25f * pts[i] + 0.75f * pts[i + 1]);
-        }
-        cut.push_back(pts.back());
-        pts.swap(cut);
-    }
-    return pts;
-}
+// ///@brief The horse's route: in from the south end of the dirt path to the pond shore, once round
+// ///       the pond, and back out along the path. The path runs through the pond, so it is left
+// ///       where it reaches the shore. Corners are rounded off (Chaikin)
+// static std::vector<Eigen::Vector2f> horseRoute() {
+//     const Eigen::Vector2f pond = site::pond.head<2>();
+//     // where the path comes within the lap's radius of the pond
+//     float tShore = 0.0f;
+//     while (tShore < 1.0f && (pathPoint(tShore) - pond).norm() > cfg::horseShore) tShore += 0.002f;
+//     std::vector<Eigen::Vector2f> pts;
+//     for (float t = 0.0f; t < tShore; t += 0.02f) pts.push_back(pathPoint(t));
+//     const Eigen::Vector2f join = pathPoint(tShore) - pond;
+//     const float a0 = std::atan2(join.y(), join.x());
+//     // clockwise, which turns least sharply off the path (it heads north, the lap starts heading west)
+//     for (int k = 0; k <= 72; ++k) {
+//         const float a = a0 - k * 6.2832f / 72.0f;
+//         pts.push_back(pond + cfg::horseShore * Eigen::Vector2f(std::cos(a), std::sin(a)));
+//     }
+//     for (float t = tShore; t >= 0.0f; t -= 0.02f) pts.push_back(pathPoint(t));
+//     pts.push_back(pathPoint(0.0f));
+//     for (int pass = 0; pass < 4; ++pass) {
+//         std::vector<Eigen::Vector2f> cut;
+//         cut.push_back(pts.front());
+//         for (size_t i = 0; i + 1 < pts.size(); ++i) {
+//             cut.push_back(0.75f * pts[i] + 0.25f * pts[i + 1]);
+//             cut.push_back(0.25f * pts[i] + 0.75f * pts[i + 1]);
+//         }
+//         cut.push_back(pts.back());
+//         pts.swap(cut);
+//     }
+//     return pts;
+// }
 
-///@brief Point a distance along a polyline, and its direction there
-static Eigen::Vector2f alongRoute(const std::vector<Eigen::Vector2f>& route, float distance, Eigen::Vector2f& dir) {
-    for (size_t i = 0; i + 1 < route.size(); ++i) {
-        const Eigen::Vector2f seg = route[i + 1] - route[i];
-        const float len = seg.norm();
-        if (distance <= len || i + 2 == route.size()) {
-            dir = len > 1e-6f ? Eigen::Vector2f(seg / len) : Eigen::Vector2f(1.0f, 0.0f);
-            return route[i] + seg * std::clamp(distance / std::max(len, 1e-6f), 0.0f, 1.0f);
-        }
-        distance -= len;
-    }
-    dir = Eigen::Vector2f(1.0f, 0.0f);
-    return route.empty() ? Eigen::Vector2f::Zero() : route.back();
-}
+// ///@brief Point a distance along a polyline, and its direction there
+// static Eigen::Vector2f alongRoute(const std::vector<Eigen::Vector2f>& route, float distance, Eigen::Vector2f& dir) {
+//     for (size_t i = 0; i + 1 < route.size(); ++i) {
+//         const Eigen::Vector2f seg = route[i + 1] - route[i];
+//         const float len = seg.norm();
+//         if (distance <= len || i + 2 == route.size()) {
+//             dir = len > 1e-6f ? Eigen::Vector2f(seg / len) : Eigen::Vector2f(1.0f, 0.0f);
+//             return route[i] + seg * std::clamp(distance / std::max(len, 1e-6f), 0.0f, 1.0f);
+//         }
+//         distance -= len;
+//     }
+//     dir = Eigen::Vector2f(1.0f, 0.0f);
+//     return route.empty() ? Eigen::Vector2f::Zero() : route.back();
+// }
 
-///@brief Length of a polyline
-static float routeLength(const std::vector<Eigen::Vector2f>& route) {
-    float len = 0.0f;
-    for (size_t i = 0; i + 1 < route.size(); ++i) len += (route[i + 1] - route[i]).norm();
-    return len;
-}
+// ///@brief Length of a polyline
+// static float routeLength(const std::vector<Eigen::Vector2f>& route) {
+//     float len = 0.0f;
+//     for (size_t i = 0; i + 1 < route.size(); ++i) len += (route[i + 1] - route[i]).norm();
+//     return len;
+// }
 
-///@brief Puts the horse a distance along its route: on the ground, sloped with it, galloping
-static void placeHorse(Octree& octree, Character::BoxHorse& horse, const std::vector<Eigen::Vector2f>& route,
-                       float distance, float moved, const VoxelMat& coat) {
-    Eigen::Vector2f dir;
-    const Eigen::Vector2f p = alongRoute(route, distance, dir);
-    const Eigen::Vector2f front = p + dir * 0.6f, back = p - dir * 0.6f;
-    horse.position = Vec3(p.x(), p.y(), groundSurface(p.x(), p.y()));
-    horse.yaw = std::atan2(dir.y(), dir.x());
-    horse.pitch = std::atan2(groundSurface(front.x(), front.y()) - groundSurface(back.x(), back.y()), 1.2f);
-    horse.gallop(moved);
-    Vec3 lo, hi;
-    horse.extent(lo, hi);
-    octree.setMovingObject(cfg::OID_HORSE, horse.voxel, horse.position, lo, hi, horse.voxels(), coat);
-}
+// ///@brief Puts the horse a distance along its route: on the ground, sloped with it, galloping
+// static void placeHorse(Octree& octree, Character::BoxHorse& horse, const std::vector<Eigen::Vector2f>& route,
+//                        float distance, float moved, const VoxelMat& coat) {
+//     Eigen::Vector2f dir;
+//     const Eigen::Vector2f p = alongRoute(route, distance, dir);
+//     const Eigen::Vector2f front = p + dir * 0.6f, back = p - dir * 0.6f;
+//     horse.position = Vec3(p.x(), p.y(), groundSurface(p.x(), p.y()));
+//     horse.yaw = std::atan2(dir.y(), dir.x());
+//     horse.pitch = std::atan2(groundSurface(front.x(), front.y()) - groundSurface(back.x(), back.y()), 1.2f);
+//     horse.gallop(moved);
+//     Vec3 lo, hi;
+//     horse.extent(lo, hi);
+//     octree.setMovingObject(cfg::OID_HORSE, horse.voxel, horse.position, lo, hi, horse.voxels(), coat);
+// }
 
 ///@brief Where the noon to night camera passes, evenly spaced in time: round the pond, to the mound,
 ///       under the trees, to the west shore for the sunset, and round the campfire at night
@@ -317,43 +317,42 @@ int main() {
     const std::string out = "output/materialv3/";
     const int videoW = cfg::width * cfg::videoScale, videoH = cfg::height * cfg::videoScale;
 
-    // ---- horse: gallops in along the dirt path, once round the pond and back out ----
     applyLighting(octree, passes[0]);
-    if (cfg::horseVideo) {
-        startSection("Horse Video");
-        ScopedFunctionTimer timer("Horse Video");
-        const std::vector<Eigen::Vector2f> route = horseRoute();
-        const float length = routeLength(route);
-        const int total = int(length / cfg::horseSpeed * cfg::fps) + 1;
-        const float step = length / float(total - 1);
-        // the camera stands on a pole in the pond and follows the horse round
-        const Vec3 pole(site::pond.x(), site::pond.y(), cfg::waterLevel + 2.6f);
-        Character::BoxHorse horse;
-        VoxelMat coat;
-        coat.roughness = 0.75f;
-        placeHorse(octree, horse, route, 0.0f, 0.0f, coat);
-        Vec3 look = horse.position + Vec3(0, 0, 1.1f);
-        std::cout << "  route " << length << " m, " << total << " frames" << std::endl;
-        const int video = writer.openVideo(out + "horse.avi", videoW, videoH, cfg::fps);
-        Grid::InFlightFrame inflight;
-        bool havePending = false;
-        for (int i = 0; i < total; ++i) {
-            if (i > 0) placeHorse(octree, horse, route, i * step, step, coat);
-            // ease the view toward the horse, so the pan is smooth
-            const Vec3 target = horse.position + Vec3(0, 0, 1.1f);
-            look += (target - look) * (i == 0 ? 1.0f : 0.15f);
-            Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(makeCamera(pole, look, 48.0f), videoH, videoW,
-                cfg::superScale, frame::colormap::RGB, cfg::superSamples, cfg::bounces, true, true);
-            if (havePending) writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);
-            inflight = next;
-            havePending = true;
-            printProgress("horse", i + 1, total);
-        }
-        writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);
-        finishVideo(writer, video, "horse.avi");
-        octree.removeMovingObject(cfg::OID_HORSE);
-        finishSection(writer);
-    }
+    // if (cfg::horseVideo) {
+    //     startSection("Horse Video");
+    //     ScopedFunctionTimer timer("Horse Video");
+    //     const std::vector<Eigen::Vector2f> route = horseRoute();
+    //     const float length = routeLength(route);
+    //     const int total = int(length / cfg::horseSpeed * cfg::fps) + 1;
+    //     const float step = length / float(total - 1);
+    //     // the camera stands on a pole in the pond and follows the horse round
+    //     const Vec3 pole(site::pond.x(), site::pond.y(), cfg::waterLevel + 2.6f);
+    //     Character::BoxHorse horse;
+    //     VoxelMat coat;
+    //     coat.roughness = 0.75f;
+    //     placeHorse(octree, horse, route, 0.0f, 0.0f, coat);
+    //     Vec3 look = horse.position + Vec3(0, 0, 1.1f);
+    //     std::cout << "  route " << length << " m, " << total << " frames" << std::endl;
+    //     const int video = writer.openVideo(out + "horse.avi", videoW, videoH, cfg::fps);
+    //     Grid::InFlightFrame inflight;
+    //     bool havePending = false;
+    //     for (int i = 0; i < total; ++i) {
+    //         if (i > 0) placeHorse(octree, horse, route, i * step, step, coat);
+    //         // ease the view toward the horse, so the pan is smooth
+    //         const Vec3 target = horse.position + Vec3(0, 0, 1.1f);
+    //         look += (target - look) * (i == 0 ? 1.0f : 0.15f);
+    //         Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(makeCamera(pole, look, 48.0f), videoH, videoW,
+    //             cfg::superScale, frame::colormap::RGB, cfg::superSamples, cfg::bounces, true, true);
+    //         if (havePending) writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);
+    //         inflight = next;
+    //         havePending = true;
+    //         printProgress("horse", i + 1, total);
+    //     }
+    //     writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);
+    //     finishVideo(writer, video, "horse.avi");
+    //     octree.removeMovingObject(cfg::OID_HORSE);
+    //     finishSection(writer);
+    // }
 
     // ---- stills by day: fast, reference, and one cold superblended frame per view ----
     startSection("Fast Section");

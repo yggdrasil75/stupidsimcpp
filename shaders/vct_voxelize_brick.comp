@@ -7,6 +7,7 @@ layout(local_size_x = 64) in;
 
 #define BRICK_BINDING_BASE 0
 #define BRICK_INFO_BINDING 10
+#define FRAME_BINDING 11
 #include "noise.glsl"
 #include "brick_decode.glsl"
 
@@ -99,8 +100,10 @@ void main() {
         radiance = albedo.rgb * (0.35 + 0.65 * halfLambert);
     }
 
-    vec3 bmin = brickMin(h) + vec3(cell) * pitch;
-    vec3 bmax = bmin + vec3(pitch);
+    uint frame = BRICK_INFO(b).frame;
+    vec3 center = toView(frame, brickMin(h) + (vec3(cell) + 0.5) * pitch);
+    vec3 reach = 0.5 * pitch * vec3(dot(abs(frames[frame].rows[0].xyz), vec3(1.0)), dot(abs(frames[frame].rows[1].xyz), vec3(1.0)), dot(abs(frames[frame].rows[2].xyz), vec3(1.0)));
+    vec3 bmin = center - reach, bmax = center + reach;
 
     ivec3 cmin = ivec3(floor((bmin - vp.volMin) * vp.invVoxelSize));
     ivec3 cmax = ivec3(floor((bmax - vp.volMin) * vp.invVoxelSize));

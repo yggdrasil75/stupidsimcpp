@@ -1,3 +1,5 @@
+#include "frames.glsl"
+
 #define BRICK_DIM 8
 #define BRICK_VOXELS 512
 
@@ -15,6 +17,7 @@ struct GPUBrickInfo {
     uint paletteOffset;
     uint matWordOffset;
     uint detailOffset;
+    uint frame;
 };
 
 struct GPUPaletteEntry {
@@ -91,6 +94,7 @@ uint brickNormalsAt(GPUBrick h, uint at, uint header) { return at + 1u + uint(bi
 
 vec3 brickCornerColor(uint i) { return unpackUnorm4x8(brickMatWord(i)).rgb; }
 
+///@param p In the brick's frame
 vec3 blendedColor(uint b, uint pal, vec3 p) {
     vec3 own = unpackUnorm4x8(palette[pal].colorRGBA8).rgb;
     uint flags = palette[pal].flags;
@@ -113,18 +117,13 @@ vec3 blendedColor(uint b, uint pal, vec3 p) {
     return mix(low, high, f.z);
 }
 
+///@param p In the brick's frame
 vec3 colorNoise(uint b, uint pal, vec3 p, float footprint) {
     uint noise = palette[pal].noise;
     if ((noise & 0xFFFFFFu) == 0u) return vec3(1.0);
     float wave = 0.0005 * exp2(float(noise >> 24) / 12.0);
     if (wave <= footprint) return vec3(1.0);
     GPUBrickInfo info = BRICK_INFO(b);
-    GPUPaletteEntry frame = palette[info.paletteOffset];
-    p -= uintBitsToFloat(uvec3(frame.colorRGBA8, frame.renderMatIdx, frame.noise));
-    vec3 turn = (vec3(uvec3(frame.flags, frame.flags >> 10u, frame.flags >> 20u) & 1023u) - 511.0) / 511.0;
-    if (turn != vec3(0.0)) {
-        float w = sqrt(max(0.0, 1.0 - dot(turn, turn)));
-        p += 2.0 * cross(turn, cross(turn, p) - w * p);
-    }
+    p += frames[info.frame].offset;
     return vec3(1.0) + unpackUnorm4x8(noise).rgb * detailNoise(p, info.objectId * 0x9e3779b9u, wave, footprint);
 }

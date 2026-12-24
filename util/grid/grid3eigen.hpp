@@ -29,6 +29,7 @@
 #include <random>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <queue>
 #include <thread>
 #include <condition_variable>
@@ -94,6 +95,14 @@ private:
     ///@brief Index of the root node inside store_.
     uint32_t root_ = INVALID_IDX;
 
+    ///@property The box given for the world. The root node is the next larger one that halves down to single world steps
+    WorldBox limits_;
+
+    void plantRoot(const ExactPosition& minBound, const ExactPosition& maxBound) {
+        limits_ = WorldBox(worldPoint(minBound.exact()), worldPoint(maxBound.exact()));
+        root_ = store_.add(OctreeNode(minBound, maxBound));
+    }
+
     ///@brief Convenience accessors into the flat store.
     OctreeNode* nodeAt(uint32_t idx) { return store_.ptr(idx); }
     const OctreeNode* nodeAt(uint32_t idx) const { return store_.ptr(idx); }
@@ -131,18 +140,24 @@ private:
         return store_.points.at(n->lodIdx, 0);
     }
 
-    void setLod(uint32_t idx, const std::shared_ptr<NodeData>& lod) {
-        OctreeNode* n = store_.ptr(idx);
-        if (!n) return;
-        if (!lod) { n->lodIdx = INVALID_IDX; return; }
-        n->lodIdx = store_.points.addSingle(lod);
+    void dropLod(uint32_t idx) {
+        const uint32_t lod = std::atomic_ref<uint32_t>(store_[idx].lodIdx).exchange(INVALID_IDX);
+        if (lod != INVALID_IDX) store_.points.release(lod);
     }
 
-    ///@brief Recursive point count over a subtree.
+    void setLod(uint32_t idx, const std::shared_ptr<NodeData>& lod) {
+        if (!store_.ptr(idx)) return;
+        dropLod(idx);
+        if (lod) store_[idx].lodIdx = store_.points.addSingle(lod);
+    }
+
+    ///@brief Recursive voxel count over a subtree, bricks included.
     size_t subtreePointCount(uint32_t idx) const {
         const OctreeNode* n = store_.ptr(idx);
         if (!n || !n->isLoaded()) return 0;
         size_t count = store_.points.count(n->pointBlock);
+        for (uint32_t p = n->firstBrick; p != INVALID_IDX; p = brickPlaces_[p].next)
+            if (brickPlaces_[p].get()) count += brickPlaces_[p].get()->compactedCount();
         if (!n->isLeaf()) {
             for (int i = 0; i < 8; ++i) {
                 if (n->hasChild(i)) count += subtreePointCount(n->firstChild + i);
@@ -151,14 +166,28 @@ private:
         return count;
     }
 
-    ///@brief Writes one node's points to a stream.
-    void writePoints(std::ofstream& out, uint32_t idx) const {
+    void VoxelInBrick(const BrickPlace_<T>& place, const WorldBox& box, std::vector<std::shared_ptr<NodeData>>& found) const {
+        if (!place.get()) return;
+        for (int i = 0; i < BRICK_VOXELS; ++i) {
+            if (!place.get()->isCompacted(i)) continue;
+            const std::shared_ptr<NodeData> voxel = voxelOf(place, i);
+            if (box.contains(voxel->place())) found.push_back(voxel);
+        }
+    }
+
+    void writePoints(std::ofstream& out, uint32_t idx, const WorldBox& region) const {
         auto pts = pointsView(idx);
-        writeVal(out, static_cast<size_t>(pts.size()));
-        for (const auto& pt : pts) {
+        std::vector<std::shared_ptr<NodeData>> all(pts.begin(), pts.end());
+        for (uint32_t p = nodeAt(idx)->firstBrick; p != INVALID_IDX; p = brickPlaces_[p].next) VoxelInBrick(brickPlaces_[p], region, all);
+        writeVoxels(out, all);
+    }
+
+    static void writeVoxels(std::ofstream& out, const std::vector<std::shared_ptr<NodeData>>& all) {
+        writeVal(out, all.size());
+        for (const auto& pt : all) {
             OctreeNode::serializeData(out, pt->data);
-            writeVec3(out, pt->position);
-            writeVal(out, pt->objectId);
+            writeVec3(out, pt->local);
+            writeVal(out, pt->objectId());
             writeVal(out, pt->flags.load(std::memory_order_relaxed));
             writeVal(out, pt->size);
             writeVec4(out, pt->color());
@@ -171,17 +200,35 @@ private:
         }
     }
 
+    std::vector<std::shared_ptr<NodeData>> displaced_;
+
+    void insertDisplaced() {
+        for (const std::shared_ptr<NodeData>& pt : std::exchange(displaced_, {})) insertRecursive(root_, pt);
+    }
+
     ///@brief Reads a node's points back from a stream.
     void readPoints(std::ifstream& in, uint32_t idx) {
+        std::vector<std::shared_ptr<NodeData>> pts;
+        for (const std::shared_ptr<NodeData>& pt : readVoxels(in)) {
+            const bool here = nodeAt(idx)->contains(pt->place());
+            (here ? pts : displaced_).push_back(pt);
+            if (here) growOverhang(idx, pt->halfWidth());
+        }
+        setPoints(idx, pts);
+    }
+
+    std::vector<std::shared_ptr<NodeData>> readVoxels(std::ifstream& in) {
         size_t pointCount = 0;
         readVal(in, pointCount);
         std::vector<std::shared_ptr<NodeData>> pts;
-        pts.reserve(pointCount);
-        for (size_t i = 0; i < pointCount; ++i) {
+        for (size_t i = 0; i < pointCount && in; ++i) {
             auto pt = std::make_shared<NodeData>();
             OctreeNode::deserializeData(in, pt->data);
-            readVec3(in, pt->position);
-            readVal(in, pt->objectId);
+            readVec3(in, pt->local);
+            int objectId;
+            readVal(in, objectId);
+            const std::shared_ptr<GridObject> obj = getOrCreateObject(objectId);
+            pt->object = obj.get();
             uint8_t f;
             readVal(in, f);
             pt->flags.store(f, std::memory_order_relaxed);
@@ -197,30 +244,21 @@ private:
             readVal(in, motion.density);
             readVal(in, motion.pressure);
             if (!motion.velocity.isZero(0.0f) || !motion.force.isZero(0.0f) || motion.pressure != 0.0f) *pt->physics = motion;
+            obj->noteVoxel(*pt);
             pts.push_back(pt);
         }
-        setPoints(idx, pts);
-        std::shared_ptr<GridObject> sizeRecord;
-        int recordId = std::numeric_limits<int>::min();
-        for (const std::shared_ptr<NodeData>& pt : pts) {
-            if (pt->objectId != recordId) {
-                recordId = pt->objectId;
-                sizeRecord = recordId < 0 ? getOrCreateObject(recordId) : getObject(recordId);
-            }
-            if (recordId < 0) pt->objectId = sizeRecord->id;
-            if (sizeRecord) sizeRecord->noteVoxel(pt->position, pt->size);
-        }
+        return pts;
     }
 
     ///@brief Recursively serializes a subtree (structure + points).
-    void serializeSubtree(std::ofstream& out, uint32_t idx) const {
+    void serializeSubtree(std::ofstream& out, uint32_t idx, const WorldBox& region) const {
         const OctreeNode* n = nodeAt(idx);
         writeVal(out, n->isLeaf());
-        writePoints(out, idx);
+        writePoints(out, idx, region);
         if (!n->isLeaf()) {
             writeVal(out, n->childMask);
             for (int i = 0; i < 8; ++i) {
-                if (n->hasChild(i)) serializeSubtree(out, n->firstChild + i);
+                if (n->hasChild(i)) serializeSubtree(out, n->firstChild + i, region);
             }
         }
     }
@@ -236,28 +274,19 @@ private:
             uint8_t childMask;
             readVal(in, childMask);
             uint32_t first = store_.allocChildren();
-            OctreeNode* n = nodeAt(idx);
-            n->firstChild = first;
-            n->childMask = childMask;
-            Vec3 c = n->center;
-            BoundingBox b = n->bounds();
-
+            nodeAt(idx)->firstChild = first;
+            nodeAt(idx)->childMask = childMask;
             for (int i = 0; i < 8; ++i) {
-                if ((childMask >> i) & 1) {
-                    Vec3 childMin, childMax;
-                    for (int d = 0; d < Dim; ++d) {
-                        bool high = (i >> d) & 1;
-                        childMin[d] = high ? c[d] : b.first[d];
-                        childMax[d] = high ? b.second[d] : c[d];
-                    }
-                    store_[first + i] = OctreeNode(childMin, childMax);
-                    deserializeSubtree(in, first + i);
-                }
+                if (!((childMask >> i) & 1)) continue;
+                store_[first + i] = OctreeNode(*nodeAt(idx), i);
+                deserializeSubtree(in, first + i);
+                growOverhang(idx, store_[first + i].overhang);
             }
         }
         OctreeNode* n = nodeAt(idx);
         n->setLoaded(true);
         n->setDirty(false);
+        n->setChanged(true);
     }
 
     void clearDirtySubtree(uint32_t idx) {
@@ -277,7 +306,15 @@ private:
         if (!n) return false;
         std::ofstream out(n->getRegionPath(storagepath), std::ios::binary);
         if (!out) return false;
-        serializeSubtree(out, idx);
+        const WorldBox region = n->bounds();
+        serializeSubtree(out, idx, region);
+        std::vector<uint32_t> places;
+        bricksIn(root_, region, places);
+        std::vector<std::shared_ptr<NodeData>> hangingIn;
+        for (uint32_t p : places)
+            if (!region.contains(placeOf(brickPlaces_[p])) || double(brickPlaces_[p].edge()) * WORLD_UNITS > std::exp2(n->level + 1))
+                VoxelInBrick(brickPlaces_[p], region, hangingIn);
+        writeVoxels(out, hangingIn);
         clearDirtySubtree(idx);
         return true;
     }
@@ -289,37 +326,99 @@ private:
         std::ifstream in(n->getRegionPath(storagepath), std::ios::binary);
         if (!in) return false;
         deserializeSubtree(in, idx);
+        for (const std::shared_ptr<NodeData>& pt : readVoxels(in)) displaced_.push_back(pt);
         nodeAt(idx)->setLoaded(true);
+        if (offloadedNodes_ > 0) --offloadedNodes_;
+        insertDisplaced();
         return true;
     }
 
-    ///@brief Deep-copies a subtree from another octree's store into this one.
-    uint32_t cloneSubtree(const Octree& other, uint32_t srcIdx) {
+    ///@brief Deep-copies a subtree from another octree's store into a node of this one. Bonds and bricks are left out
+    void cloneSubtree(const Octree& other, uint32_t srcIdx, uint32_t dst) {
         const OctreeNode* src = other.store_.ptr(srcIdx);
-        if (!src) return INVALID_IDX;
+        store_[dst] = *src;
+        store_[dst].firstChild = INVALID_IDX;
+        store_[dst].pointBlock = INVALID_IDX;
+        store_[dst].lodIdx = INVALID_IDX;
+        store_[dst].firstBrick = INVALID_IDX;
 
-        uint32_t dst = store_.add(*src);
-        OctreeNode* d = nodeAt(dst);
-        d->firstChild = INVALID_IDX;
-        d->pointBlock = INVALID_IDX;
-        d->lodIdx = INVALID_IDX;
-
-        auto pts = other.store_.points.get(src->pointBlock);
+        std::vector<std::shared_ptr<NodeData>> pts = other.pointsOf(srcIdx);
+        std::erase(pts, nullptr);
+        for (std::shared_ptr<NodeData>& pt : pts) {
+            pt = std::make_shared<NodeData>(*pt);
+            pt->object = getOrCreateObject(pt->objectId()).get();
+            if (!pt->physics.empty()) {
+                pt->physics->bondHead = INVALID_IDX;
+                pt->physics->bondsBuilt = false;
+            }
+            if (!pt->isStatic()) activePhysicsNodes_.push_back(pt);
+        }
         if (!pts.empty()) setPoints(dst, pts);
 
-        if (!src->isLeaf() && src->firstChild != INVALID_IDX) {
-            uint32_t first = store_.allocChildren();
-            nodeAt(dst)->firstChild = first;
-            nodeAt(dst)->childMask = src->childMask;
-            for (int i = 0; i < 8; ++i) {
-                if (!((src->childMask >> i) & 1)) continue;
-                uint32_t sub = cloneSubtree(other, src->firstChild + i);
-                if (sub != INVALID_IDX) {
-                    store_[first + i] = store_[sub];
-                }
-            }
+        if (src->isLeaf() || src->firstChild == INVALID_IDX) return;
+        const uint32_t first = store_.allocChildren();
+        store_[dst].firstChild = first;
+        for (int i = 0; i < 8; ++i)
+            if (src->hasChild(i)) cloneSubtree(other, src->firstChild + i, first + i);
+    }
+
+    ///@brief Copies everything in the other tree. This one has to be empty
+    void copyContents(const Octree& other) {
+        TreeUse use(other.gate_);
+        limits_ = other.limits_;
+        nextObjId = other.nextObjId;
+        {
+            s_lock lockOther(other.objectsMutex_);
+            u_lock lockThis(objectsMutex_);
+            objects_.clear();
+            for (const auto& pair : other.objects_) objects_[pair.first] = std::make_shared<GridObject>(*pair.second);
         }
-        return dst;
+        {
+            s_lock lockOther(other.renderMaterials_.mutex);
+            u_lock lockThis(renderMaterials_.mutex);
+            renderMaterials_.materials = other.renderMaterials_.materials;
+            renderMaterials_.matMap = other.renderMaterials_.matMap;
+            renderMaterials_.version = other.renderMaterials_.version;
+        }
+        store_.clear();
+        root_ = INVALID_IDX;
+        if (other.root_ != INVALID_IDX) {
+            root_ = store_.add(OctreeNode());
+            cloneSubtree(other, other.root_, root_);
+        }
+        brickWorld_ = other.brickWorld_;
+        compactedCount_ = other.compactedCount_;
+        insertAllBricks();
+        bricksDirty_ = true;
+    }
+
+    ///@brief Takes everything out of the other tree
+    void takeContents(Octree& other) {
+        root_ = std::exchange(other.root_, INVALID_IDX);
+        store_.clear();
+        store_.swap(other.store_);
+        limits_ = other.limits_;
+        nextObjId = other.nextObjId;
+        {
+            u_lock lockOther(other.objectsMutex_);
+            u_lock lockThis(objectsMutex_);
+            objects_ = std::move(other.objects_);
+            removedObjects_ = std::move(other.removedObjects_);
+        }
+        {
+            u_lock lockOther(other.renderMaterials_.mutex);
+            u_lock lockThis(renderMaterials_.mutex);
+            renderMaterials_.materials = std::move(other.renderMaterials_.materials);
+            renderMaterials_.matMap = std::move(other.renderMaterials_.matMap);
+            renderMaterials_.version = other.renderMaterials_.version;
+        }
+        activePhysicsNodes_ = std::move(other.activePhysicsNodes_);
+        brickWorld_ = std::exchange(other.brickWorld_, BrickWorld());
+        brickPlaces_ = std::exchange(other.brickPlaces_, {});
+        freeBrickPlaces_ = std::exchange(other.freeBrickPlaces_, {});
+        compactedCount_ = std::exchange(other.compactedCount_, 0);
+        other.size = 0;
+        bricksDirty_ = true;
     }
 
     bool subtreeFullyLoaded(uint32_t idx) const {
@@ -334,7 +433,7 @@ private:
     }
     
     ///@brief Total number of elements/points in the octree
-    size_t size;
+    std::atomic<size_t> size;
     
     ///@brief Maximum allowed points inside a single leaf node before splitting
     size_t maxPointsPerNode;
@@ -344,11 +443,12 @@ private:
     
     ///@brief Hash map storing managed GridObjects by their ID
     std::unordered_map<int, std::shared_ptr<GridObject>> objects_;
+    std::vector<std::shared_ptr<GridObject>> removedObjects_;
     
     ///@brief Mutex securing read/write operations to the objects map
     mutable std::shared_mutex objectsMutex_;
 
-    ///@property One size scan at a time: optimize() runs them on the worker thread
+    ///@property One size scan at a time
     mutable std::mutex voxelSizeScanMutex_;
 
     ///@brief One object of a size scan
@@ -364,7 +464,7 @@ private:
         if (n->isLoaded()) {
             for (const std::shared_ptr<NodeData>& pt : pointsOf(idx)) {
                 if (!pt || pt->size <= 0.0f) continue;
-                typename std::unordered_map<int, VoxelSizeScan>::iterator it = scans.find(pt->objectId);
+                typename std::unordered_map<int, VoxelSizeScan>::iterator it = scans.find(pt->objectId());
                 if (it == scans.end()) continue;
                 float& smallest = it->second.smallest;
                 if (smallest <= 0.0f || pt->size < smallest) smallest = pt->size;
@@ -393,7 +493,11 @@ private:
             }
         }
         if (scans.empty()) return;
-        for (auto& kv : scans) kv.second.object->beginVoxelSizeScan();
+        for (auto& kv : scans) {
+            kv.second.object->beginVoxelSizeScan();
+            const std::unordered_map<int, BrickObject>::const_iterator bricks = brickWorld_.objects.find(kv.first);
+            if (bricks != brickWorld_.objects.end() && bricks->second.compacted > 0) kv.second.smallest = bricks->second.voxelSize;
+        }
         scanVoxelSizes(root_, scans);
         for (auto& kv : scans) kv.second.object->endVoxelSizeScan(kv.second.smallest);
     }
@@ -466,11 +570,29 @@ private:
     ///@brief Toggles automatic background optimization of the octree
     std::atomic<bool> autoOptimize_{true};
     
+    ///@property How often the worker looks for voxels that came to rest
+    static constexpr std::chrono::seconds AUTO_OPTIMIZE_EVERY{60};
+
+    ///@property Keeps the worker out of the tree while other threads use it
+    mutable TreeGate gate_;
+
     ///@brief Prevents multiple overlapping streaming requests
     std::atomic<bool> streamingQueued_{false};
     
     ///@brief Incremental counter for keeping track of rendering frames
     std::atomic<uint32_t> frameCounter_{0};
+
+    ///@property Nodes whose voxels are only on disk. Streaming has nothing to do without any
+    std::atomic<size_t> offloadedNodes_{0};
+
+    ///@property Where the camera was when streaming last went over the tree. It goes again a meter further on
+    Vec3 streamedFrom_ = Vec3::Constant(std::numeric_limits<float>::infinity());
+
+    ///@property Streaming and optimize() build LOD voxels
+    bool lodVoxels_ = false;
+
+    ///@property One region is read from disk at a time
+    std::recursive_mutex regionMutex_;
 
     ///@brief Minimum volume threshold for generating LOD blocks
     float minLodVolume_ = 0.0f;
@@ -554,7 +676,7 @@ private:
             enqueueTask([this, idx]() {
                 bool justLoaded = false;
                 {
-                    u_lock nlock(store_.stripe(idx));
+                    std::lock_guard<std::recursive_mutex> lock(regionMutex_);
                     OctreeNode* n = nodeAt(idx);
                     if (n && !n->isLoaded()) {
                         loadRegion(idx);
@@ -563,13 +685,13 @@ private:
                     if (n) n->setLoadQueued(false);
                 }
                 if (justLoaded) {
-                    ensureLOD(idx);
+                    if (lodVoxels_) ensureLOD(idx);
                     bricksDirty_ = true;
                 }
             });
         } else {
             {
-                u_lock nlock(store_.stripe(idx));
+                std::lock_guard<std::recursive_mutex> lock(regionMutex_);
                 OctreeNode* n = nodeAt(idx);
                 if (n && !n->isLoaded()) {
                     loadRegion(idx);
@@ -577,7 +699,7 @@ private:
                 }
                 if (n) n->setLoadQueued(false);
             }
-            if (nodeAt(idx)->isLoaded()) ensureLOD(idx);
+            if (lodVoxels_ && nodeAt(idx)->isLoaded()) ensureLOD(idx);
         }
     }
 
@@ -585,14 +707,12 @@ private:
     void startWorkerThread() {
         stopWorker_.store(false);
         workerThread_ = std::thread([this]() {
-            auto lastOptimize = std::chrono::steady_clock::now();
+            auto nextOptimize = std::chrono::steady_clock::now() + AUTO_OPTIMIZE_EVERY;
             while (true) {
                 std::function<void()> task;
                 {
                     std::unique_lock<std::mutex> lock(taskMutex_);
-                    auto nextOptimize = lastOptimize + std::chrono::seconds(60);
-                    
-                    bool timedOut = !taskCV_.wait_until(lock, nextOptimize, [this] { 
+                    taskCV_.wait_until(lock, nextOptimize, [this] { 
                         return stopWorker_ || !taskQueue_.empty(); 
                     });
                     
@@ -601,14 +721,15 @@ private:
                     if (!taskQueue_.empty()) {
                         task = std::move(taskQueue_.front());
                         taskQueue_.pop();
-                    } else if (timedOut && autoOptimize_) {
-                        task = [this]() { this->optimize(); };
-                        lastOptimize = std::chrono::steady_clock::now();
                     }
                 }
                 if (task) {
+                    TreeChange change(gate_);
                     task();
-                    lastOptimize = std::chrono::steady_clock::now();
+                }
+                if (std::chrono::steady_clock::now() >= nextOptimize) {
+                    if (autoOptimize_) optimizeInBackground();
+                    nextOptimize = std::chrono::steady_clock::now() + AUTO_OPTIMIZE_EVERY;
                 }
             }
         });
@@ -623,93 +744,29 @@ private:
         }
     }
 
-    ///@brief Computes the combined bounding box of multiple points
-    ///@param nodes List of node data pointers
-    ///@return The overall bounding box enclosing all points
-    inline BoundingBox getNodesBounds(const std::vector<std::shared_ptr<NodeData>>& nodes) const {
-        if (nodes.empty()) return {Vec3::Zero(), Vec3::Zero()};
-        BoundingBox bounds = nodes[0]->getCubeBounds();
-        for (size_t i = 1; i < nodes.size(); ++i) {
-            BoundingBox cb = nodes[i]->getCubeBounds();
-            bounds.first = bounds.first.cwiseMin(cb.first);
-            bounds.second = bounds.second.cwiseMax(cb.second);
-        }
+    WorldBox getNodesBounds(const std::vector<std::shared_ptr<NodeData>>& nodes) const {
+        WorldBox bounds;
+        for (const std::shared_ptr<NodeData>& n : nodes) bounds.extend(n->box());
         return bounds;
     }
-    
-    ///@brief Recursively searches for the deepest shared parent octree node containing the defined Min and Max positions
-    ///@param Min the lower-bound corner of the search region
-    ///@param Max the upper-bound corner of the search region
-    ///@param current The current evaluation node
-    ///@param depth Tracks the recursive depth offset output
-    ///@return A pointer to the highest shared node
-    inline uint32_t getHighestCommonNodeRecursive(const Vec3& Min, const Vec3& Max, uint32_t current, int& depth) const {
-        const OctreeNode* n = nodeAt(current);
-        if (!n) return current;
-        depth++;
-        uint8_t mcell = getOctant(Min, n->center);
-        if (mcell == getOctant(Max, n->center) && n->hasChild(mcell)) {
-            return getHighestCommonNodeRecursive(Min, Max, n->firstChild + mcell, depth);
+
+    ///@brief The deepest node that covers a box
+    uint32_t getHighestCommonNode(const WorldBox& bounds) const {
+        uint32_t current = root_;
+        for (const OctreeNode* n = nodeAt(current); n && !bounds.isEmpty(); n = nodeAt(current)) {
+            const int octant = n->octantOf(bounds.min());
+            if (octant != n->octantOf(bounds.max()) || !n->hasChild(octant)) break;
+            current = n->firstChild + octant;
         }
-        depth--;
         return current;
     }
 
-    ///@brief Searches for the deepest shared parent octree node encapsulating the given bounding box
-    ///@param bounds The bounding box to encompass
-    ///@param current The current evaluation node
-    ///@param currentDepth Current depth layer
-    ///@param outDepth Tracks the final derived recursive depth
-    ///@return A pointer to the highest shared node
-    uint32_t getHighestCommonNode(const BoundingBox& bounds, uint32_t current, int currentDepth, int& outDepth) const {
-        const OctreeNode* n = nodeAt(current);
-        if (!n || n->isLeaf()) {
-            outDepth = currentDepth;
-            return current;
-        }
-        for (int i = 0; i < 8; ++i) {
-            if (n->hasChild(i)) {
-                BoundingBox cb = createChildBounds(n, i);
-                if (boxContainsBox(cb, bounds)) {
-                    return getHighestCommonNode(bounds, n->firstChild + i, currentDepth + 1, outDepth);
-                }
-            }
-        }
-        outDepth = currentDepth;
-        return current;
-    }
-
-    ///@brief Derives the bounds from a list of positions and finds the deepest common node
-    ///@param positions Set of 3D spatial positions
-    ///@param current The current search node
-    ///@param depth Reference to write final relative tree depth
-    ///@return A pointer to the deepest shared node
-    uint32_t getHighestCommonNode(const std::vector<Vec3>& positions, uint32_t current, int& depth) const {
-        if (current == INVALID_IDX) current = root_;
-        Vec3 min = positions[0];
-        Vec3 max = positions[0];
-        for (const auto& pos : positions) {
-            min = min.cwiseMin(pos);
-            max = max.cwiseMax(pos);
-        }
-
-        return getHighestCommonNodeRecursive(min, max, current, depth);
-    }
-
-    ///@brief Derives the bounds from a list of nodes and finds the deepest common node
-    ///@param nodes Set of NodeData instances
-    ///@param current The current search node
-    ///@param depth Reference to write final relative tree depth
-    ///@return A pointer to the deepest shared node
-    uint32_t getHighestCommonNode(const std::vector<std::shared_ptr<NodeData>>& nodes, uint32_t current, int& depth) const {
-        if (current == INVALID_IDX) current = root_;
-        Vec3 min = nodes[0]->position;
-        Vec3 max = nodes[0]->position;
-        for (const auto& node : nodes) {
-            min = min.cwiseMin(node->position);
-            max = max.cwiseMax(node->position);
-        }
-        return getHighestCommonNodeRecursive(min, max, current, depth);
+    ///@brief Records in a node how far its voxels stick out
+    void growOverhang(uint32_t idx, float reach) {
+        OctreeNode* node = nodeAt(idx);
+        if (reach <= node->overhang) return;
+        u_lock lock(store_.stripe(idx));
+        node->overhang = std::max(node->overhang, reach);
     }
 
     ///@brief Recursively drops every point matching the given objectId starting from a node
@@ -727,7 +784,7 @@ private:
             auto pts = pointsOf(idx);
             size_t oldSize = pts.size();
             std::erase_if(pts, [objectId](const auto& pt) {
-                return pt && pt->objectId == objectId;
+                return pt && pt->objectId() == objectId;
             });
             removed += oldSize - pts.size();
             if (oldSize != pts.size()) setPoints(idx, pts);
@@ -742,7 +799,7 @@ private:
         
         if (removed > 0) {
             u_lock lock(store_.stripe(idx));
-            node->lodIdx = INVALID_IDX;
+            dropLod(idx);
             node->setDirty(true);
         }
         return removed;
@@ -762,7 +819,6 @@ private:
             u_lock lock(store_.stripe(idx));
             auto pts = pointsOf(idx);
             size_t oldSize = pts.size();
-            // Was a no-op before: the lambda never returned its predicate.
             std::erase_if(pts, [&nodesToRemove](const auto& pt) {
                 return nodesToRemove.find(pt) != nodesToRemove.end();
             });
@@ -779,7 +835,7 @@ private:
 
         if (removed > 0) {
             u_lock lock(store_.stripe(idx));
-            node->lodIdx = INVALID_IDX;
+            dropLod(idx);
             node->setDirty(true);
         }
         return removed;
@@ -821,17 +877,21 @@ public:
     ///@param objectId The target object ID
     ///@return True if successfully removed at least some related components
     bool removeObject(int objectId) {
+        TreeUse use(gate_);
         bricksDirty_ = true;
-        std::vector<std::shared_ptr<NodeData>> nodes;
-        uint32_t startNode = collectNodesByObjectId(objectId, nodes);
-        if (nodes.empty()) return false;
-
-        size_t removed = removeObjectBatchRecursive(startNode, objectId);
+        const std::shared_ptr<GridObject> obj = getObject(objectId);
+        if (!obj) return false;
+        const size_t removed = removeBricks(objectId) + removeObjectBatchRecursive(getHighestCommonNode(obj->extent), objectId);
+        if (removed == 0) return false;
         size -= removed;
 
         {
             u_lock lock(objectsMutex_);
-            objects_.erase(objectId);
+            auto it = objects_.find(objectId);
+            if (it != objects_.end()) {
+                removedObjects_.push_back(std::move(it->second));
+                objects_.erase(it);
+            }
         }
         return true;
     }
@@ -1052,139 +1112,140 @@ private:
     ///@brief Precalculated square of keepDistance_
     float keepDistSq = keepDistance_ * keepDistance_;
 
-    ///@brief Finds which octant index a coordinate lands into based on a core point
-    ///@param point Coordinate being tested
-    ///@param center The dividing pivot coordinate
-    ///@return Binary bitmasked octant slot [0..7]
-    inline uint8_t getOctant(const Vec3& point, const Vec3& center) const {
-        return (point[0] >= center[0]) | ((point[1] >= center[1]) << 1) | ((point[2] >= center[2]) << 2);
+    ///@property The bricks listed in the nodes, and the free entries
+    std::vector<BrickPlace_<T>> brickPlaces_;
+    std::vector<uint32_t> freeBrickPlaces_;
+
+    ///@property Voxels that are only in bricks
+    size_t compactedCount_ = 0;
+    ///@property Voxels are moved into bricks every time this many were inserted
+    static constexpr size_t COMPACT_INTERVAL = 100000;
+    std::atomic<size_t> insertedSinceCompacting_{0};
+
+    ///@property A node with more hands them down
+    static constexpr size_t BRICKS_PER_NODE = 4;
+
+    size_t brickCountOf(uint32_t idx) const {
+        size_t n = 0;
+        for (uint32_t p = nodeAt(idx)->firstBrick; p != INVALID_IDX; p = brickPlaces_[p].next) ++n;
+        return n;
     }
 
-    ///@brief Constructs the specific cubic bounding dimensions for an explicit child index
-    ///@param node The active parent node
-    ///@param octant Index ID mapping the 3D grid [0..7]
-    ///@return Bounding min/max array for the child zone
-    inline BoundingBox createChildBounds(const OctreeNode* node, uint8_t octant) const {
-        Vec3 childMin, childMax;
-        const Vec3& center = node->center;
-        const BoundingBox bounds = node->bounds();
-        
-        childMin[0] = (octant & 1) ? center[0] : bounds.first[0];
-        childMax[0] = (octant & 1) ? bounds.second[0] : center[0];
-        
-        childMin[1] = (octant & 2) ? center[1] : bounds.first[1];
-        childMax[1] = (octant & 2) ? bounds.second[1] : center[1];
-        
-        childMin[2] = (octant & 4) ? center[2] : bounds.first[2];
-        childMax[2] = (octant & 4) ? bounds.second[2] : center[2];
-
-        return {childMin, childMax};
-    }
-
-    ///@brief Determines if bounding box A overlaps bounding box B
-    ///@param a Reference box A
-    ///@param b Reference box B
-    ///@return True if their volumes intersect
-    inline bool boxIntersectsBox(const BoundingBox& a, const BoundingBox& b) const {
-        return ((a.first.array() <= b.second.array()) && (a.second.array() >= b.first.array())).all();
-    }
-
-    ///@brief Verifies if bounding box Inner is totally encapsulated by box Outer
-    ///@param outer Evaluation perimeter
-    ///@param inner Geometry being enclosed
-    ///@return True if the entire inner box resides inside the outer box limits
-    inline bool boxContainsBox(const BoundingBox& outer, const BoundingBox& inner) const {
-        return ((inner.first.array() >= outer.first.array()) && (inner.second.array() <= outer.second.array())).all();
-    }
-
-    ///@brief Subdivides an active leaf node into 8 smaller octant child nodes
-    ///@param node The full node pending division
-    ///@param depth Internal recursive tracker
-    void splitNodeRecursive(uint32_t idx, int depth) {
-        OctreeNode* node = nodeAt(idx);
-        if (!node) return;
+    ///@brief Splits a leaf into 8 and hands its voxels and bricks down
+    void splitNodeRecursive(uint32_t idx) {
+        if (!nodeAt(idx) || nodeAt(idx)->level == 0) return;
 
         uint32_t first = store_.allocChildren();
         if (first == INVALID_IDX) return;
+        const OctreeNode* node = nodeAt(idx);
+        for (int i = 0; i < 8; ++i) store_[first + i] = OctreeNode(*node, i);
 
-        for (int i = 0; i < 8; ++i) {
-            BoundingBox cb = createChildBounds(node, i);
-            store_[first + i] = OctreeNode(cb.first, cb.second);
-        }
-
-        auto pts = pointsOf(idx);
         std::vector<std::shared_ptr<NodeData>> keep;
-        keep.reserve(pts.size());
         std::array<std::vector<std::shared_ptr<NodeData>>, 8> buckets;
-
-        for (auto& pointData : pts) {
+        for (std::shared_ptr<NodeData>& pointData : pointsOf(idx)) {
             if (!pointData) continue;
-            BoundingBox cubeBounds = pointData->getCubeBounds();
-            uint8_t targetIndex = getOctant(pointData->position, node->center);
-            if (boxContainsBox(store_[first + targetIndex].bounds(), cubeBounds)) {
-                buckets[targetIndex].emplace_back(std::move(pointData));
-            } else {
-                keep.emplace_back(std::move(pointData));
-            }
+            std::vector<std::shared_ptr<NodeData>>& to = node->passesDown(pointData->size) ? buckets[node->octantOf(pointData->place())] : keep;
+            to.emplace_back(std::move(pointData));
         }
 
-        node = nodeAt(idx);
-        node->firstChild = first;
-        node->childMask = 0xFF;
-        node->setLeaf(false);
+        nodeAt(idx)->firstChild = first;
+        nodeAt(idx)->childMask = 0xFF;
+        nodeAt(idx)->setLeaf(false);
         setPoints(idx, keep);
-
-        for (int i = 0; i < 8; ++i) {
-            if (!buckets[i].empty()) setPoints(first + i, buckets[i]);
+        for (uint32_t p = std::exchange(nodeAt(idx)->firstBrick, INVALID_IDX), next; p != INVALID_IDX; p = next) {
+            next = brickPlaces_[p].next;
+            if (!brickPlaces_[p].get()) freeBrickPlaces_.push_back(p);
+            else listBrick(nodeAt(idx)->passesDown(brickPlaces_[p].edge()) ? first + nodeAt(idx)->octantOf(placeOf(brickPlaces_[p])) : idx, p);
         }
 
         for (int i = 0; i < 8; ++i) {
-            if (pointCountOf(first + i) > maxPointsPerNode) {
-                splitNodeRecursive(first + i, depth + 1);
+            store_[first + i].setChanged(nodeAt(idx)->isChanged());
+            for (const std::shared_ptr<NodeData>& p : buckets[i]) store_[first + i].overhang = std::max(store_[first + i].overhang, p->halfWidth());
+            if (!buckets[i].empty()) setPoints(first + i, buckets[i]);
+            if (isFull(first + i)) splitNodeRecursive(first + i);
+        }
+    }
+
+    bool isFull(uint32_t idx) const { return pointCountOf(idx) > maxPointsPerNode || brickCountOf(idx) > BRICKS_PER_NODE; }
+
+    ///@brief The middle of a brick, or the nearest place in the world: a brick can hang over its edge
+    WorldPoint placeOf(const BrickPlace_<T>& place) const { return place.middle().cwiseMax(limits_.min()).cwiseMin(limits_.max()); }
+
+    ///@brief How far a brick sticks out from its place, along any axis
+    float overhangOf(const BrickPlace_<T>& place) const {
+        return place.halfWidth() + float((place.middle().template cast<double>() - placeOf(place).template cast<double>()).cwiseAbs().maxCoeff() / WORLD_UNITS);
+    }
+
+    void listBrick(uint32_t idx, uint32_t place) {
+        BrickPlace_<T>& of = brickPlaces_[place];
+        growOverhang(idx, overhangOf(of));
+        of.next = std::exchange(nodeAt(idx)->firstBrick, place);
+    }
+
+    ///@brief Puts a brick in the smallest node that holds its middle and is not smaller than it
+    void insertBrick(GridObject& object, BrickObject& bricks, uint32_t brick) {
+        uint32_t place = uint32_t(brickPlaces_.size());
+        if (freeBrickPlaces_.empty()) brickPlaces_.emplace_back();
+        else {
+            place = freeBrickPlaces_.back();
+            freeBrickPlaces_.pop_back();
+        }
+        brickPlaces_[place] = BrickPlace_<T>{&object, &bricks, bricks.bricks[brick].key, brick, INVALID_IDX};
+        bricks.bricks[brick].place = place;
+        const WorldPoint at = placeOf(brickPlaces_[place]);
+        const float edge = brickPlaces_[place].edge(), overhang = overhangOf(brickPlaces_[place]);
+        uint32_t idx = root_;
+        for (const OctreeNode* node = nodeAt(idx); !node->isLeaf() && node->passesDown(edge); node = nodeAt(idx)) {
+            const int octant = node->octantOf(at);
+            if (!node->hasChild(octant)) break;
+            growOverhang(idx, overhang);
+            idx = node->firstChild + octant;
+        }
+        listBrick(idx, place);
+        if (nodeAt(idx)->isLeaf() && isFull(idx)) splitNodeRecursive(idx);
+    }
+
+    void forgetBricks() {
+        brickWorld_ = BrickWorld();
+        brickPlaces_.clear();
+        freeBrickPlaces_.clear();
+        compactedCount_ = 0;
+    }
+
+    void insertAllBricks() {
+        brickPlaces_.clear();
+        freeBrickPlaces_.clear();
+        for (std::pair<const int, BrickObject>& o : brickWorld_.objects) {
+            const std::shared_ptr<GridObject> object = getObject(o.first);
+            for (uint32_t i = 0; i < o.second.bricks.size(); ++i) {
+                Brick& b = o.second.bricks[i];
+                b.place = INVALID_IDX;
+                if (object && b.occ != b.inTree) insertBrick(*object, o.second, i);
             }
         }
     }
-    
-    ///@brief Steps down tree paths attempting to graft new node point data accurately
-    ///@param node Base node validating geometric rules
-    ///@param pointData Populated element to be stored
-    ///@param depth Hierarchy loop tracker
-    ///@return True if insertion successfully found an appropriate branch
-    inline bool insertRecursive(uint32_t idx, const std::shared_ptr<NodeData>& pointData, int depth) {
-        if (idx == INVALID_IDX) return false;
-        ensureLoaded(idx);
+
+    ///@brief Puts a voxel in the smallest node that holds its center and is not smaller than it
+    bool insertRecursive(uint32_t idx, const std::shared_ptr<NodeData>& pointData) {
         OctreeNode* node = nodeAt(idx);
-        if (!node) return false;
+        const WorldPoint at = pointData->place();
+        if (!node || !limits_.contains(at) || !node->contains(at)) return false;
 
-        BoundingBox cubeBounds = pointData->getCubeBounds();
-        if (!boxContainsBox(node->bounds(), cubeBounds)) return false;
-
-        node->lodIdx = INVALID_IDX;
-
-        if (node->isLeaf() && pointCountOf(idx) >= maxPointsPerNode) {
-            splitNodeRecursive(idx, depth);
+        const float reach = pointData->halfWidth(), size = pointData->size;
+        while (true) {
+            if (!node->isLoaded()) ensureLoaded(idx);
+            dropLod(idx);
+            node->setChanged(true);
+            if (reach > node->overhang) growOverhang(idx, reach);
+            if (node->isLeaf() && pointCountOf(idx) >= maxPointsPerNode) splitNodeRecursive(idx);
+            const int octant = node->octantOf(at);
+            if (node->isLeaf() || !node->hasChild(octant) || !node->passesDown(size)) break;
+            idx = node->firstChild + octant;
             node = nodeAt(idx);
         }
-
-        if (node->isLeaf()) {
-            u_lock lock(store_.stripe(idx));
-            node->pointBlock = store_.points.push(node->pointBlock, pointData);
-            node->setDirty(true);
-            return true;
-        }
-
-        uint8_t targetIndex = getOctant(pointData->position, node->center);
-        bool insertedInChild = false;
-        if (node->hasChild(targetIndex)) {
-            insertedInChild = insertRecursive(node->firstChild + targetIndex, pointData, depth);
-        }
-
-        if (!insertedInChild) {
-            node = nodeAt(idx);
-            u_lock lock(store_.stripe(idx));
-            node->pointBlock = store_.points.push(node->pointBlock, pointData);
-            node->setDirty(true);
-        }
+        u_lock lock(store_.stripe(idx));
+        node->pointBlock = store_.points.push(node->pointBlock, pointData);
+        node->setDirty(true);
         return true;
     }
 
@@ -1192,10 +1253,10 @@ private:
     ///@param node Scope root node
     ///@param bounds Targeted refresh footprint
     ///@return True if any bounding intersection verified cleanup
-    bool invalidateNodeLODRecursive(uint32_t idx, const BoundingBox& bounds) {
+    bool invalidateNodeLODRecursive(uint32_t idx, const WorldBox& bounds) {
         OctreeNode* node = nodeAt(idx);
         if (!node) return false;
-        if (!boxIntersectsBox(node->bounds(), bounds)) return false;
+        if (!node->bounds().intersects(bounds)) return false;
         ensureLoaded(idx);
         node = nodeAt(idx);
 
@@ -1203,7 +1264,7 @@ private:
         safeChildren.fill(INVALID_IDX);
         {
             u_lock lock(store_.stripe(idx));
-            node->lodIdx = INVALID_IDX;
+            dropLod(idx);
             node->setDirty(true);
             if (!node->isLeaf()) {
                 for (int i = 0; i < 8; ++i) {
@@ -1224,7 +1285,7 @@ private:
     ///@param pointData The modified memory node mapping out invalidation zone
     void invalidateLODForPoint(const std::shared_ptr<NodeData>& pointData) {
         if (root_ != INVALID_IDX && pointData) {
-            invalidateNodeLODRecursive(root_, pointData->getCubeBounds());
+            invalidateNodeLODRecursive(root_, pointData->box());
         }
     }
 
@@ -1232,7 +1293,7 @@ private:
     ///       proxies over it and re-rasterizes it into the brick world, so the next frame shows it
     void brickRefreshVoxel(const std::shared_ptr<NodeData>& pointData) {
         invalidateLODForPoint(pointData);
-        if (pointData) brickMoveVoxel(*pointData, pointData->position);
+        if (pointData) brickMoveVoxel(*pointData, pointData->local);
     }
 
     ///@brief Repopulates LOD proxies utilizing volumetric rendering logic
@@ -1245,10 +1306,10 @@ private:
 
         const auto nodePoints = pointsOf(idx);
 
-        if (node->isLeaf()) {
+        if (node->isLeaf() && node->firstBrick == INVALID_IDX) {
             if (nodePoints.empty()) {
                 auto lod = std::make_shared<NodeData>();
-                lod->position = node->center;
+                lod->setPosition(worldMeters(node->center));
                 setLod(idx, lod);
                 return;
             } else if (nodePoints.size() == 1) {
@@ -1261,7 +1322,7 @@ private:
                     }
                 }
                 auto lod = std::make_shared<NodeData>();
-                lod->position = node->center;
+                lod->setPosition(worldMeters(node->center));
                 setLod(idx, lod);
                 return;
             }
@@ -1278,13 +1339,13 @@ private:
         float totalVolume = 0.0;
         int count = 0;
 
-        auto accumulate = [&](const std::shared_ptr<NodeData>& item) {
+        auto accumulate = [&](const std::shared_ptr<NodeData>& item, float times = 1.0f) {
             if (!item || !item->isActive() || !item->isVisible()) return;
-            float v = item->size * item->size * item->size;
+            float v = item->size * item->size * item->size * times;
             if (v <= 0.0) return;
 
             totalVolume += v;
-            avgPos += item->position * v;
+            avgPos += item->position() * v;
             avgColor += item->color() * v;
             
             RenderMaterial mat = renderMaterials_.get(item->renderMatIdx);
@@ -1300,6 +1361,19 @@ private:
         };
 
         for (const auto& pt : nodePoints) accumulate(pt);
+        for (uint32_t p = node->firstBrick; p != INVALID_IDX; p = brickPlaces_[p].next) {
+            if (!brickPlaces_[p].get()) continue;
+            std::array<uint32_t, BRICK_PALETTE_MAX + 1> times{};
+            std::array<int, BRICK_PALETTE_MAX + 1> one{};
+            const Brick& b = *brickPlaces_[p].get();
+            for (int i = 0; i < BRICK_VOXELS; ++i) {
+                if (!b.isCompacted(i)) continue;
+                ++times[b.mat[i]];
+                one[b.mat[i]] = i;
+            }
+            for (size_t i = 1; i < times.size(); ++i)
+                if (times[i] > 0) accumulate(voxelOf(brickPlaces_[p], one[i]), float(times[i]));
+        }
 
         {
             const OctreeNode* n = nodeAt(idx);
@@ -1321,7 +1395,7 @@ private:
             double invVol = 1.0 / totalVolume;
             
             auto lod = std::make_shared<NodeData>();
-            lod->position = (avgPos * invVol);
+            lod->setPosition(avgPos * invVol);
             lod->size = std::cbrt(totalVolume);
 
             lod->setColor(avgColor * float(invVol));
@@ -1335,11 +1409,10 @@ private:
             
             lod->setActive(true);
             lod->setVisible(true);
-            lod->objectId = -1;
             setLod(idx, lod);
         } else {
             auto lod = std::make_shared<NodeData>();
-            lod->position = node->center;
+            lod->setPosition(worldMeters(node->center));
             setLod(idx, lod);
         }
     }
@@ -1354,6 +1427,32 @@ private:
         for (int i = 0; i < 8; ++i) {
             if (node->hasChild(i)) loadSubtreeRecursive(node->firstChild + i);
         }
+    }
+
+    static Vec3 inverted(const Vec3& dir) { return (dir.array().abs() < 1e-12f).select(1e12f, dir.array().inverse()); }
+
+    ///@brief Where a ray crosses a cube
+    ///@param center From the ray's start
+    static bool crossesCube(const Vec3& center, float half, const Vec3& invDir, float& enter, float& leave) {
+        const Vec3 a = (center.array() - half) * invDir.array(), b = (center.array() + half) * invDir.array();
+        enter = a.cwiseMin(b).maxCoeff();
+        leave = a.cwiseMax(b).minCoeff();
+        return leave >= std::max(enter, 0.0f);
+    }
+
+    static bool crossesNode(const OctreeNode& node, const Eigen::Vector3d& from, const Vec3& invDir, float& enter, float& leave) {
+        const Vec3 center = (worldMeters(node.center) - from).template cast<float>();
+        const bool crosses = crossesCube(center, float(std::exp2(node.level) / WORLD_UNITS) * 1.0001f + node.overhang, invDir, enter, leave);
+        enter = std::max(enter, 0.0f);
+        return crosses;
+    }
+
+    bool isFluid(const NodeData& voxel, const std::vector<std::vector<PhysicsMaterial_>>* mats) const {
+        if (!mats) {
+            return voxel.object->getPhysicsMaterial(voxel.physMatIdx).type == BodyType::FLUID;
+        }
+        const size_t of = size_t(voxel.objectId() + 1);
+        return of < mats->size() && voxel.physMatIdx < (*mats)[of].size() && (*mats)[of][voxel.physMatIdx].type == BodyType::FLUID;
     }
 
     ///@brief Similar to loadSubtreeRecursive but explicitly invokes LOD generation concurrently
@@ -1378,7 +1477,8 @@ private:
         
         float minDistSq = 0.0f;
         float maxDistSq = 0.0f;
-        BoundingBox nb = node->bounds();
+        const WorldBox box = node->bounds();
+        const std::pair<Vec3, Vec3> nb(worldMeters(box.min()).template cast<float>(), worldMeters(box.max()).template cast<float>());
 
         for(int i = 0; i < Dim; ++i) {
             float v = camPos[i];
@@ -1414,7 +1514,8 @@ private:
         }
 
         if (maxDistSq <= maxDistSq_max && minDistSq > lodMinDistanceSq) {
-            loadAndLodSubtreeRecursive(idx);
+            if (lodVoxels_) loadAndLodSubtreeRecursive(idx);
+            else loadSubtreeRecursive(idx);
             return;
         }
         
@@ -1437,7 +1538,7 @@ private:
             return;
         }
 
-        if (minDistSq > lodMinDistanceSq) {
+        if (lodVoxels_ && minDistSq > lodMinDistanceSq) {
             ensureLOD(idx);
         } else {
             ensureLoaded(idx, true);
@@ -1453,105 +1554,450 @@ private:
         }
     }
 
-    ///@brief Pathfinding helper isolating specific point entities across distances
-    ///@param node Starting domain
-    ///@param pos The 3D position to match
-    ///@param objectId Target identity filter
-    ///@param tolerance Accepted drift scale
-    ///@return Located physical voxel data structure or nullptr
-    std::shared_ptr<NodeData> findRecursive(uint32_t idx, const Vec3& pos, int objectId, float tolerance) {
+    ///@property A voxel always counts as found this share of its size away from its center
+    static constexpr float SAME_PLACE = 0.01f;
+
+    ///@brief The voxel whose center is within tolerance of a position
+    ///@param box Around the position, tolerance to each side
+    ///@param objectId Negative for any object
+    std::shared_ptr<NodeData> findRecursive(uint32_t idx, const WorldBox& box, const ExactPosition& pos, int objectId, float tolerance) {
         const OctreeNode* node = nodeAt(idx);
-        if (!node || !node->contains(pos)) return nullptr;
-        ensureLoaded(idx, false);
-        node = nodeAt(idx);
+        if (!node) return nullptr;
+        const WorldPoint slack = WorldPoint::Constant(int(node->overhang * (2.0 * SAME_PLACE * WORLD_UNITS)) + 1);
+        if (!node->bounds().intersects(WorldBox(box.min() - slack, box.max() + slack))) return nullptr;
+        if (!node->isLoaded()) ensureLoaded(idx, false);
 
         for (const auto& pointData : pointsView(idx)) {
-            if (!pointData) continue;
-            if (pointData->objectId != objectId && objectId >= 0) continue;
-            float distSq = (pointData->position - pos).squaredNorm();
-            if (distSq <= tolerance * tolerance) return pointData;
+            if (!pointData || (objectId >= 0 && pointData->objectId() != objectId)) continue;
+            const float within = std::max(tolerance, pointData->size * SAME_PLACE);
+            if ((pointData->position() - pos).squaredNorm() <= within * within) return pointData;
         }
 
-        if (!node->isLeaf()) {
-            int octant = getOctant(pos, node->center);
-            if (node->hasChild(octant)) {
-                return findRecursive(node->firstChild + octant, pos, objectId, tolerance);
-            }
+        if (node->isLeaf()) return nullptr;
+        for (int i = 0; i < 8; ++i) {
+            if (!node->hasChild(i)) continue;
+            std::shared_ptr<NodeData> found = findRecursive(node->firstChild + i, box, pos, objectId, tolerance);
+            if (found) return found;
         }
         return nullptr;
     }
 
-    ///@brief Hunts and deletes explicit pointer references recursively
-    ///@param node Operation bounding parent
-    ///@param bounds Targeted boundary region containing element
-    ///@param targetPt Specific node item pointer targeting cleanup
-    ///@return True if an actual element erasure triggered
-    bool removeRecursive(uint32_t idx, const BoundingBox& bounds, const std::shared_ptr<NodeData>& targetPt) {
-        OctreeNode* node = nodeAt(idx);
-        if (!node || !boxIntersectsBox(node->bounds(), bounds)) return false;
+    ///@brief Lists the bricks that may touch a box
+    void bricksIn(uint32_t idx, const WorldBox& box, std::vector<uint32_t>& found) const {
+        const OctreeNode* node = nodeAt(idx);
+        const WorldPoint slack = WorldPoint::Constant(int(node->overhang * WORLD_UNITS) + 1);
+        if (!node->bounds().intersects(WorldBox(box.min() - slack, box.max() + slack))) return;
+        for (uint32_t p = node->firstBrick; p != INVALID_IDX; p = brickPlaces_[p].next)
+            if (brickPlaces_[p].get()) found.push_back(p);
+        if (node->isLeaf()) return;
+        for (int i = 0; i < 8; ++i)
+            if (node->hasChild(i)) bricksIn(node->firstChild + i, box, found);
+    }
+
+    ///@brief The voxels of a brick that are not in the tree and may have their middles within a radius of a point
+    ///@param local From the object's origin
+    static void voxelsNear(const BrickPlace_<T>& place, const Vec3& local, float radius, std::vector<int>& found) {
+        const Brick& b = *place.get();
+        const Eigen::Vector3i first = BrickObject::firstCell(place.key);
+        const Eigen::Vector3i lo = (place.bricks->toLattice(local - Vec3::Constant(radius)) - first).cwiseMax(0);
+        const Eigen::Vector3i hi = (place.bricks->toLattice(local + Vec3::Constant(radius)) - first).cwiseMin(BRICK_DIM - 1);
+        for (int z = lo.z(); z <= hi.z(); ++z)
+            for (int y = lo.y(); y <= hi.y(); ++y)
+                for (int x = lo.x(); x <= hi.x(); ++x)
+                    if (b.isCompacted(Brick::idx(x, y, z))) found.push_back(Brick::idx(x, y, z));
+    }
+
+    ///@brief A voxel of a brick by itself, as it would be in the tree
+    static std::shared_ptr<NodeData> voxelOf(const BrickPlace_<T>& place, int i) {
+        const Brick& b = *place.get();
+        const PaletteEntry& look = place.bricks->palette[b.mat[i]];
+        std::shared_ptr<NodeData> voxel = std::make_shared<NodeData>();
+        voxel->data = T{};
+        voxel->object = place.object;
+        voxel->local = place.bricks->voxelMiddle(b, i);
+        voxel->size = place.bricks->voxelSize;
+        voxel->rgba = look.colorRGBA8;
+        voxel->renderMatIdx = look.renderMatIdx;
+        voxel->physMatIdx = look.physMatIdx;
+        voxel->flags.store(uint8_t(ACTIVE_BIT | VISIBLE_BIT | STATIC_BIT | (look.flags & COLOR_BITS)), std::memory_order_relaxed);
+        voxel->setSettled(true);
+        return voxel;
+    }
+
+    ///@brief Moves a voxel from its brick into the tree, where it can be changed. The brick still shows it
+    std::shared_ptr<NodeData> takeOut(uint32_t place, int i) {
+        const BrickPlace_<T> from = brickPlaces_[place];
+        std::shared_ptr<NodeData> voxel = voxelOf(from, i);
+        from.bricks->bricks[from.brick].inTree[i >> 6] |= 1ull << (i & 63);
+        --from.bricks->compacted;
+        --compactedCount_;
+        insertRecursive(root_, voxel);
+        return voxel;
+    }
+
+    ///@brief Moves all of an object's voxels into the tree
+    void takeOutObject(int objectId) {
+        const std::unordered_map<int, BrickObject>::iterator of = brickWorld_.objects.find(objectId);
+        if (of == brickWorld_.objects.end() || of->second.compacted == 0) return;
+        for (const Brick& b : of->second.bricks)
+            for (int w = 0; w < BRICK_OCC_WORDS; ++w)
+                for (uint64_t bits = b.compacted(w); bits != 0u; bits &= bits - 1u) takeOut(b.place, w * 64 + std::countr_zero(bits));
+    }
+
+    ///@brief Deletes an object's bricks
+    ///@return How many voxels went with them
+    size_t removeBricks(int objectId) {
+        const std::unordered_map<int, BrickObject>::iterator of = brickWorld_.objects.find(objectId);
+        if (of == brickWorld_.objects.end()) return 0;
+        for (const Brick& b : of->second.bricks)
+            if (b.place != INVALID_IDX) brickPlaces_[b.place].brick = INVALID_IDX;
+        const size_t removed = of->second.compacted;
+        compactedCount_ -= removed;
+        brickWorld_.objects.erase(of);
+        return removed;
+    }
+
+    ///@brief Finds the voxel around a position, or with its middle within tolerance of it, in the bricks and moves it into the tree
+    std::shared_ptr<NodeData> findInBricks(const ExactPosition& pos, int objectId, float tolerance) {
+        if (compactedCount_ == 0) return nullptr;
+        std::vector<uint32_t> places;
+        bricksIn(root_, worldBox(pos, tolerance), places);
+        std::vector<int> voxels;
+        uint32_t from = INVALID_IDX;
+        int best = 0;
+        float nearest = std::numeric_limits<float>::max();
+        for (uint32_t p : places) {
+            const BrickPlace_<T>& place = brickPlaces_[p];
+            if (objectId >= 0 && place.object->id != objectId) continue;
+            const Vec3 local = place.object->toLocal(pos.exact());
+            const float size = place.bricks->voxelSize;
+            voxels.clear();
+            voxelsNear(place, local, std::max(tolerance, size * SAME_PLACE), voxels);
+            for (int i : voxels) {
+                const Vec3 to = place.bricks->voxelMiddle(*place.get(), i) - local;
+                const float distance = to.norm();
+                if (distance >= nearest || (distance > tolerance && to.cwiseAbs().maxCoeff() > size * (0.5f + SAME_PLACE))) continue;
+                nearest = distance;
+                from = p;
+                best = i;
+            }
+        }
+        return from == INVALID_IDX ? nullptr : takeOut(from, best);
+    }
+
+    ///@brief Finds the first voxel along a ray in a brick
+    ///@param start From the object's origin
+    ///@param ignored A cell of the object to pass through
+    ///@param nearest Only voxels nearer than this count. Gets the distance
+    ///@return The voxel, or -1
+    static int crossBrick(const BrickPlace_<T>& place, const Vec3& start, const Vec3& dir, const Vec3& invDir, const Eigen::Vector3i* ignored,
+                          bool resolvePenetration, float& nearest) {
+        const float size = place.bricks->voxelSize;
+        const Eigen::Vector3i first = BrickObject::firstCell(place.key);
+        const Vec3 from = (start - place.bricks->origin) / size - (first - place.bricks->base).template cast<float>();
+        const Vec3 inv = invDir * size;
+        float enter, leave;
+        if (!crossesCube(Vec3::Constant(0.5f * BRICK_DIM) - from, 0.5f * BRICK_DIM, inv, enter, leave) || enter > nearest) return -1;
+
+        const Brick& b = *place.get();
+        const Vec3 at = from + dir * (std::max(enter, 0.0f) / size);
+        Eigen::Vector3i cell(int(std::floor(at.x())), int(std::floor(at.y())), int(std::floor(at.z())));
+        cell = cell.cwiseMax(0).cwiseMin(BRICK_DIM - 1);
+        while (true) {
+            const Vec3 middle = cell.cast<float>() + Vec3::Constant(0.5f) - from;
+            const int i = Brick::idx(cell.x(), cell.y(), cell.z());
+            crossesCube(middle, 0.5f, inv, enter, leave);
+            if (b.isCompacted(i) && !(ignored && *ignored == first + cell)) {
+                const float t = enter < 0.0f ? (resolvePenetration ? 0.0f : leave) : enter;
+                if (t > nearest) return -1;
+                nearest = t;
+                return i;
+            }
+            int axis;
+            ((middle.array() + (inv.array() > 0.0f).select(Eigen::Array3f::Constant(0.5f), -0.5f)) * inv.array()).minCoeff(&axis);
+            cell[axis] += inv[axis] > 0.0f ? 1 : -1;
+            if (cell[axis] < 0 || cell[axis] >= BRICK_DIM) return -1;
+        }
+    }
+
+    ///@brief What a pass that moves voxels into bricks does with the others
+    enum class Pass : uint8_t {
+        ///@property Nothing
+        STORE,
+        ///@property Has the bricks show them, for rendering
+        SHOW,
+        ///@property Nothing, and leaves voxels alone that the bricks on the GPU do not show yet
+        BACKGROUND
+    };
+
+    ///@brief Whether a brick can hold a voxel without losing anything about it
+    static bool fitsBrick(const NodeData& voxel) {
+        if (!voxel.isActive() || !voxel.isVisible() || !voxel.isStatic() || voxel.subObjectId >= 0) return false;
+        const PhysicsState_<T>& motion = voxel.physics.read();
+        if (motion.bondHead != INVALID_IDX || !motion.velocity.isZero(0.0f) || !motion.force.isZero(0.0f)) return false;
+        if (voxel.object->keepsInTree() || voxel.object->inUse.load(std::memory_order_relaxed)) return false;
+        const std::vector<PhysicsMaterial_>& bodies = voxel.object->physicsMaterials;
+        if (voxel.physMatIdx >= bodies.size() || bodies[voxel.physMatIdx].type != BodyType::STATIC) return false;
+        if constexpr (std::equality_comparable<T>) return voxel.data == T{};
+        else return false;
+    }
+
+    static PaletteEntry lookOf(const NodeData& voxel) {
+        return PaletteEntry{voxel.rgba, voxel.renderMatIdx, voxel.physMatIdx, uint16_t((voxel.isStatic() ? PALETTE_FLAG_STATIC : 0) | voxel.colorBits())};
+    }
+
+    ///@brief Whether a cell shows a voxel of the tree, and in a color the GPU has
+    bool isShown(const NodeData& voxel, const BrickObject& obj, const Eigen::Vector3i& cell) const {
+        const BrickKey key = BrickObject::keyOf(cell);
+        const Brick* b = obj.findBrick(key);
+        const Eigen::Vector3i in = cell - BrickObject::firstCell(key);
+        const int i = Brick::idx(in.x(), in.y(), in.z());
+        return b && ((b->inTree[i >> 6] >> (i & 63)) & 1u) && obj.paletteLookup.contains(lookOf(voxel));
+    }
+
+    ///@brief Moves a voxel into a brick if it fits and its cell has no other. It moves less than half its size
+    ///@param added Bricks that the tree does not list yet
+    bool moveIntoBrick(const std::shared_ptr<NodeData>& voxel, BrickObject& obj, Pass pass, std::vector<BrickPlace_<T>>& added) {
+        if (voxel.use_count() > (voxel->id == INVALID_IDX ? 1 : 2) || !fitsBrick(*voxel) || std::abs(voxel->size - obj.voxelSize) > obj.voxelSize * 0.001f) return false;
+        if (!obj.originSet) obj.setOriginFrom(voxel->local, voxel->size);
+        const Eigen::Vector3i cell = obj.toLattice(voxel->local);
+        if (pass == Pass::BACKGROUND && !bricksDirty_ && !isShown(*voxel, obj, cell)) return false;
+        const Vec3 middle = obj.latticeCenter(cell);
+        if (!limits_.contains(voxel->object->toGrid(middle))) return false;
+        const uint8_t pal = obj.exactPaletteIndex(lookOf(*voxel));
+        if (pal == BRICK_EMPTY) return false;
+        Brick& b = obj.brickAt(BrickObject::keyOf(cell));
+        const Eigen::Vector3i in = cell - BrickObject::firstCell(b.key);
+        const int i = Brick::idx(in.x(), in.y(), in.z());
+        const uint64_t bit = 1ull << (i & 63);
+        const bool blended = colorRoleOf(voxel->colorBits()) == ColorRole::BLENDED;
+        if ((b.occ[i >> 6] & bit) && blended && colorRoleOf(obj.palette[b.mat[i]].flags) != ColorRole::BLENDED) return false;
+        if (b.isCompacted(i)) {
+            if ((voxel->local - middle).cwiseAbs().maxCoeff() > obj.voxelSize * SAME_PLACE) return false;
+            --size;
+        } else {
+            ++obj.compacted;
+            ++compactedCount_;
+            if (b.place == INVALID_IDX) {
+                b.place = uint32_t(added.size());
+                added.push_back(BrickPlace_<T>{voxel->object, &obj, b.key, obj.lookup.at(b.key), INVALID_IDX});
+            }
+        }
+        obj.voxelCount += (b.occ[i >> 6] & bit) ? 0 : 1;
+        if (b.set(in.x(), in.y(), in.z(), pal)) obj.dirty = true;
+        b.inTree[i >> 6] &= ~bit;
+        if (voxel->id != INVALID_IDX) {
+            u_lock lock(store_.points.mutex);
+            store_.points.releaseIdLocked(voxel->id);
+        }
+        return true;
+    }
+
+    ///@brief Moves the voxels of a node that stay put into bricks
+    void optimizeNode(uint32_t idx, Pass pass, std::vector<BrickPlace_<T>>& added) {
+        if (!pointsView(idx).empty()) dropLod(idx);
+        nodeAt(idx)->setChanged(false);
+        const typename PointStore<T>::View points = pointsView(idx);
+        bool moved = false;
+        for (uint32_t i = 0; i < points.size(); ++i) {
+            const std::shared_ptr<NodeData>& pt = points[i];
+            if (!pt || !pt->isActive() || !pt->isVisible()) continue;
+            BrickObject& obj = brickWorld_.object(pt->object->id);
+            if (!obj.originSet) copyObject(*pt->object, obj);
+            if (moveIntoBrick(pt, obj, pass, added)) {
+                store_.points.drop(nodeAt(idx)->pointBlock, i);
+                moved = true;
+            } else if (pass == Pass::SHOW) {
+                brickInsertVoxel(obj, VoxelSource{pt->local, pt->size, pt->rgba, pt->renderMatIdx, pt->physMatIdx, lookOf(*pt).flags});
+            }
+        }
+        if (moved) nodeAt(idx)->pointBlock = store_.points.closeGaps(nodeAt(idx)->pointBlock);
+    }
+
+    ///@brief Moves the voxels of a subtree that stay put into bricks, and merges sparse nodes into their parents
+    ///@param all Otherwise only looks where voxels were put in since the last time
+    ///@param added Bricks that the tree does not list yet
+    void optimizeRecursive(uint32_t idx, bool all, Pass pass, std::vector<BrickPlace_<T>>& added) {
+        if (!all && !nodeAt(idx)->isChanged()) return;
+        if (!nodeAt(idx)->isLoaded()) return;
+        optimizeNode(idx, pass, added);
+        if (nodeAt(idx)->isLeaf()) return;
+        for (int i = 7; i >= 0; --i)
+            if (nodeAt(idx)->hasChild(i)) optimizeRecursive(nodeAt(idx)->firstChild + i, all, pass, added);
+        mergeChildren(idx);
+    }
+
+    ///@brief Gets an object's bricks ready for optimizeNode: at the size of its smallest voxel, and showing no voxel of the tree
+    void prepareBricks(const GridObject& object) {
+        const float size = object.smallestVoxel.load();
+        if (size > 0.0f) brickWorld_.objectPitch[object.id] = size;
+        const std::unordered_map<int, BrickObject>::iterator of = brickWorld_.objects.find(object.id);
+        if (of == brickWorld_.objects.end()) return;
+        if (size < of->second.voxelSize * 0.999f) takeOutObject(object.id);
+        if (of->second.compacted == 0) {
+            removeBricks(object.id);
+            return;
+        }
+        if (of->second.voxelCount != of->second.compacted) of->second.dropTreeVoxels();
+        copyObject(object, of->second);
+    }
+
+    std::vector<std::shared_ptr<GridObject>> allObjects() const {
+        std::vector<std::shared_ptr<GridObject>> objects;
+        s_lock lock(objectsMutex_);
+        for (const auto& kv : objects_) objects.push_back(kv.second);
+        return objects;
+    }
+
+    void insertAdded(std::vector<BrickPlace_<T>>& added) {
+        for (const BrickPlace_<T>& a : added) insertBrick(*a.object, *a.bricks, a.brick);
+        added.clear();
+    }
+
+    ///@brief Moves the voxels that stay put out of the tree into bricks, in one go
+    ///@param all Otherwise only looks where voxels were put in since the last time
+    void compactVoxels(bool all, Pass pass) {
+        measureVoxelSizes(true);
+        const std::vector<std::shared_ptr<GridObject>> objects = allObjects();
+        for (const std::shared_ptr<GridObject>& object : objects) prepareBricks(*object);
+        insertedSinceCompacting_ = 0;
+        std::vector<BrickPlace_<T>> added;
+        optimizeRecursive(root_, all, pass, added);
+        insertAdded(added);
+        for (const std::shared_ptr<GridObject>& object : objects) object->inUse.store(false, std::memory_order_relaxed);
+    }
+
+    ///@brief A node by its place, which stays good while other threads change the tree
+    struct NodePlace {
+        WorldPoint center;
+        uint8_t level;
+        ///@property Its children are done
+        bool done;
+    };
+
+    uint32_t nodeAtPlace(const NodePlace& place) const {
+        uint32_t idx = root_;
+        for (const OctreeNode* node = nodeAt(idx); node; node = nodeAt(idx)) {
+            if (node->level == place.level) return node->center == place.center ? idx : INVALID_IDX;
+            const int octant = node->octantOf(place.center);
+            if (node->isLeaf() || !node->hasChild(octant)) return INVALID_IDX;
+            idx = node->firstChild + octant;
+        }
+        return INVALID_IDX;
+    }
+
+    ///@brief Moves voxels that came to rest into bricks, about a millisecond at a time with pauses for the other threads.
+    ///       What is on screen does not change
+    void optimizeInBackground() {
+        constexpr std::chrono::microseconds TURN{1000}, PAUSE{4000};
+        std::vector<NodePlace> places;
+        std::vector<BrickPlace_<T>> added;
+        std::unordered_set<int> ready;
+        {
+            TreeChange change(gate_);
+            if (root_ == INVALID_IDX) return;
+            places.push_back({nodeAt(root_)->center, nodeAt(root_)->level, false});
+        }
+        while (!places.empty() && !stopWorker_) {
+            {
+                TreeChange change(gate_);
+                ready.clear();
+                const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + TURN;
+                while (!places.empty() && std::chrono::steady_clock::now() < end) {
+                    const NodePlace place = places.back();
+                    places.pop_back();
+                    uint32_t idx = nodeAtPlace(place);
+                    if (idx == INVALID_IDX || !nodeAt(idx)->isLoaded()) continue;
+                    if (place.done) {
+                        if (!nodeAt(idx)->isLeaf()) mergeChildren(idx);
+                        continue;
+                    }
+                    if (bricksDirty_) {
+                        for (const std::shared_ptr<NodeData>& pt : pointsOf(idx))
+                            if (pt && ready.insert(pt->objectId()).second) prepareBricks(*pt->object);
+                        idx = nodeAtPlace(place);
+                    }
+                    optimizeNode(idx, Pass::BACKGROUND, added);
+                    insertAdded(added);
+                    idx = nodeAtPlace(place);
+                    if (nodeAt(idx)->isLeaf()) continue;
+                    places.push_back({place.center, place.level, true});
+                    for (int i = 0; i < 8; ++i)
+                        if (nodeAt(idx)->hasChild(i)) places.push_back({nodeAt(nodeAt(idx)->firstChild + i)->center, uint8_t(place.level - 1), false});
+                }
+            }
+            std::this_thread::sleep_for(PAUSE);
+        }
+        TreeChange change(gate_);
+        for (const std::shared_ptr<GridObject>& object : allObjects()) object->inUse.store(false, std::memory_order_relaxed);
+        tidyStores();
+    }
+
+    ///@brief Gives back memory that moved and deleted voxels left behind
+    void tidyStores() {
+        if (pointPoolFragmentation() > 1.5f) compactPointPool();
+        if (bondArenaFragmentation() > 1.5f) compactBonds();
+    }
+
+    ///@brief Drops an object's empty bricks
+    void pruneBricks(BrickObject& obj) {
+        bool any = false;
+        for (const Brick& b : obj.bricks) {
+            if (!b.empty()) continue;
+            any = true;
+            if (b.place != INVALID_IDX) brickPlaces_[b.place].brick = INVALID_IDX;
+        }
+        if (!any) return;
+        obj.pruneEmpty();
+        for (uint32_t i = 0; i < obj.bricks.size(); ++i)
+            if (obj.bricks[i].place != INVALID_IDX) brickPlaces_[obj.bricks[i].place].brick = i;
+    }
+
+    ///@brief Takes a voxel out of the subtree
+    ///@param at Its place when it was put in
+    bool removeRecursive(uint32_t idx, const WorldPoint& at, const std::shared_ptr<NodeData>& targetPt) {
+        if (!nodeAt(idx) || !nodeAt(idx)->contains(at)) return false;
         ensureLoaded(idx, false);
-        node = nodeAt(idx);
-        bool foundAny = false;
-        
+        bool found = false;
         {
             u_lock lock(store_.stripe(idx));
-            auto pts = pointsOf(idx);
-            size_t oldSize = pts.size();
-            std::erase_if(pts, [&targetPt](const std::shared_ptr<NodeData>& pointData) {
-                return pointData == targetPt;
-            });
-            if (oldSize > pts.size()) {
-                foundAny = true;
+            const typename PointStore<T>::View here = pointsView(idx);
+            if (std::find(here.begin(), here.end(), targetPt) != here.end()) {
+                std::vector<std::shared_ptr<NodeData>> pts = pointsOf(idx);
+                std::erase(pts, targetPt);
                 setPoints(idx, pts);
-                node->lodIdx = INVALID_IDX;
-                node->setDirty(true);
+                found = true;
             }
         }
-        if (!node->isLeaf()) {
-            for (int i = 0; i < 8; ++i) {
-                if (node->hasChild(i)) {
-                    foundAny |= removeRecursive(node->firstChild + i, bounds, targetPt);
-                }
-            }
-            if (foundAny) {
-                u_lock lock(store_.stripe(idx));
-                node->lodIdx = INVALID_IDX;
-                node->setDirty(true);
-            }
-        }
-        return foundAny;
+        const OctreeNode* node = nodeAt(idx);
+        const int octant = node->octantOf(at);
+        if (!found && !node->isLeaf() && node->hasChild(octant)) found = removeRecursive(node->firstChild + octant, at, targetPt);
+        if (!found) return false;
+        u_lock lock(store_.stripe(idx));
+        dropLod(idx);
+        nodeAt(idx)->setDirty(true);
+        return true;
     }
 
-    ///@brief Sweeps an exact geometric distance aggregating elements satisfying boundaries
-    ///@param node Active boundary search step
-    ///@param center The spatial pivot center for capture sphere
-    ///@param radiusSq Radial mathematical max extent
-    ///@param objectid Filter for collecting specific object segments
-    ///@param results Target return collection passed functionally
-    void searchNodeRecursive(uint32_t idx, const Vec3& center, float radiusSq, int objectid,
+    ///@brief Collects the voxels whose centers are within a radius
+    ///@param box Holds all such centers
+    ///@param objectid Negative for any object
+    void searchNodeRecursive(uint32_t idx, const WorldBox& box, const ExactPosition& center, float radiusSq, int objectid,
                                std::vector<std::shared_ptr<NodeData>>& results) {
-        if (idx == INVALID_IDX) return;
-        ensureLoaded(idx, false);
         const OctreeNode* node = nodeAt(idx);
-        if (!node) return;
+        if (!node || !node->bounds().intersects(box)) return;
+        if (!node->isLoaded()) ensureLoaded(idx, false);
 
         for (const auto& pointData : pointsView(idx)) {
-            if (!pointData || !pointData->isActive()) continue;
-            float pointDistSq = (pointData->position - center).squaredNorm();
-            if (pointDistSq <= radiusSq && (pointData->objectId == objectid || objectid < 0)) {
-                results.emplace_back(pointData);
-            }
+            if (!pointData || !pointData->isActive() || (objectid >= 0 && pointData->objectId() != objectid)) continue;
+            if ((pointData->position() - center).squaredNorm() <= radiusSq) results.emplace_back(pointData);
         }
-        
-        if (!node->isLeaf()) {
-            for (int i = 0; i < 8; ++i) {
-                if (node->hasChild(i)) {
-                    searchNodeRecursive(node->firstChild + i, center, radiusSq, objectid, results);
-                }
-            }
-        }
+
+        if (node->isLeaf()) return;
+        for (int i = 0; i < 8; ++i)
+            if (node->hasChild(i)) searchNodeRecursive(node->firstChild + i, box, center, radiusSq, objectid, results);
     }
-    
+
     ///@brief Brute force destructive wipe of all components cascading down from a block
     ///@param node Element marked for termination
     void clearNode(uint32_t idx) {
@@ -1561,7 +2007,8 @@ private:
 
         store_.points.release(node->pointBlock);
         node->pointBlock = INVALID_IDX;
-        node->lodIdx = INVALID_IDX;
+        node->firstBrick = INVALID_IDX;
+        dropLod(idx);
 
         if (!node->isLeaf() && node->firstChild != INVALID_IDX) {
             uint32_t first = node->firstChild;
@@ -1620,33 +2067,23 @@ private:
         }
     }
 
-    ///@brief Merges sparse nodes into shared parents restoring tree performance density
-    ///@param node Evaluation starting anchor
-    void optimizeRecursive(uint32_t idx) {
+    ///@brief Merges the children of a node into it if it can hold all they have
+    void mergeChildren(uint32_t idx) {
         OctreeNode* node = nodeAt(idx);
-        if (!node) return;
-        if (!node->isLoaded() || node->isLeaf()) return;
-
-        uint32_t first = node->firstChild;
-        uint8_t mask = node->childMask;
-
-        for (int i = 0; i < 8; ++i) {
-            if ((mask >> i) & 1) optimizeRecursive(first + i);
-        }
-
-        node = nodeAt(idx);
-        if (node->isLeaf()) return;
-
         bool childrenAreLeaves = true;
         for (int i = 0; i < 8; ++i) {
-            if (node->hasChild(i) && !store_[node->firstChild + i].isLeaf()) {
+            if (node->hasChild(i) && (!store_[node->firstChild + i].isLeaf() || !store_[node->firstChild + i].isLoaded())) {
                 childrenAreLeaves = false;
                 break;
             }
         }
         if (!childrenAreLeaves) return;
 
-        u_lock lock(store_.stripe(idx));
+        size_t count = pointCountOf(idx);
+        for (int i = 0; i < 8; ++i)
+            if (node->hasChild(i)) count += pointCountOf(node->firstChild + i);
+        if (count > maxPointsPerNode) return;
+
         std::vector<std::shared_ptr<NodeData>> allPoints = pointsOf(idx);
         for (int i = 0; i < 8; ++i) {
             if (node->hasChild(i)) {
@@ -1655,15 +2092,23 @@ private:
             }
         }
 
-        if (allPoints.size() <= maxPointsPerNode) {
+        size_t bricks = brickCountOf(idx);
+        for (int i = 0; i < 8; ++i)
+            if (node->hasChild(i)) bricks += brickCountOf(node->firstChild + i);
+
+        if (allPoints.size() <= maxPointsPerNode && bricks <= BRICKS_PER_NODE) {
             setPoints(idx, allPoints);
             uint32_t block = node->firstChild;
             for (int i = 0; i < 8; ++i) {
                 if (node->hasChild(i)) {
                     OctreeNode& c = store_[block + i];
+                    for (uint32_t p = c.firstBrick, next; p != INVALID_IDX; p = next) {
+                        next = brickPlaces_[p].next;
+                        brickPlaces_[p].next = std::exchange(node->firstBrick, p);
+                    }
                     store_.points.release(c.pointBlock);
                     c.pointBlock = INVALID_IDX;
-                    c.lodIdx = INVALID_IDX;
+                    dropLod(block + i);
                 }
             }
             store_.freeChildren(block);
@@ -1672,7 +2117,7 @@ private:
             node->childMask = 0;
             node->setLeaf(true);
             node->setDirty(true);
-            node->lodIdx = INVALID_IDX;
+            dropLod(idx);
         }
     }
 
@@ -1701,34 +2146,6 @@ private:
         }
     }
 
-    ///@brief Mathematical test identifying ray penetration path spanning a boundary box
-    ///@param ray Directional unit query line
-    ///@param box Defined 3D span tested
-    ///@param tMin Extracted entrance magnitude
-    ///@param tMax Extracted exit magnitude
-    ///@return True if a legitimate pass-through happened
-    inline bool rayBoxIntersect(const Ray& ray, const BoundingBox& box, float& tMin, float& tMax) const {
-        float tx1 = (box.first[0] - ray.origin[0]) * ray.invDir[0];
-        float tx2 = (box.second[0] - ray.origin[0]) * ray.invDir[0];
-
-        tMin = std::min(tx1, tx2);
-        tMax = std::max(tx1, tx2);
-
-        float ty1 = (box.first[1] - ray.origin[1]) * ray.invDir[1];
-        float ty2 = (box.second[1] - ray.origin[1]) * ray.invDir[1];
-
-        tMin = std::max(tMin, std::min(ty1, ty2));
-        tMax = std::min(tMax, std::max(ty1, ty2));
-
-        float tz1 = (box.first[2] - ray.origin[2]) * ray.invDir[2];
-        float tz2 = (box.second[2] - ray.origin[2]) * ray.invDir[2];
-
-        tMin = std::max(tMin, std::min(tz1, tz2));
-        tMax = std::min(tMax, std::max(tz1, tz2));
-
-        return tMax >= std::max(0.0f, tMin);
-    }
-
 
 public:
     ///@brief Primary instantiation configuring bounding parameters mapping to disk
@@ -1736,18 +2153,18 @@ public:
     ///@param maxBound Coordinate ceiling extent corner
     ///@param storagepath Relative or direct string referencing save directory
     ///@param maxPointsPerNode Scaling threshold managing recursive depth optimization
-    Octree(const Vec3& minBound, const Vec3& maxBound, std::string storagepath, size_t maxPointsPerNode=8) :
+    Octree(const ExactPosition& minBound, const ExactPosition& maxBound, std::string storagepath, size_t maxPointsPerNode=8) :
             maxPointsPerNode(maxPointsPerNode),
             size(0), skybox_(1024, 1024), storagepath(storagepath),
             streamingQueued_(false) {
-        root_ = store_.add(OctreeNode(minBound, maxBound));
+        plantRoot(minBound, maxBound);
         skybox_.setBackground(backgroundColor_.x(), backgroundColor_.y(), backgroundColor_.z(), 1.0f);
         startWorkerThread();
     }
 
     ///@brief Defualt parameter-less initializer building 1.0x1.0 core unit block footprint
     Octree() : maxPointsPerNode(8), size(0), skybox_(1024, 1024), streamingQueued_(false) {
-        root_ = store_.add(OctreeNode(Vec3::Constant(-0.5f), Vec3::Constant(0.5f)));
+        plantRoot(Vec3::Constant(-0.5f), Vec3::Constant(0.5f));
         skybox_.setBackground(backgroundColor_.x(), backgroundColor_.y(), backgroundColor_.z(), 1.0f);
         startWorkerThread();
     }
@@ -1771,57 +2188,23 @@ public:
     
     ///@brief Copy construction duplicating entire data structure accurately mapping references
     ///@param other Instance being cloned
-    Octree(const Octree& other) : size(other.size), maxPointsPerNode(other.maxPointsPerNode),
+    Octree(const Octree& other) : size(other.size.load()), maxPointsPerNode(other.maxPointsPerNode),
             skylight_(other.skylight_), backgroundColor_(other.backgroundColor_), autoOptimize_(other.autoOptimize_.load()),
-            streamingQueued_(false), skybox_(other.skybox_), regionTargetPoints_(other.regionTargetPoints_),
-            minLodSize_(other.minLodSize_), minLodVolume_(other.minLodVolume_) {
-        if (other.root_ != INVALID_IDX) root_ = cloneSubtree(other, other.root_);
-        
-        {
-            s_lock lockOther(other.objectsMutex_);
-            u_lock lockThis(objectsMutex_);
-            for (const auto& pair : other.objects_) {
-                objects_[pair.first] = std::make_shared<GridObject>(*pair.second);
-            }
-        }
-        {
-            s_lock lockOther(other.renderMaterials_.mutex);
-            renderMaterials_.materials = other.renderMaterials_.materials;
-            renderMaterials_.matMap = other.renderMaterials_.matMap;
-            renderMaterials_.version = other.renderMaterials_.version;
-        }
+            streamingQueued_(false), lodVoxels_(other.lodVoxels_), skybox_(other.skybox_), regionTargetPoints_(other.regionTargetPoints_),
+            minLodSize_(other.minLodSize_), minLodVolume_(other.minLodVolume_), storagepath(other.storagepath) {
+        copyContents(other);
         startWorkerThread();
     }
 
     ///@brief Movement constructor handing off dynamic instances natively blocking old access
     ///@param other Target framework yielding data ownership gracefully
-    Octree(Octree&& other) noexcept : size(other.size), maxPointsPerNode(other.maxPointsPerNode),
+    Octree(Octree&& other) noexcept : size(other.size.load()), maxPointsPerNode(other.maxPointsPerNode),
             skylight_(std::move(other.skylight_)), backgroundColor_(std::move(other.backgroundColor_)),
             autoOptimize_(other.autoOptimize_.load()),
-            streamingQueued_(false), skybox_(std::move(other.skybox_)), regionTargetPoints_(other.regionTargetPoints_),
-            minLodSize_(other.minLodSize_), minLodVolume_(other.minLodVolume_) {
+            streamingQueued_(false), lodVoxels_(other.lodVoxels_), skybox_(std::move(other.skybox_)), regionTargetPoints_(other.regionTargetPoints_),
+            minLodSize_(other.minLodSize_), minLodVolume_(other.minLodVolume_), storagepath(other.storagepath) {
         other.stopWorkerThread();
-        root_ = other.root_;
-        other.root_ = INVALID_IDX;
-        
-        {
-            u_lock lockOther(other.objectsMutex_);
-            u_lock lockThis(objectsMutex_);
-            objects_ = std::move(other.objects_);
-        }
-        {
-            u_lock lockOther(other.renderMaterials_.mutex);
-            renderMaterials_.materials = std::move(other.renderMaterials_.materials);
-            renderMaterials_.matMap = std::move(other.renderMaterials_.matMap);
-            renderMaterials_.version = other.renderMaterials_.version;
-        }
-        
-        {
-            std::lock_guard<std::mutex> lock(other.taskMutex_);
-            taskQueue_ = std::move(other.taskQueue_);
-        }
-        
-        other.size = 0;
+        takeContents(other);
         startWorkerThread();
     }
 
@@ -1834,34 +2217,20 @@ public:
         stopWorkerThread();
         clear();
         
-        size = other.size;
+        size = other.size.load();
         maxPointsPerNode = other.maxPointsPerNode;
         skylight_ = other.skylight_;
         backgroundColor_ = other.backgroundColor_;
         autoOptimize_.store(other.autoOptimize_.load());
         streamingQueued_.store(false);
+        lodVoxels_ = other.lodVoxels_;
         skybox_ = other.skybox_;
+        ++skyboxVersion_;
         regionTargetPoints_ = other.regionTargetPoints_;
         minLodSize_ = other.minLodSize_;
         minLodVolume_ = other.minLodVolume_;
-
-        if (other.root_ != INVALID_IDX) root_ = cloneSubtree(other, other.root_);
-        
-        {
-            s_lock lockOther(other.objectsMutex_);
-            u_lock lockThis(objectsMutex_);
-            objects_.clear();
-            for (const auto& pair : other.objects_) {
-                objects_[pair.first] = std::make_shared<GridObject>(*pair.second);
-            }
-        }
-        {
-            s_lock lockOther(other.renderMaterials_.mutex);
-            u_lock lockThis(renderMaterials_.mutex);
-            renderMaterials_.materials = other.renderMaterials_.materials;
-            renderMaterials_.matMap = other.renderMaterials_.matMap;
-            renderMaterials_.version = other.renderMaterials_.version;
-        }
+        storagepath = other.storagepath;
+        copyContents(other);
 
         startWorkerThread();
         return *this;
@@ -1875,40 +2244,23 @@ public:
 
         stopWorkerThread();
         other.stopWorkerThread();
+        clear();
 
-        size = other.size;
+        size = other.size.load();
         maxPointsPerNode = other.maxPointsPerNode;
         skylight_ = std::move(other.skylight_);
         backgroundColor_ = std::move(other.backgroundColor_);
         autoOptimize_.store(other.autoOptimize_.load());
         streamingQueued_.store(false);
+        lodVoxels_ = other.lodVoxels_;
         skybox_ = std::move(other.skybox_);
-        regionTargetPoints_ = std::move(other.regionTargetPoints_);
+        ++skyboxVersion_;
+        regionTargetPoints_ = other.regionTargetPoints_;
         minLodSize_ = other.minLodSize_;
         minLodVolume_ = other.minLodVolume_;
-        
-        root_ = other.root_;
-        other.root_ = INVALID_IDX;
-        
-        {
-            u_lock lockOther(other.objectsMutex_);
-            u_lock lockThis(objectsMutex_);
-            objects_ = std::move(other.objects_);
-        }
-        {
-            u_lock lockOther(other.renderMaterials_.mutex);
-            u_lock lockThis(renderMaterials_.mutex);
-            renderMaterials_.materials = std::move(other.renderMaterials_.materials);
-            renderMaterials_.matMap = std::move(other.renderMaterials_.matMap);
-            renderMaterials_.version = other.renderMaterials_.version;
-        }
+        storagepath = other.storagepath;
+        takeContents(other);
 
-        {
-            std::lock_guard<std::mutex> lock(other.taskMutex_);
-            taskQueue_ = std::move(other.taskQueue_);
-        }
-        
-        other.size = 0;
         startWorkerThread();
         return *this;
     }
@@ -1925,6 +2277,7 @@ public:
 
     ///@brief Forces massive disk serialization offloading currently cached block data matching rules
     void offloadRegions() {
+        TreeUse use(gate_);
         if (root_ != INVALID_IDX) offloadRecursive(root_);
     }
 
@@ -2059,6 +2412,9 @@ public:
         keepDistSq = keepDistance_ * keepDistance_;
     }
     
+    ///@brief Has streaming and optimize() build LOD voxels: one per node, the average of what is in it
+    void setLodVoxels(bool on) { lodVoxels_ = on; }
+
     ///@brief Limits detail level by defining smallest potential physical space LOD chunk bounds
     ///@param size Radius block span limiter for volumetric groupings
     void setMinLODSize(float size) {
@@ -2078,6 +2434,7 @@ public:
 
     ///@brief Forces explicit re-evaluation of all node hierarchies creating structural block representations
     void generateLODs() {
+        TreeUse use(gate_);
         if (root_ == INVALID_IDX) return;
         ensureLOD(root_);
     }
@@ -2102,7 +2459,7 @@ public:
     ///@param breakForce Critical threshold limits tearing structure physics interactions apart
     ///@param damping Frictional movement dampening slowing kinetic physics motions
     ///@return True on successful octree structure insertion
-    bool insert(const T& data, const Vec3& pos, bool visible, Vec3 color, float size = 0.01f, bool active = true,
+    bool insert(const T& data, const ExactPosition& pos, bool visible, Vec3 color, float size = 0.01f, bool active = true,
              int objectId = -1, float emittance = 0.0f, float roughness = 1.0f, float metallic = 0.0f, float transmission = 0.0f,
              float ior = 1.45f, Vec3 absorp = Vec3::Zero(), BodyType bType = BodyType::STATIC, float mass = 1.0f,
              float stiffness = 4000.0f, float breakForce = 60.0f, float damping = 0.4f) {
@@ -2113,32 +2470,40 @@ public:
 
     ///@brief insert with the render material given whole (Sellmeier coefficients included, so a
     ///       voxel needs no lookup after it is inserted to set them)
-    bool insertMaterial(const T& data, const Vec3& pos, bool visible, Vec3 color, float size, bool active,
+    bool insertMaterial(const T& data, const ExactPosition& pos, bool visible, Vec3 color, float size, bool active,
                         int objectId, const RenderMaterial& rmat, float transmission, BodyType bType, float mass,
                         float stiffness = 4000.0f, float breakForce = 60.0f, float damping = 0.4f, uint8_t colorBits = 0) {
-        if (!pos.allFinite() || !nodeAt(root_)->contains(pos)) {
+        if (!inGrid(pos)) {
             return false;
         }
+        TreeUse use(gate_);
         bricksDirty_ = true;
         auto obj = getOrCreateObject(objectId);
+        obj->placeNear(pos);
         uint32_t rIdx = renderMaterials_.getOrAdd(rmat);
         
         PhysicsMaterial_ pmat{bType, mass, stiffness, breakForce, damping};
         uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
         Eigen::Vector4f color4(color.x(), color.y(), color.z(), std::clamp(1.0f - transmission, 0.0f, 1.0f));
 
-        auto pointData = std::make_shared<NodeData>(data, pos, visible, color4, size, active, obj->id, rIdx, pIdx, bType == BodyType::STATIC);
+        auto pointData = std::make_shared<NodeData>(data, obj.get(), pos, visible, color4, size, active, rIdx, pIdx, bType == BodyType::STATIC);
         pointData->setColorBits(colorBits);
         
-        if (insertRecursive(root_, pointData, 0)) {
+        if (insertRecursive(root_, pointData)) {
             this->size++;
-            obj->noteVoxel(pos, size);
+            obj->noteVoxel(*pointData);
             if (bType != BodyType::STATIC) {
                 std::lock_guard<std::mutex> lock(physicsMutex_);
                 activePhysicsNodes_.push_back(pointData);
             }
             if (bType == BodyType::RIGID) {
                 bondRigidVoxel(pointData);
+            }
+            pointData.reset();
+            use.end();
+            if (++insertedSinceCompacting_ >= COMPACT_INTERVAL && gate_.tryClose()) {
+                compactVoxels(false, Pass::STORE);
+                gate_.open();
             }
             return true;
         }
@@ -2216,26 +2581,22 @@ public:
     ///@param node Element scanning nearby segments looking for identical mapping relationships
     void bondRigidVoxel(const std::shared_ptr<NodeData>& node) {
         float reach = node->size * 1.8f;
-        auto neighbors = findInRadius(node->position, reach, -1);
+        auto neighbors = findInRadius(node->position(), reach, -1);
 
-        float strength = 60.0f;
-        if (auto obj = getObject(node->objectId))
-            strength = obj->getPhysicsMaterial(node->physMatIdx).breakForce;
+        const float strength = node->object->getPhysicsMaterial(node->physMatIdx).breakForce;
 
         for (auto& nb : neighbors) {
             if (nb.get() == node.get() || !nb->isActive()) continue;
 
-            BodyType nbType = BodyType::STATIC;
-            if (auto obj = getObject(nb->objectId))
-                nbType = obj->getPhysicsMaterial(nb->physMatIdx).type;
+            const BodyType nbType = nb->object->getPhysicsMaterial(nb->physMatIdx).type;
 
-            float restLen = (node->position - nb->position).norm();
+            float restLen = (node->position() - nb->position()).norm();
             if (restLen < 1e-5f) continue;
 
             if (nbType == BodyType::STATIC) {
-                if (nb->objectId != node->objectId)
+                if (nb->objectId() != node->objectId())
                     createBond(node, nb, restLen, strength, true);
-            } else if (nbType == BodyType::RIGID && nb->objectId == node->objectId) {
+            } else if (nbType == BodyType::RIGID && nb->objectId() == node->objectId()) {
                 createBond(node, nb, restLen, strength, false);
             }
         }
@@ -2255,7 +2616,7 @@ public:
                       float restLen = -1.0f, float strength = 200.0f,
                       float stiffnessOverride = 0.0f) {
         if (!a || !b || a.get() == b.get()) return false;
-        if (restLen < 0.0f) restLen = (a->position - b->position).norm();
+        if (restLen < 0.0f) restLen = (a->position() - b->position()).norm();
         if (restLen < 1e-5f) return false;
 
         if (createBond(a, b, restLen, strength, false, stiffnessOverride) == INVALID_IDX) return false;
@@ -2285,7 +2646,7 @@ public:
                         float strength = 120.0f, float stiffness = 0.0f,
                         float maxContract = 0.35f) {
         if (!obj || !a || !b || a.get() == b.get()) return false;
-        float restLen = (a->position - b->position).norm();
+        float restLen = (a->position() - b->position()).norm();
         if (restLen < 1e-5f) return false;
 
         uint32_t bid = createBond(a, b, restLen, strength, false, stiffness);
@@ -2385,6 +2746,7 @@ public:
     ///@return count of voxels tagged.
     template<typename Pred>
     size_t tagSubObject(int objectId, int subObjectId, Pred&& pred) {
+        TreeUse use(gate_);
         std::vector<std::shared_ptr<NodeData>> nodes;
         collectNodesByObjectId(objectId, nodes);
         size_t n = 0;
@@ -2398,6 +2760,7 @@ public:
     ///@brief Serializes one object's geometry and inlined materials to a stream.
     ///@param out Open binary output stream.
     bool serializeObject(std::ofstream& out, int id) {
+        TreeUse use(gate_);
         std::vector<std::shared_ptr<NodeData>> nodes;
         collectNodesByObjectId(id, nodes);
         auto obj = getObject(id);
@@ -2406,12 +2769,12 @@ public:
         uint32_t omagic = 0x6f626a31;
         writeVal(out, omagic);
 
-        Vec3 center;
+        ExactPosition center;
         SplitPolicy sp;
         uint8_t oflags;
         {
             s_lock objLock(obj->objMutex);
-            center = obj->centerPosition;
+            center = obj->toWorld(obj->center);
             sp = obj->splitPolicy;
             oflags = obj->objectFlags;
         }
@@ -2422,7 +2785,7 @@ public:
         uint32_t numVox = static_cast<uint32_t>(nodes.size());
         writeVal(out, numVox);
         for (const auto& pt : nodes) {
-            writeVec3(out, pt->position - center);
+            writeVec3(out, pt->position() - center);
             writeVal(out, pt->size);
             writeVec4(out, pt->color());
             uint8_t f = pt->flags.load(std::memory_order_relaxed);
@@ -2437,7 +2800,8 @@ public:
 
     ///@brief Rebuilds an object from a stream, re-centered at placeAt.
     ///@param newObjectId Target id, or -1 to auto-assign.
-    int deserializeObject(std::ifstream& in, const Vec3& placeAt, int newObjectId = -1) {
+    int deserializeObject(std::ifstream& in, const ExactPosition& placeAt, int newObjectId = -1) {
+        TreeUse use(gate_);
         bricksDirty_ = true;
         uint32_t omagic = 0;
         readVal(in, omagic);
@@ -2454,10 +2818,10 @@ public:
         (void)origCenter;
 
         auto obj = getOrCreateObject(newObjectId);
+        obj->setCenter(placeAt);
         int assignedId = obj->id;
         {
             u_lock objLock(obj->objMutex);
-            obj->centerPosition = placeAt;
             obj->splitPolicy = sp;
             obj->objectFlags = oflags;
         }
@@ -2480,17 +2844,17 @@ public:
 
             uint32_t rIdx = getOrAddRenderMaterial(rmat);
             uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
-            Vec3 worldPos = placeAt + relPos;
+            const ExactPosition worldPos = placeAt + relPos;
 
             bool visible = (f & VISIBLE_BIT) != 0;
             bool active  = (f & ACTIVE_BIT) != 0;
             bool staticb = pmat.type == BodyType::STATIC;
 
             auto pointData = std::make_shared<NodeData>(
-                T{}, worldPos, visible, color, size, active, assignedId, rIdx, pIdx, staticb);
-            if (insertRecursive(root_, pointData, 0)) {
+                T{}, obj.get(), worldPos, visible, color, size, active, rIdx, pIdx, staticb);
+            if (insertRecursive(root_, pointData)) {
                 this->size++;
-                obj->noteVoxel(pointData->position, size);
+                obj->noteVoxel(*pointData);
                 if (pmat.type != BodyType::STATIC) {
                     std::lock_guard<std::mutex> lock(physicsMutex_);
                     activePhysicsNodes_.push_back(pointData);
@@ -2514,14 +2878,14 @@ public:
 
     ///@brief Loads a standalone object file, placing it at placeAt.
     ///@param newObjectId Desired id, or -1 for auto.
-    int loadObject(const std::string& filename, const Vec3& placeAt, int newObjectId = -1) {
+    int loadObject(const std::string& filename, const ExactPosition& placeAt, int newObjectId = -1) {
         std::ifstream in(filename, std::ios::binary);
         if (!in) return -1;
         return deserializeObject(in, placeAt, newObjectId);
     }
 
     ///@brief Inserts a single voxel with a shared material/body config.
-    bool addVoxel(const Vec3& pos, int objectId, Vec3 color, float voxel,
+    bool addVoxel(const ExactPosition& pos, int objectId, Vec3 color, float voxel,
                   BodyType bType = BodyType::STATIC, float mass = 1.0f,
                   float emittance = 0.0f, float roughness = 1.0f, float metallic = 0.0f,
                   float transmission = 0.0f, float ior = 1.45f) {
@@ -2530,23 +2894,20 @@ public:
     }
 
     ///@brief Inserts a single voxel with a full material spec.
-    bool addVoxel(const Vec3& pos, int objectId, float voxel, const VoxelMat& m) {
+    bool addVoxel(const ExactPosition& pos, int objectId, float voxel, const VoxelMat& m) {
         return insertMaterial(T{}, pos, true, m.albedo, voxel, true, objectId, m.renderMaterial(), m.transmission, m.bType, m.mass,
                               4000.0f, 60.0f, 0.4f, m.colorBits());
     }
 
     ///@brief Filled or hollow axis-aligned box from a voxel lattice.
     ///@param dims Full extents in world units.
-    int insertCube(const Vec3& center, const Vec3& dims, float voxel, Vec3 color,
+    int insertCube(const ExactPosition& center, const Vec3& dims, float voxel, Vec3 color,
                    int objectId = -1, bool hollow = false,
                    BodyType bType = BodyType::STATIC, float mass = 1.0f) {
         if (voxel <= 0.0f) return -1;
         auto obj = getOrCreateObject(objectId);
         int id = obj->id;
-        {
-            u_lock lock(obj->objMutex);
-            obj->centerPosition = center;
-        }
+        obj->setCenter(center);
         Vec3 half = dims * 0.5f;
         int nx = std::max(1, (int)std::round(dims.x() / voxel));
         int ny = std::max(1, (int)std::round(dims.y() / voxel));
@@ -2556,7 +2917,7 @@ public:
         for (int k = 0; k < nz; ++k) {
             if (hollow && i > 0 && i < nx - 1 && j > 0 && j < ny - 1 && k > 0 && k < nz - 1)
                 continue;
-            Vec3 p = center - half + Vec3((i + 0.5f) * voxel, (j + 0.5f) * voxel, (k + 0.5f) * voxel);
+            const ExactPosition p = center - half + Vec3((i + 0.5f) * voxel, (j + 0.5f) * voxel, (k + 0.5f) * voxel);
             addVoxel(p, id, color, voxel, bType, mass);
         }
         return id;
@@ -2564,17 +2925,14 @@ public:
 
     ///@brief Filled or hollow sphere from a voxel lattice.
     ///@param shellThickness Hollow shell thickness, defaults to one voxel.
-    int insertSphere(const Vec3& center, float radius, float voxel, Vec3 color,
+    int insertSphere(const ExactPosition& center, float radius, float voxel, Vec3 color,
                      int objectId = -1, bool hollow = false, float shellThickness = -1.0f,
                      BodyType bType = BodyType::STATIC, float mass = 1.0f) {
         if (voxel <= 0.0f || radius <= 0.0f) return -1;
         if (shellThickness <= 0.0f) shellThickness = voxel;
         auto obj = getOrCreateObject(objectId);
         int id = obj->id;
-        {
-            u_lock lock(obj->objMutex);
-            obj->centerPosition = center;
-        }
+        obj->setCenter(center);
         int n = std::max(1, (int)std::round(radius / voxel));
         float r2 = radius * radius;
         float inner = radius - shellThickness;
@@ -2593,16 +2951,13 @@ public:
 
     ///@brief Square-based pyramid from stacked voxel layers.
     ///@param hollow Keeps only the outer shell of each layer.
-    int insertPyramid(const Vec3& center, float baseSize, float height, float voxel,
+    int insertPyramid(const ExactPosition& center, float baseSize, float height, float voxel,
                       Vec3 color, int objectId = -1, bool hollow = false,
                       BodyType bType = BodyType::STATIC, float mass = 1.0f) {
         if (voxel <= 0.0f || height <= 0.0f) return -1;
         auto obj = getOrCreateObject(objectId);
         int id = obj->id;
-        {
-            u_lock lock(obj->objMutex);
-            obj->centerPosition = center;
-        }
+        obj->setCenter(center);
         int layers = std::max(1, (int)std::round(height / voxel));
         for (int ly = 0; ly < layers; ++ly) {
             float t = (float)ly / (float)layers;
@@ -2624,7 +2979,7 @@ public:
 
     ///@brief Filled or hollow cylinder along the Y axis.
     ///@param shellThickness Wall thickness for the hollow variant, defaults to one voxel.
-    int insertCylinder(const Vec3& center, float radius, float height, float voxel,
+    int insertCylinder(const ExactPosition& center, float radius, float height, float voxel,
                        Vec3 color, int objectId = -1, bool hollow = false,
                        float shellThickness = -1.0f,
                        BodyType bType = BodyType::STATIC, float mass = 1.0f) {
@@ -2632,10 +2987,7 @@ public:
         if (shellThickness <= 0.0f) shellThickness = voxel;
         auto obj = getOrCreateObject(objectId);
         int id = obj->id;
-        {
-            u_lock lock(obj->objMutex);
-            obj->centerPosition = center;
-        }
+        obj->setCenter(center);
         int nr = std::max(1, (int)std::round(radius / voxel));
         int nh = std::max(1, (int)std::round(height / voxel));
         float r2 = radius * radius;
@@ -2656,12 +3008,12 @@ public:
     }
 
     ///@brief Filled or hollow box using a full material spec.
-    int insertCube(const Vec3& center, const Vec3& dims, float voxel, const VoxelMat& mat,
+    int insertCube(const ExactPosition& center, const Vec3& dims, float voxel, const VoxelMat& mat,
                    int objectId = -1, bool hollow = false) {
         if (voxel <= 0.0f) return -1;
         auto obj = getOrCreateObject(objectId);
         int id = obj->id;
-        { u_lock lock(obj->objMutex); obj->centerPosition = center; }
+        obj->setCenter(center);
         Vec3 half = dims * 0.5f;
         int nx = std::max(1, (int)std::round(dims.x() / voxel));
         int ny = std::max(1, (int)std::round(dims.y() / voxel));
@@ -2670,20 +3022,20 @@ public:
         for (int j = 0; j < ny; ++j)
         for (int k = 0; k < nz; ++k) {
             if (hollow && i > 0 && i < nx - 1 && j > 0 && j < ny - 1 && k > 0 && k < nz - 1) continue;
-            Vec3 p = center - half + Vec3((i + 0.5f) * voxel, (j + 0.5f) * voxel, (k + 0.5f) * voxel);
+            const ExactPosition p = center - half + Vec3((i + 0.5f) * voxel, (j + 0.5f) * voxel, (k + 0.5f) * voxel);
             addVoxel(p, id, voxel, mat);
         }
         return id;
     }
 
     ///@brief Filled or hollow sphere using a full material spec.
-    int insertSphere(const Vec3& center, float radius, float voxel, const VoxelMat& mat,
+    int insertSphere(const ExactPosition& center, float radius, float voxel, const VoxelMat& mat,
                      int objectId = -1, bool hollow = false, float shellThickness = -1.0f) {
         if (voxel <= 0.0f || radius <= 0.0f) return -1;
         if (shellThickness <= 0.0f) shellThickness = voxel;
         auto obj = getOrCreateObject(objectId);
         int id = obj->id;
-        { u_lock lock(obj->objMutex); obj->centerPosition = center; }
+        obj->setCenter(center);
         int n = std::max(1, (int)std::round(radius / voxel));
         float r2 = radius * radius;
         float inner = radius - shellThickness;
@@ -2701,12 +3053,12 @@ public:
     }
 
     ///@brief Square-based pyramid using a full material spec.
-    int insertPyramid(const Vec3& center, float baseSize, float height, float voxel, const VoxelMat& mat,
+    int insertPyramid(const ExactPosition& center, float baseSize, float height, float voxel, const VoxelMat& mat,
                       int objectId = -1, bool hollow = false) {
         if (voxel <= 0.0f || height <= 0.0f) return -1;
         auto obj = getOrCreateObject(objectId);
         int id = obj->id;
-        { u_lock lock(obj->objMutex); obj->centerPosition = center; }
+        obj->setCenter(center);
         int layers = std::max(1, (int)std::round(height / voxel));
         for (int ly = 0; ly < layers; ++ly) {
             float t = (float)ly / (float)layers;
@@ -2726,13 +3078,13 @@ public:
     }
 
     ///@brief Filled or hollow cylinder using a full material spec.
-    int insertCylinder(const Vec3& center, float radius, float height, float voxel, const VoxelMat& mat,
+    int insertCylinder(const ExactPosition& center, float radius, float height, float voxel, const VoxelMat& mat,
                        int objectId = -1, bool hollow = false, float shellThickness = -1.0f) {
         if (voxel <= 0.0f || radius <= 0.0f || height <= 0.0f) return -1;
         if (shellThickness <= 0.0f) shellThickness = voxel;
         auto obj = getOrCreateObject(objectId);
         int id = obj->id;
-        { u_lock lock(obj->objMutex); obj->centerPosition = center; }
+        obj->setCenter(center);
         int nr = std::max(1, (int)std::round(radius / voxel));
         int nh = std::max(1, (int)std::round(height / voxel));
         float r2 = radius * radius;
@@ -2756,54 +3108,52 @@ public:
     ///@param pos The 3D location to search for component
     ///@param tolerance Permissive distance allowance bounding precise location
     ///@return Valid material mapping index array offset or -1 on invalid block
-    int getRenderMaterialIndex(const Vec3& pos, float tolerance = 0.0001f) {
+    int getRenderMaterialIndex(const ExactPosition& pos, float tolerance = 0.0001f) {
         auto pt = find(pos, -2, tolerance);
         if (!pt) return -1;
         return pt->renderMatIdx;
     }
 
-    int getPhysicsMaterialIndex(const Vec3& pos, float tolerance = 0.0001f) {
+    int getPhysicsMaterialIndex(const ExactPosition& pos, float tolerance = 0.0001f) {
         auto pt = find(pos, -2, tolerance);
         if (!pt) return -1;
         return pt->physMatIdx;
     }
     
-    void collectObjectRecursive(uint32_t idx, const BoundingBox& bounds, int id, std::vector<std::shared_ptr<NodeData>>& results) {
+    void collectObjectRecursive(uint32_t idx, const WorldBox& bounds, int id, std::vector<std::shared_ptr<NodeData>>& results) {
         const OctreeNode* node = nodeAt(idx);
-        if (!node || !boxIntersectsBox(node->bounds(), bounds)) return;
+        if (!node || !node->bounds().intersects(bounds)) return;
         ensureLoaded(idx, false);
         node = nodeAt(idx);
         for (const std::shared_ptr<NodeData>& pt : pointsView(idx))
-            if (pt && pt->objectId == id && pt->isActive()) results.push_back(pt);
+            if (pt && pt->objectId() == id && pt->isActive()) results.push_back(pt);
         if (node->isLeaf()) return;
         for (int i = 0; i < 8; ++i)
             if (node->hasChild(i)) collectObjectRecursive(node->firstChild + i, bounds, id, results);
     }
 
-    ///@brief Keeps the box of a voxel's object around it after it moved
-    void noteMoved(const NodeData& node) {
-        const std::shared_ptr<GridObject> obj = getObject(node.objectId);
-        if (obj) obj->noteReach(node.position, node.size);
-    }
-
-    uint32_t collectNodesByObjectId(int id, std::vector<std::shared_ptr<NodeData>>& results, int* outDepth = nullptr) {
+    ///@brief Lists an object's voxels, all in the tree so they can be changed
+    ///@return A node with all of them below it
+    uint32_t collectNodesByObjectId(int id, std::vector<std::shared_ptr<NodeData>>& results) {
+        TreeUse use(gate_);
         auto obj = getObject(id);
         if (!obj) return INVALID_IDX;
-        
-        BoundingBox bounds;
+
+        WorldBox bounds;
         {
             s_lock lock(obj->objMutex);
-            if (obj->extent.isEmpty()) return INVALID_IDX;
-            bounds = {obj->extent.min(), obj->extent.max()};
+            bounds = obj->extent;
         }
-        int depth = 0;
-        const uint32_t commonNode = getHighestCommonNode(bounds, root_, 0, depth);
-        if (outDepth) *outDepth = depth;
+        if (bounds.isEmpty()) return INVALID_IDX;
+        takeOutObject(id);
+        obj->inUse.store(true, std::memory_order_relaxed);
+        const uint32_t commonNode = getHighestCommonNode(bounds);
         collectObjectRecursive(commonNode, bounds, id, results);
         return commonNode;
     }
 
     bool updateRenderMaterial(int objectId, uint32_t index, const RenderMaterial& mat) {
+        TreeUse use(gate_);
         {
             u_lock lock(renderMaterials_.mutex);
             if (index >= renderMaterials_.materials.size()) return false;
@@ -2812,9 +3162,9 @@ public:
             renderMaterials_.matMap[mat] = index;
             ++renderMaterials_.version;
         }
-        std::vector<std::shared_ptr<NodeData>> nodes;
-        if (root_ != INVALID_IDX) collectNodesByObjectId(objectId, nodes);
-        for (auto& n : nodes) invalidateLODForPoint(n);
+        const std::shared_ptr<GridObject> obj = getObject(objectId);
+        if (root_ != INVALID_IDX && obj && !obj->extent.isEmpty()) invalidateNodeLODRecursive(root_, obj->extent);
+        bricksDirty_ = true;
         return true;
     }
     
@@ -2832,61 +3182,37 @@ public:
         return true;
     }
 
-    bool rotateObject(int objectId, const Eigen::Matrix3f& rotation, const Vec3& pivot) {
+    ///@brief Turns an object about a pivot. Its voxels stay as they are in its own coordinates
+    bool rotateObject(int objectId, const Eigen::Matrix3f& rotation, const ExactPosition& pivot) {
+        TreeUse use(gate_);
         bricksDirty_ = true;
-        if (root_ == INVALID_IDX) return false;
+        const std::shared_ptr<GridObject> obj = getObject(objectId);
+        if (root_ == INVALID_IDX || !obj) return false;
         std::vector<std::shared_ptr<NodeData>> nodes;
-        collectNodesByObjectId(objectId, nodes);
+        const uint32_t start = collectNodesByObjectId(objectId, nodes);
         if (nodes.empty()) return false;
-
-        BoundingBox oldBounds = getNodesBounds(nodes);
-        int oldDepth = 0;
-        uint32_t oldStart = getHighestCommonNode(oldBounds, root_, 0, oldDepth);
-
-        size_t removed = removeObjectBatchRecursive(oldStart, objectId);
-        size -= removed;
-
-        for (auto& n : nodes) {
-            Vec3 offset = n->position - pivot;
-            n->position = pivot + (rotation * offset);
-        }
-
-        BoundingBox newBounds = getNodesBounds(nodes);
-
-        int newDepth = 0;
-        uint32_t newStart = getHighestCommonNode(newBounds, root_, 0, newDepth);
-
-        size_t added = 0;
-        for (auto& n : nodes) {
-            if (insertRecursive(newStart, n, newDepth)) {
-                added++;
-            }
-        }
-        size += added;
-        
-        auto obj = getObject(objectId);
-        if (obj) {
+        size -= removeObjectBatchRecursive(start, objectId);
+        {
             u_lock lock(obj->objMutex);
-            obj->centerPosition = pivot + (rotation * (obj->centerPosition - pivot));
-            obj->frame.move(Eigen::Quaternionf(rotation), pivot, pivot);
-            obj->extent = Eigen::AlignedBox3f(newBounds.first, newBounds.second);
+            obj->rotate(Eigen::Quaternionf(rotation), pivot.exact());
+            obj->extent = getNodesBounds(nodes);
         }
-        
+        for (const std::shared_ptr<NodeData>& n : nodes) size += insertRecursive(root_, n);
         return true;
     }
 
     bool rotateObjectCenter(int objectId, const Eigen::Matrix3f& rotation) {
         auto obj = getObject(objectId);
         if (!obj) return false;
-        return rotateObject(objectId, rotation, obj->centerPosition);
+        return rotateObject(objectId, rotation, obj->toWorld(obj->center));
     }
 
     bool subdivideObject(int objectId) {
+        TreeUse use(gate_);
         bricksDirty_ = true;
         if (root_ == INVALID_IDX) return false;
         std::vector<std::shared_ptr<NodeData>> nodes;
-        int oldDepth = 0;
-        uint32_t oldStart = collectNodesByObjectId(objectId, nodes, &oldDepth);
+        uint32_t oldStart = collectNodesByObjectId(objectId, nodes);
         if (nodes.empty()) return false;
 
         size_t removed = removeObjectBatchRecursive(oldStart, objectId);
@@ -2899,18 +3225,13 @@ public:
             float offset = newSize * 0.5f;
             
             for (int i = 0; i < 8; ++i) {
-                Vec3 newPos = n->position;
-                newPos.x() += (i & 1) ? offset : -offset;
-                newPos.y() += (i & 2) ? offset : -offset;
-                newPos.z() += (i & 4) ? offset : -offset;
-
                 auto childNode = std::make_shared<NodeData>(*n);
-                childNode->position = newPos;
+                childNode->local += Vec3((i & 1) ? offset : -offset, (i & 2) ? offset : -offset, (i & 4) ? offset : -offset);
                 childNode->size = newSize;
 
-                if (insertRecursive(oldStart, childNode, oldDepth)) {
+                if (insertRecursive(oldStart, childNode)) {
                     added++;
-                    if (sizeRecord) sizeRecord->noteVoxel(newPos, newSize);
+                    if (sizeRecord) sizeRecord->noteVoxel(*childNode);
                 }
             }
         }
@@ -2919,6 +3240,7 @@ public:
     }
 
     bool smoothObject(int objectId) {
+        TreeUse use(gate_);
         bricksDirty_ = true;
         if (!subdivideObject(objectId)) return false;
 
@@ -2938,8 +3260,8 @@ public:
             };
             
             for (const auto& dir : dirs) {
-                auto neighbor = find(n->position + (dir * step), objectId, step * 0.25f);
-                if (!neighbor || !neighbor->isActive() || neighbor->objectId != objectId) {
+                auto neighbor = find(n->position() + n->object->fromOrigin(dir * step), objectId, step * 0.25f);
+                if (!neighbor || !neighbor->isActive() || neighbor->objectId() != objectId) {
                     exposedFaces++;
                 }
             }
@@ -2951,9 +3273,7 @@ public:
         }
 
         if (!toRemoveVec.empty()) {
-            BoundingBox remBounds = getNodesBounds(toRemoveVec);
-            int remDepth = 0;
-            uint32_t start = getHighestCommonNode(remBounds, root_, 0, remDepth);
+            const uint32_t start = getHighestCommonNode(getNodesBounds(toRemoveVec));
             size_t removed = removeSpecificNodesBatchRecursive(start, toRemove);
             size -= removed;
             const std::shared_ptr<GridObject> sizeRecord = getObject(objectId);
@@ -2963,15 +3283,16 @@ public:
         return true;
     }
 
-    void queuedset(const T& data, const Vec3& pos, bool visible, Vec3 color, float size = 0.01f, bool active = true,
+    void queuedset(const T& data, const ExactPosition& pos, bool visible, Vec3 color, float size = 0.01f, bool active = true,
              int objectId = -1, float emittance = 0.0f, float roughness = 1.0f, float metallic = 0.0f, float transmission = 0.0f,
              float ior = 1.45f, Vec3 absorp = Vec3::Zero(),
              BodyType bType = BodyType::STATIC, float mass = 1.0f) {
         enqueueTask([this, data, pos, visible, color, size, active, objectId, emittance, roughness, metallic, transmission, ior, absorp, bType, mass]() {
-            if (!pos.allFinite() || !nodeAt(root_)->contains(pos)) {
+            if (!inGrid(pos)) {
                 return;
             }
             auto obj = getOrCreateObject(objectId);
+            obj->placeNear(pos);
             RenderMaterial mat(emittance, roughness, metallic, ior, absorp);
             uint32_t rIdx = renderMaterials_.getOrAdd(mat);
             
@@ -2979,11 +3300,11 @@ public:
             uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
 
             Eigen::Vector4f color4(color.x(), color.y(), color.z(), std::clamp(1.0f - transmission, 0.0f, 1.0f));
-            auto pointData = std::make_shared<NodeData>(data, pos, visible, color4, size, active, obj->id, rIdx, pIdx, bType == BodyType::STATIC);
+            auto pointData = std::make_shared<NodeData>(data, obj.get(), pos, visible, color4, size, active, rIdx, pIdx, bType == BodyType::STATIC);
             
-            if (insertRecursive(root_, pointData, 0)) {
+            if (insertRecursive(root_, pointData)) {
                 this->size++;
-                obj->noteVoxel(pointData->position, size);
+                obj->noteVoxel(*pointData);
                 if (bType != BodyType::STATIC) {
                     std::lock_guard<std::mutex> lock(physicsMutex_);
                     activePhysicsNodes_.push_back(pointData);
@@ -2996,7 +3317,9 @@ public:
     }
 
     void updateStreaming(const Camera& cam) {
+        if ((offloadedNodes_ == 0 && !lodVoxels_) || (cam.origin - streamedFrom_).norm() < 1.0f) return;
         if (streamingQueued_.exchange(true, std::memory_order_acquire)) return;
+        streamedFrom_ = cam.origin;
         Vec3 camPos = cam.origin;
         Vec3 camDir = cam.direction.normalized();
         enqueueTask([this, camPos, camDir]() {
@@ -3008,6 +3331,7 @@ public:
     }
 
     bool save(const std::string& filename) {
+        TreeUse use(gate_);
         if (root_ == INVALID_IDX) return false;
 
         std::ofstream out(filename, std::ios::binary);
@@ -3022,8 +3346,7 @@ public:
         writeVec3(out, skylight_);
         writeVec3(out, backgroundColor_);
         
-        writeVec3(out, nodeAt(root_)->bounds().first);
-        writeVec3(out, nodeAt(root_)->bounds().second);
+        writeVal(out, limits_);
 
         {
             s_lock matLock(renderMaterials_.mutex);
@@ -3045,7 +3368,9 @@ public:
                 s_lock objLock(obj->objMutex);
                 writeVal(out, obj->objectFlags);
                 writeVal(out, obj->splitPolicy);
-                writeVec3(out, obj->centerPosition);
+                writeVec3(out, obj->center);
+                writeVal(out, obj->origin);
+                writeVal(out, obj->turn.coeffs());
                 
                 uint32_t numPMat = obj->physicsMaterials.size();
                 writeVal(out, numPMat);
@@ -3055,7 +3380,7 @@ public:
             }
         }
 
-        serializeSubtree(out, root_);
+        serializeSubtree(out, root_, nodeAt(root_)->bounds());
         
         out.close();
         std::cout << "successfully saved grid to " << filename << std::endl;
@@ -3063,6 +3388,7 @@ public:
     }
 
     bool load(const std::string& filename) {
+        TreeUse use(gate_);
         std::ifstream in(filename, std::ios::binary);
         if (!in) return false;
 
@@ -3080,9 +3406,7 @@ public:
         readVec3(in, skylight_);
         readVec3(in, backgroundColor_);
 
-        Vec3 minBound, maxBound;
-        readVec3(in, minBound);
-        readVec3(in, maxBound);
+        readVal(in, limits_);
 
         {
             u_lock matLock(renderMaterials_.mutex);
@@ -3100,6 +3424,7 @@ public:
 
         {
             u_lock lock(objectsMutex_);
+            for (const auto& kv : objects_) removedObjects_.push_back(kv.second);
             objects_.clear();
             uint32_t numObjects = 0;
             readVal(in, numObjects);
@@ -3107,9 +3432,12 @@ public:
                 int id;
                 readVal(in, id);
                 auto obj = std::make_shared<GridObject>(id);
+                obj->placed.store(true);
                 readVal(in, obj->objectFlags);
                 readVal(in, obj->splitPolicy);
-                readVec3(in, obj->centerPosition);
+                readVec3(in, obj->center);
+                readVal(in, obj->origin);
+                readVal(in, obj->turn.coeffs());
                 
                 uint32_t numPMat;
                 readVal(in, numPMat);
@@ -3122,52 +3450,67 @@ public:
         }
 
         store_.clear();
-        root_ = store_.add(OctreeNode(minBound, maxBound));
+        forgetBricks();
+        root_ = store_.add(OctreeNode(worldMeters(limits_.min()), worldMeters(limits_.max())));
         deserializeSubtree(in, root_);
+        insertDisplaced();
+        bricksDirty_ = true;
 
         in.close();
         std::cout << "successfully loaded grid from " << filename << std::endl;
         return true;
     }
 
-    std::shared_ptr<NodeData> find(const Vec3& pos, int objectId = -2, float tolerance = EPSILON, uint32_t node = INVALID_IDX) {
-        if (node == INVALID_IDX) node = root_;
-        return findRecursive(node, pos, objectId, tolerance);
+    std::shared_ptr<NodeData> find(const ExactPosition& pos, int objectId = -2, float tolerance = EPSILON, uint32_t node = INVALID_IDX) {
+        TreeUse use(gate_);
+        const std::shared_ptr<NodeData> found = findRecursive(node == INVALID_IDX ? root_ : node, worldBox(pos, tolerance), pos, objectId, tolerance);
+        return found ? found : findInBricks(pos, objectId, tolerance);
     }
 
-    std::shared_ptr<NodeData> findwNode(const Vec3& pos, uint32_t node, int objectId = -2, float tolerance = EPSILON) {
-        return findRecursive(node, pos, objectId, tolerance);
+    std::shared_ptr<NodeData> findwNode(const ExactPosition& pos, uint32_t node, int objectId = -2, float tolerance = EPSILON) {
+        return find(pos, objectId, tolerance, node);
     }
 
-    bool inGrid(Vec3 pos) {
-        return nodeAt(root_)->contains(pos);
+    bool inGrid(const ExactPosition& pos) const {
+        return pos.allFinite() && limits_.contains(worldPoint(pos.exact()));
     }
 
-    bool remove(const Vec3& pos, float tolerance = EPSILON) {
+    bool remove(const ExactPosition& pos, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         bricksDirty_ = true;
         auto pt = find(pos, -2, tolerance);
         if (!pt) return false;
-        if (removeRecursive(root_, pt->getCubeBounds(), pt)) {
+        if (removeRecursive(root_, pt->place(), pt)) {
             size--;
-            const std::shared_ptr<GridObject> sizeRecord = getObject(pt->objectId);
-            if (sizeRecord) sizeRecord->noteVoxelRemoved(pt->size);
+            pt->object->noteVoxelRemoved(pt->size);
             return true;
         }
         return false;
     }
 
-    std::vector<std::shared_ptr<NodeData>> findInRadius(const Vec3& center, float radius, int objectid = -1) {
+    std::vector<std::shared_ptr<NodeData>> findInRadius(const ExactPosition& center, float radius, int objectid = -1) {
+        TreeUse use(gate_);
+        if (compactedCount_ > 0) {
+            std::vector<uint32_t> places;
+            bricksIn(root_, worldBox(center, radius), places);
+            std::vector<int> voxels;
+            for (uint32_t p : places) {
+                const BrickPlace_<T> place = brickPlaces_[p];
+                if (objectid >= 0 && place.object->id != objectid) continue;
+                const Vec3 local = place.object->toLocal(center.exact());
+                voxels.clear();
+                voxelsNear(place, local, radius, voxels);
+                for (int i : voxels)
+                    if ((place.bricks->voxelMiddle(*place.get(), i) - local).squaredNorm() <= radius * radius) takeOut(p, i);
+            }
+        }
         std::vector<std::shared_ptr<NodeData>> results;
-        
-        float radiusSq = radius * radius;
-        int depth = 0;
-        uint32_t startingPoint = getHighestCommonNodeRecursive(center - Vec3::Constant(radius), center + Vec3::Constant(radius), root_, depth);
-        searchNodeRecursive(startingPoint, center, radiusSq, objectid, results);
-        
+        searchNodeRecursive(root_, worldBox(center, radius), center, radius * radius, objectid, results);
         return results;
     }
     
     void makeObjectFluid(int objectId, float newMass, BodyType newType = BodyType::FLUID) {
+        TreeUse use(gate_);
         std::vector<std::shared_ptr<NodeData>> nodes;
         collectNodesByObjectId(objectId, nodes);
         
@@ -3196,8 +3539,11 @@ public:
         obj->splitPolicy = policy;
     }
 
+    ///@brief Lists an object's voxels and keeps them in the tree from then on, so the list stays good
     std::vector<std::weak_ptr<NodeData>> getWeakNodesByObjectId(int objectId) {
+        TreeUse use(gate_);
         std::vector<std::shared_ptr<NodeData>> nodes;
+        if (const std::shared_ptr<GridObject> obj = getObject(objectId)) obj->keepInTree();
         if (root_ != INVALID_IDX) collectNodesByObjectId(objectId, nodes);
         std::vector<std::weak_ptr<NodeData>> weakNodes;
         weakNodes.reserve(nodes.size());
@@ -3205,7 +3551,8 @@ public:
         return weakNodes;
     }
 
-    bool update(const Vec3& pos, const T& newData) {
+    bool update(const ExactPosition& pos, const T& newData) {
+        TreeUse use(gate_);
         auto pointData = find(pos);
         if (!pointData) return false;
         else pointData->data = newData;
@@ -3213,7 +3560,7 @@ public:
         return true;
     }
 
-    void queuedupdate(const Vec3 pos, const T newData) {
+    void queuedupdate(const ExactPosition pos, const T newData) {
         bricksDirty_ = true;
         enqueueTask([this, pos, newData]() {
             uint32_t node = root_;
@@ -3228,22 +3575,25 @@ public:
         });
     }
 
-    bool update(const Vec3& oldPos, const Vec3& newPos, const T& newData, bool newVisible = true, 
+    bool update(const ExactPosition& oldPos, const ExactPosition& newPos, const T& newData, bool newVisible = true, 
                 Vec3 newColor = Vec3(1.0f, 1.0f, 1.0f), float newSize = 0.01f, bool newActive = true,
                 int newObjectId = -2, float newEmittance = -1.0f, float newRoughness = -1.0f, 
                 float newMetallic = -1.0f, float newTransmission = -1.0f, float newIor = -1.0f, float tolerance = EPSILON) {
+        TreeUse use(gate_);
 
         auto pointData = find(oldPos, -2, tolerance);
         if (!pointData) return false;
 
-        const std::shared_ptr<GridObject> sizeRecord = getOrCreateObject(newObjectId != -2 ? newObjectId : pointData->objectId);
+        const std::shared_ptr<GridObject> sizeRecord = getOrCreateObject(newObjectId != -2 ? newObjectId : pointData->objectId());
         const float oldSize = pointData->size;
-        const std::shared_ptr<GridObject> oldSizeRecord = getObject(pointData->objectId);
+        GridObject* const oldSizeRecord = pointData->object;
         
-        removeRecursive(root_, pointData->getCubeBounds(), pointData);
+        removeRecursive(root_, pointData->place(), pointData);
         
         pointData->data = newData;
-        pointData->position = newPos;
+        sizeRecord->placeNear(newPos);
+        pointData->object = sizeRecord.get();
+        pointData->setPosition(newPos);
         pointData->setVisible(newVisible);
         
         if (newColor != Vec3(1.0f, 1.0f, 1.0f)) {
@@ -3251,7 +3601,6 @@ public:
         }
         if (newSize > 0) pointData->size = newSize;
         pointData->setActive(newActive);
-        pointData->objectId = sizeRecord->id;
         
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
         
@@ -3263,44 +3612,47 @@ public:
         
         pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
         
-        bool res = insertRecursive(root_, pointData, 0);
+        bool res = insertRecursive(root_, pointData);
         
         if(!res) {
             size--;
         }
-        if (res) sizeRecord->noteVoxel(pointData->position, pointData->size);
-        if (oldSizeRecord && (!res || sizeRecord != oldSizeRecord || pointData->size != oldSize)) {
+        if (res) sizeRecord->noteVoxel(*pointData);
+        if (!res || sizeRecord.get() != oldSizeRecord || pointData->size != oldSize) {
             oldSizeRecord->noteVoxelRemoved(oldSize);
         }
 
         return res;
     }
 
-    bool move(const Vec3& pos, const Vec3& newPos) {
+    bool move(const ExactPosition& pos, const ExactPosition& newPos) {
+        TreeUse use(gate_);
         bricksDirty_ = true;
         auto pointData = find(pos);
         if (!pointData) return false;
 
-        removeRecursive(root_, pointData->getCubeBounds(), pointData);
-        pointData->position = newPos;
+        removeRecursive(root_, pointData->place(), pointData);
+        pointData->setPosition(newPos);
 
-        if (insertRecursive(root_, pointData, 0)) {
+        if (insertRecursive(root_, pointData)) {
+            pointData->object->growExtent(*pointData);
             return true;
         }
         size--;
         return false;
     }
 
-    void queuedmove(const Vec3 pos, const Vec3 newPos) {
+    void queuedmove(const ExactPosition pos, const ExactPosition newPos) {
         bricksDirty_ = true;
         enqueueTask([this, pos, newPos]() {
             auto pointData = find(pos);
             if (!pointData) return;
 
-            removeRecursive(root_, pointData->getCubeBounds(), pointData);
-            pointData->position = newPos;
+            removeRecursive(root_, pointData->place(), pointData);
+            pointData->setPosition(newPos);
 
-            if (insertRecursive(root_, pointData, 0)) {
+            if (insertRecursive(root_, pointData)) {
+                pointData->object->growExtent(*pointData);
                 return;
             }
             size--;
@@ -3308,38 +3660,41 @@ public:
         });
     }
 
-    void queuedupdate(const Vec3 pos, const Vec3 newPos, const T newData) {
+    void queuedupdate(const ExactPosition pos, const ExactPosition newPos, const T newData) {
         bricksDirty_ = true;
         enqueueTask([this, pos, newPos, newData]() {
             auto pointData = find(pos);
             if (!pointData) return;
             
-            removeRecursive(root_, pointData->getCubeBounds(), pointData);
+            removeRecursive(root_, pointData->place(), pointData);
             
             auto newPointData = std::make_shared<NodeData>(*pointData);
-            newPointData->position = newPos;
+            newPointData->setPosition(newPos);
             newPointData->data = newData;
             
-            if (!insertRecursive(root_, newPointData, 0)) {
+            if (!insertRecursive(root_, newPointData)) {
                 size--;
             }
         });
     }
 
-    bool setObjectId(const Vec3& pos, int objectId, float tolerance = EPSILON) {
+    bool setObjectId(const ExactPosition& pos, int objectId, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
-        const std::shared_ptr<GridObject> oldSizeRecord = getObject(pointData->objectId);
+        GridObject* const oldSizeRecord = pointData->object;
         const std::shared_ptr<GridObject> sizeRecord = getOrCreateObject(objectId);
-        pointData->objectId = sizeRecord->id;
-        sizeRecord->noteVoxel(pointData->position, pointData->size);
-        if (oldSizeRecord && oldSizeRecord != sizeRecord) oldSizeRecord->noteVoxelRemoved(pointData->size);
+        sizeRecord->placeNear(pointData->position());
+        pointData->setObject(sizeRecord.get());
+        sizeRecord->noteVoxel(*pointData);
+        if (oldSizeRecord != sizeRecord.get()) oldSizeRecord->noteVoxelRemoved(pointData->size);
         invalidateLODForPoint(pointData);
         bricksDirty_ = true;   // the voxel moves to another brick object
         return true;
     }
 
-    bool updateData(const Vec3& pos, const T& newData, float tolerance = EPSILON) {
+    bool updateData(const ExactPosition& pos, const T& newData, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->data = newData;
@@ -3347,7 +3702,8 @@ public:
         return true;
     }
 
-    bool setActive(const Vec3& pos, bool active, float tolerance = EPSILON) {
+    bool setActive(const ExactPosition& pos, bool active, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->setActive(active);
@@ -3355,7 +3711,8 @@ public:
         return true;
     }
 
-    bool setVisible(const Vec3& pos, bool visible, float tolerance = EPSILON) {
+    bool setVisible(const ExactPosition& pos, bool visible, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->setVisible(visible);
@@ -3363,7 +3720,8 @@ public:
         return true;
     }
 
-    bool setColor(const Vec3& pos, Vec3 color, float tolerance = EPSILON) {
+    bool setColor(const ExactPosition& pos, Vec3 color, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->setRgb(color);
@@ -3371,7 +3729,7 @@ public:
         return true;
     }
 
-    void queuedsetColor(const Vec3& pos, Vec3 color, float tolerance = EPSILON) {
+    void queuedsetColor(const ExactPosition& pos, Vec3 color, float tolerance = EPSILON) {
         bricksDirty_ = true;
         enqueueTask([this, pos, color, tolerance]() {
             uint32_t node = root_;
@@ -3386,11 +3744,12 @@ public:
         });
     }
 
-    bool setEmittance(const Vec3& pos, float emittance, float tolerance = EPSILON) {
+    bool setEmittance(const ExactPosition& pos, float emittance, float tolerance = EPSILON) {
         return setEmittance(pos, Vec3::Constant(emittance), tolerance);
     }
 
-    bool setEmittance(const Vec3& pos, const Vec3& chromaticity, float tolerance = EPSILON) {
+    bool setEmittance(const ExactPosition& pos, const Vec3& chromaticity, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
@@ -3400,7 +3759,8 @@ public:
         return true;
     }
 
-    bool setIor(const Vec3& pos, float ior, float tolerance = EPSILON) {
+    bool setIor(const ExactPosition& pos, float ior, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
@@ -3410,7 +3770,8 @@ public:
         return true;
     }
 
-    bool setSellmeier(const Vec3& pos, const v3half& B, const v3half& C, float tolerance = EPSILON) {
+    bool setSellmeier(const ExactPosition& pos, const v3half& B, const v3half& C, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
@@ -3421,7 +3782,8 @@ public:
         return true;
     }
 
-    bool setRoughness(const Vec3& pos, float roughness, float tolerance = EPSILON) {
+    bool setRoughness(const ExactPosition& pos, float roughness, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
@@ -3431,7 +3793,8 @@ public:
         return true;
     }
 
-    bool setMetallic(const Vec3& pos, float metallic, float tolerance = EPSILON) {
+    bool setMetallic(const ExactPosition& pos, float metallic, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
@@ -3441,7 +3804,8 @@ public:
         return true;
     }
 
-    bool setTransmission(const Vec3& pos, float transmission, float tolerance = EPSILON) {
+    bool setTransmission(const ExactPosition& pos, float transmission, float tolerance = EPSILON) {
+        TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
         pointData->setOpacity(1.0f - transmission);
@@ -3472,6 +3836,7 @@ public:
     }
 
     void setMaterialByObjectId(int objectId, float emittance, float roughness, float metallic) {
+        TreeUse use(gate_);
         getOrCreateObject(objectId);
         std::vector<std::shared_ptr<NodeData>> nodes;
         collectNodesByObjectId(objectId, nodes);
@@ -3485,176 +3850,110 @@ public:
         }
     }
 
-    bool raycast(const Vec3& origin, const Vec3& direction, float maxDist, RayHit& hit,
+    ///@brief Finds the first voxel along a ray. Everything is measured from the ray's start, so far places are as exact as near ones
+    ///@param hit Its node is a copy if the voxel is in a brick: change the voxel by its position
+    bool raycast(const ExactPosition& origin, const Vec3& direction, float maxDist, RayHit& hit,
                  const std::shared_ptr<NodeData>& ignoreNode = nullptr, bool hitOnlySolid = false, bool resolvePenetration = false,
                  const std::vector<std::vector<PhysicsMaterial_>>* solidClassMats = nullptr) {
+        TreeUse use(gate_);
         if (root_ == INVALID_IDX) return false;
 
-        Ray ray(origin, direction.normalized());
-        
-        float tMin, tMax;
-        if (!rayBoxIntersect(ray, nodeAt(root_)->bounds(), tMin, tMax)) return false;
-        tMax = std::min(tMax, maxDist);
-        
-        float currentMaxDist = maxDist;
+        const Vec3 dir = direction.normalized(), invDir = inverted(dir);
+        const Eigen::Vector3d from = origin.exact();
+        float nearest = maxDist;
         std::shared_ptr<NodeData> bestNode = nullptr;
+
+        BrickPlace_<T> bestPlace;
+        int bestVoxel = -1;
+
+        const GridObject* object = nullptr;
+        Vec3 start, localDir, localInv;
 
         struct StackItem {
             uint32_t node;
             float tMin;
-            float tMax;
         };
-        
-        StackItem stack[128];
+        std::array<StackItem, 256> stack;
         int stackPtr = 0;
-        stack[stackPtr++] = {root_, std::max(0.0f, tMin), tMax};
+        float enter, leave;
+        if (!crossesNode(*nodeAt(root_), from, invDir, enter, leave)) return false;
+        stack[stackPtr++] = {root_, enter};
 
-        const float ro[3] = {ray.origin.x(), ray.origin.y(), ray.origin.z()};
-        const float rd_inv[3] = {ray.invDir.x(), ray.invDir.y(), ray.invDir.z()};
-        const int s[3] = {ray.sign[0], ray.sign[1], ray.sign[2]};
-
-        while(stackPtr > 0) {
-            StackItem current = stack[--stackPtr];
-            
-            if (current.tMin > currentMaxDist) continue;
-
-            uint32_t nodeIdx = current.node;
-            OctreeNode* node = nodeAt(nodeIdx);
-            if (!node) continue;
-
+        while (stackPtr > 0) {
+            const StackItem current = stack[--stackPtr];
+            if (current.tMin > nearest) continue;
+            const OctreeNode* node = nodeAt(current.node);
             if (!node->isLoaded()) {
-                ensureLoaded(nodeIdx, true);
+                ensureLoaded(current.node, true);
                 continue;
             }
 
-            for (const auto& pt : pointsView(nodeIdx)) {
+            for (const auto& pt : pointsView(current.node)) {
                 if (!pt || !pt->isActive() || pt == ignoreNode) continue;
-                if (hitOnlySolid) {
-                    bool isFluid = false;
-                    if (solidClassMats) {
-                        int oi = pt->objectId + 1;
-                        if (oi >= 0 && oi < (int)solidClassMats->size()) {
-                            const auto& mats = (*solidClassMats)[oi];
-                            if (pt->physMatIdx < mats.size() && mats[pt->physMatIdx].type == BodyType::FLUID)
-                                isFluid = true;
-                        }
-                    } else {
-                        s_lock objLock(objectsMutex_);
-                        auto it = objects_.find(pt->objectId);
-                        if (it != objects_.end() && it->second->getPhysicsMaterial(pt->physMatIdx).type == BodyType::FLUID)
-                            isFluid = true;
-                    }
-                    if (isFluid) continue;
+                if (pt->object != object) {
+                    object = pt->object;
+                    start = object->toLocal(from);
+                    localDir = object->turned() ? Vec3(object->turn.conjugate() * dir) : dir;
+                    localInv = object->turned() ? inverted(localDir) : invDir;
                 }
-                
-                BoundingBox bounds = pt->getCubeBounds();
-                const float b[2][3] = {
-                    {bounds.first.x(), bounds.first.y(), bounds.first.z()},
-                    {bounds.second.x(), bounds.second.y(), bounds.second.z()}
-                };
-
-                float tmin_pt = (b[s[0]][0] - ro[0]) * rd_inv[0];
-                float tmax_pt = (b[1 - s[0]][0] - ro[0]) * rd_inv[0];
-
-                float tymin = (b[s[1]][1] - ro[1]) * rd_inv[1];
-                float tymax = (b[1 - s[1]][1] - ro[1]) * rd_inv[1];
-
-                if ((tmin_pt > tymax) || (tymin > tmax_pt)) continue;
-                if (tymin > tmin_pt) tmin_pt = tymin;
-                if (tymax < tmax_pt) tmax_pt = tymax;
-
-                float tzmin = (b[s[2]][2] - ro[2]) * rd_inv[2];
-                float tzmax = (b[1 - s[2]][2] - ro[2]) * rd_inv[2];
-
-                if ((tmin_pt > tzmax) || (tzmin > tmax_pt)) continue;
-                if (tzmin > tmin_pt) tmin_pt = tzmin;
-                if (tzmax < tmax_pt) tmax_pt = tzmax;
-
-                if (tmax_pt >= std::max(0.0f, tmin_pt) && tmax_pt >= 0.0f) {
-                    float t = (tmin_pt < 0.0f) ? (resolvePenetration ? 0.0f : tmax_pt) : tmin_pt;
-                    
-                    if (t >= 0 && t <= currentMaxDist && t <= current.tMax + 0.001f) {
-                        currentMaxDist = t;
-                        bestNode = pt;
-                    }
-                }
+                if (!crossesCube(pt->local - start, 0.5f * pt->size, localInv, enter, leave)) continue;
+                const float t = enter < 0.0f ? (resolvePenetration ? 0.0f : leave) : enter;
+                if (t > nearest || (hitOnlySolid && isFluid(*pt, solidClassMats))) continue;
+                nearest = t;
+                bestNode = pt;
+                bestVoxel = -1;
             }
+            for (uint32_t p = node->firstBrick; p != INVALID_IDX; p = brickPlaces_[p].next) {
+                const BrickPlace_<T>& place = brickPlaces_[p];
+                if (place.brick == INVALID_IDX) continue;
+                if (place.object != object) {
+                    object = place.object;
+                    start = object->toLocal(from);
+                    localDir = object->turned() ? Vec3(object->turn.conjugate() * dir) : dir;
+                    localInv = object->turned() ? inverted(localDir) : invDir;
+                }
+                Eigen::Vector3i ignored;
+                const bool ignores = ignoreNode && ignoreNode->object == object;
+                if (ignores) ignored = place.bricks->toLattice(ignoreNode->local);
+                const int voxel = crossBrick(place, start, localDir, localInv, ignores ? &ignored : nullptr, resolvePenetration, nearest);
+                if (voxel < 0) continue;
+                bestVoxel = voxel;
+                bestPlace = place;
+            }
+
 
             if (node->isLeaf()) continue;
-
-            // Traverse children
-            float t0 = current.tMin;
-            float t1 = current.tMax;
-
-            float ttt_x = (node->center.x() - ro[0]) * rd_inv[0];
-            float ttt_y = (node->center.y() - ro[1]) * rd_inv[1];
-            float ttt_z = (node->center.z() - ro[2]) * rd_inv[2];
-
-            int currIdx = ((t0 >= ttt_x) ? 1 : 0) | ((t0 >= ttt_y) ? 2 : 0) | ((t0 >= ttt_z) ? 4 : 0);
-
-            struct ChildInterval { uint32_t node; float tMin; float tMax; };
-            ChildInterval children[4];
-            int childCount = 0;
-
-            while (t0 < t1 && t0 <= currentMaxDist) {
-                float next_tx = (currIdx & 1) ? t1 : ttt_x;
-                float next_ty = (currIdx & 2) ? t1 : ttt_y;
-                float next_tz = (currIdx & 4) ? t1 : ttt_z;
-
-                float tNext = std::min({next_tx, next_ty, next_tz});
-                int physIdx = currIdx ^ ray.signMask;
-
-                if (node->hasChild(physIdx)) {
-                    children[childCount++] = {node->firstChild + (uint32_t)physIdx, t0, tNext};
-                }
-
-                t0 = tNext;
-                currIdx |= ((next_tx <= tNext) ? 1 : 0) | ((next_ty <= tNext) ? 2 : 0) | ((next_tz <= tNext) ? 4 : 0);
+            std::array<StackItem, 8> children;
+            int count = 0;
+            for (int i = 0; i < 8; ++i) {
+                if (!node->hasChild(i)) continue;
+                const uint32_t child = node->firstChild + i;
+                const OctreeNode& c = store_[child];
+                if ((c.isLeaf() && c.isLoaded() && c.pointBlock == INVALID_IDX && c.firstBrick == INVALID_IDX) || !crossesNode(c, from, invDir, enter, leave) || enter > nearest) continue;
+                int at = count++;
+                for (; at > 0 && children[at - 1].tMin < enter; --at) children[at] = children[at - 1];
+                children[at] = {child, enter};
             }
-
-            if (stackPtr + childCount > 128) continue;
-
-            for (int i = childCount - 1; i >= 0; --i) {
-                stack[stackPtr++] = {children[i].node, children[i].tMin, children[i].tMax};
-            }
+            if (stackPtr + count > int(stack.size())) continue;
+            for (int i = 0; i < count; ++i) stack[stackPtr++] = children[i];
         }
-        
-        if (bestNode) {
-            hit.node = bestNode;
-            hit.distance = currentMaxDist;
-            hit.hitPoint = ray.origin + ray.dir * currentMaxDist;
+        if (bestVoxel >= 0) bestNode = voxelOf(bestPlace, bestVoxel);
+        if (!bestNode) return false;
 
-            BoundingBox bounds = bestNode->getCubeBounds();
-            Vec3 dMin = (hit.hitPoint - bounds.first).cwiseAbs();
-            Vec3 dMax = (hit.hitPoint - bounds.second).cwiseAbs();
-            
-            float minDist = std::numeric_limits<float>::max();
-            int minAxis = 0;
-            float sign = 1.0f;
-            
-            for (int i = 0; i < Dim; ++i) {
-                if (dMin[i] < minDist) {
-                    minDist = dMin[i];
-                    minAxis = i;
-                    sign = -1.0f;
-                }
-                if (dMax[i] < minDist) {
-                    minDist = dMax[i];
-                    minAxis = i;
-                    sign = 1.0f;
-                }
-            }
-            hit.normal = Vec3::Zero();
-            hit.normal[minAxis] = sign;
-            return true;
-        }
-        
-        return false;
+        hit.node = bestNode;
+        hit.distance = nearest;
+        hit.hitPoint = origin + dir * nearest;
+        const GridObject& of = *bestNode->object;
+        const Vec3 inCube = of.toLocal(hit.hitPoint.exact()) - bestNode->local;
+        int axis;
+        inCube.cwiseAbs().maxCoeff(&axis);
+        hit.normal = of.fromOrigin(Vec3::Unit(axis) * (inCube[axis] < 0.0f ? -1.0f : 1.0f));
+        return true;
     }
 
     ///@brief Builds a world-space ray for pixel (px,py) matching the render convention.
     ///@param outOrigin,outDir Receives the ray origin and normalized direction.
-    void pixelToRay(const Camera& cam, int px, int py, int width, int height, Vec3& outOrigin, Vec3& outDir) const;
+    void pixelToRay(const Camera& cam, int px, int py, int width, int height, ExactPosition& outOrigin, Vec3& outDir) const;
     ///@brief Casts a ray through a screen pixel and reports the hit voxel.
     bool raycastFromCamera(const Camera& cam, int px, int py, int width, int height, RayHit& hit, float maxDist = 10000.0f);
     ///@brief Inserts a voxel on the exposed face of the voxel under a pixel.
@@ -3760,9 +4059,9 @@ public:
     frame fastRenderFrameVulkan(const Camera& cam, int height, int width, frame::colormap colorformat = frame::colormap::RGB);
 
     ///@brief Rebuild the brick world from the octree and upload it in full. Runs
-    void rebuildBricks(float voxelSize = 0.0f);
+    void rebuildBricks();
     void markBricksDirty() { bricksDirty_ = true; }
-    void brickSetVoxel(int objectId, const Vec3& worldPos, uint8_t paletteIdx);
+    void brickSetVoxel(int objectId, const ExactPosition& worldPos, uint8_t paletteIdx);
     const BrickWorld& brickWorld() const { return brickWorld_; }
     ///@brief Bytes of brick data last laid out for the GPU (headers, object records, palette data,
     ///       occupancy, palettes, boxes), without buffer slack or acceleration structures
@@ -3774,6 +4073,9 @@ private:
     ///@brief Emissive voxels of the brick world as light proxies, in the point-array format
     std::vector<GPURenderData> brickLightPoints_;
     uint64_t lightsVersion_ = 1;
+    ///@property The frame since which the lights are where they are. Older light samples point at others
+    uint32_t lightsFrame_ = 0;
+    uint64_t litSkyVersion_ = 0;
     uint64_t uploadedLightsVersion_ = 0;
     uint64_t uploadedMaterialVersion_ = ~0ull;
     std::vector<uint32_t> brickLightIndices_;
@@ -3787,29 +4089,31 @@ private:
     ///@param sceneMin Scene bounds (the grid covers the reach spheres inside them)
     ///@param sceneMax Scene bounds
     void updateLightGrid(float skyIrradiance, const Vec3& sceneMin, const Vec3& sceneMax);
-    bool bricksDirty_ = true;
+    std::atomic<bool> bricksDirty_{true};
     bool bricksUploaded_ = false;
     ///@brief What the last ensureBricksUploaded changed, for the radiance volume update
     bool brickUploadWasFull_ = false;
     std::vector<uint32_t> brickUploadTouched_;
-    std::vector<GPUAabb> brickUploadVacated_;
-    ///@property Bounds of every full-detail brick box, kept between frames (widened by changed boxes,
-    ///       recomputed on a full upload)
-    Vec3 brickBoundsMin_ = Vec3::Zero();
-    Vec3 brickBoundsMax_ = Vec3::Ones();
-
-    ///@brief Whether a GPU brick index lies in the moving objects' region
-    bool brickInDynamicRegion(uint32_t brick) const;
-    ///@brief Widens lo/hi by the boxes of bricks first .. first + count - 1
-    void brickBoxesBounds(uint32_t first, uint32_t count, Vec3& lo, Vec3& hi) const;
-    ///@brief Full rebuild or partial upload as needed; returns the bounds of all bricks
+    ///@property Relative to the view cell
+    std::vector<Eigen::AlignedBox3f> brickUploadVacated_;
+    ///@property What everything on the GPU is relative to, in cells of VIEW_CELL; follows the camera
+    Eigen::Vector3i viewCell_ = Eigen::Vector3i::Zero();
+    bool viewMoved_ = false;
+    ///@property The view cell the world's light voxels were listed in
+    Eigen::Vector3i lightCell_ = Eigen::Vector3i::Zero();
+    ///@brief The camera relative to the view cell, which moves along with it
+    Camera enterView(const Camera& camera);
+    ///@brief Places every region relative to the view cell after either changed
+    void refreshFrames();
+    ///@brief Sorts and groups the light voxels where they are now
+    void arrangeBrickLights();
+    ///@brief Full rebuild or partial upload as needed; returns the bounds of all bricks, relative to the view cell
     void ensureBricksUploaded(Vec3& boundsMin, Vec3& boundsMax);
     ///@brief Scene setup shared by the wavefront paths: bricks, materials, light proxies on
     ///       every GPU. Returns whether the geometry changed since the previous frame.
     bool prepareWavefrontScene(Vec3& boundsMin, Vec3& boundsMax, int& emissiveCount);
     ///@brief Queue the radiance volume update matching the last ensureBricksUploaded
     void updateBrickRadianceVolume(const Camera& cam, const Vec3& boundsMin, const Vec3& boundsMax);
-    void refreshObjectFrames();
     ///@brief Gives palette entries their group's noise and marks those whose surfaces can use cached lighting
     ///@param g Flattened brick world, before upload
     void finishPalette(BrickGPUData& g) const;
@@ -3837,72 +4141,34 @@ private:
     ///@brief Whether any object owning one of these GPU brick slots has an emissive palette entry
     bool touchedBricksCanEmit(const std::vector<uint32_t>& touched) const;
 
-    ///@brief Lists an object's lattice pitch: its smallest voxel, rounded to 1e-5
-    static void setBrickPitch(BrickWorld& world, int objectId, float smallestVoxel) {
-        if (smallestVoxel > 0.0f) world.objectPitch[objectId] = std::round(smallestVoxel * 1e5f) / 1e5f;
-    }
-
     ///@brief Lowers smallest to pitch if that is smaller (0 in smallest: none yet)
     static void lowerPitch(float& smallest, float pitch) {
         if (pitch > 0.0f && (smallest <= 0.0f || pitch < smallest)) smallest = pitch;
     }
 
-    ///@brief Adds the visible voxels of a subtree's loaded part to the bricks
-    void insertBrickVoxels(uint32_t idx, BrickWorld& world) const {
-        const OctreeNode* n = store_.ptr(idx);
-        if (!n) return;
-        if (n->isLoaded()) {
-            for (const std::shared_ptr<NodeData>& pt : pointsView(idx)) {
-                if (!pt || !pt->isActive() || !pt->isVisible()) continue;
-                brickInsertVoxel(world, VoxelSource{pt->position, pt->size, pt->rgba,
-                                                    pt->renderMatIdx, pt->physMatIdx, pt->objectId,
-                                                    uint16_t((pt->isStatic() ? PALETTE_FLAG_STATIC : 0) | pt->colorBits())});
-            }
-        }
-        if (n->isLeaf() || n->firstChild == INVALID_IDX) return;
-        for (int i = 7; i >= 0; --i) {
-            if (n->hasChild(i)) insertBrickVoxels(n->firstChild + i, world);
+    static void copyObject(const GridObject& from, BrickObject& obj) {
+        obj.objectOrigin = from.origin;
+        obj.turn = from.turn.toRotationMatrix();
+        obj.turned = from.turned();
+        obj.smoothness = from.smoothness();
+        obj.noise = from.noise;
+    }
+
+    ///@brief Has the bricks show every visible voxel, and moves those that stay put out of the tree
+    void buildBrickWorld() {
+        compactVoxels(true, Pass::SHOW);
+        brickWorld_.voxelSize = 0.0f;
+        for (std::pair<const int, BrickObject>& o : brickWorld_.objects) {
+            pruneBricks(o.second);
+            lowerPitch(brickWorld_.voxelSize, o.second.voxelSize);
         }
     }
 
-    void copyObjectLook(BrickObject& obj) const {
-        const std::shared_ptr<GridObject> from = getObject(obj.objectId);
-        if (!from) return;
-        obj.smoothness = from->smoothness();
-        obj.noise = from->noise;
-        obj.frame = from->frame;
-    }
-
-    ///@brief Builds the bricks of every visible voxel in the tree
-    ///@param voxelSize Lattice pitch for every object, 0 for each object's own smallest voxel
-    BrickWorld buildBrickWorld(float voxelSize) const {
-        BrickWorld world;
-        if (voxelSize > 0.0f) {
-            world.voxelSize = voxelSize;
-        } else {
-            measureVoxelSizes(true);
-            s_lock lock(objectsMutex_);
-            for (const auto& kv : objects_) setBrickPitch(world, kv.first, kv.second->smallestVoxel.load());
-        }
-        insertBrickVoxels(root_, world);
-        for (auto& kv : world.objects) {
-            kv.second.pruneEmpty();
-            copyObjectLook(kv.second);
-        }
-        if (voxelSize <= 0.0f) {
-            for (const auto& kv : world.objects) lowerPitch(world.voxelSize, kv.second.voxelSize);
-            if (world.objects.empty()) {
-                for (const auto& kv : movingObjects_) lowerPitch(world.voxelSize, kv.second.voxelSize);
-            }
-        }
-        return world;
-    }
-
-    ///@brief Keep the brick world in sync with a voxel that physics moved from oldPos to
-    ///       its current position. Cheap; the GPU copy is refreshed on the next brick frame.
-    void brickMoveVoxel(const NodeData& node, const Vec3& oldPos) {
+    ///@brief Keep the brick world in sync with a voxel that physics moved. Cheap; the GPU copy is refreshed on the next brick frame.
+    ///@param oldLocal Where it was, from its object's origin
+    void brickMoveVoxel(const NodeData& node, const Vec3& oldLocal) {
         if (!bricksUploaded_ || bricksDirty_) return;
-        auto it = brickWorld_.objects.find(node.objectId);
+        auto it = brickWorld_.objects.find(node.objectId());
         if (it == brickWorld_.objects.end()) {
             bricksDirty_ = true;
             return;
@@ -3913,114 +4179,21 @@ private:
             return;
         }
         const uint32_t color = node.rgba;
-        VoxelSource v{oldPos, node.size, color, node.renderMatIdx, node.physMatIdx, node.objectId};
-        brickRasterizeVoxel(brickWorld_, obj, v, BRICK_EMPTY);
+        VoxelSource v{oldLocal, node.size, color, node.renderMatIdx, node.physMatIdx};
+        brickRasterizeVoxel(obj, v, BRICK_EMPTY);
         if (!node.isActive() || !node.isVisible()) return;
 
         size_t brickCountBefore = obj.bricks.size();
         size_t paletteBefore = obj.palette.size();
-        v.position = node.position;
+        v.local = node.local;
         uint8_t pal = obj.paletteIndex(PaletteEntry{color, node.renderMatIdx, node.physMatIdx,
                                                     uint16_t((node.isStatic() ? PALETTE_FLAG_STATIC : 0) | node.colorBits())});
-        brickRasterizeVoxel(brickWorld_, obj, v, pal);
+        brickRasterizeVoxel(obj, v, pal);
         obj.recolor = true;
         // a new brick changes the BLAS primitive set, and a new palette entry does not fit the
         // GPU palette packed per object (an edit made a new colour or material): both need a full rebuild
         if (obj.bricks.size() != brickCountBefore || obj.palette.size() != paletteBefore) bricksDirty_ = true;
     }
-
-    ///@brief An object drawn from a voxel list each frame instead of from the tree (setMovingObject)
-    struct MovingObject {
-        float voxelSize = 0.0f;
-        Vec3 anchor = Vec3::Zero();
-        Vec3 extentMin = Vec3::Zero();
-        Vec3 extentMax = Vec3::Zero();
-        std::vector<ObjectVoxel> voxels;
-        uint32_t renderMatIdx = 0;
-        float transmission = 0.0f;
-    };
-    std::unordered_map<int, MovingObject> movingObjects_;
-
-    ///@brief Lays a moving object into its brick object: a fixed block of bricks covering its
-    ///       extent, whose lattice origin follows the anchor, cleared and filled with the voxels.
-    ///       The block never changes shape, so a moving object only rewrites those bricks
-    ///@param allocate Create the block's bricks (a full rebuild); otherwise they must exist
-    ///@return False when the palette had to grow (a new colour), which needs a full upload
-    bool layOutMovingObject(BrickObject& obj, const MovingObject& m, bool allocate) {
-        const float v = m.voxelSize;
-        Eigen::Vector3i cells;
-        for (int a = 0; a < 3; ++a) {
-            obj.origin[a] = std::floor((m.anchor[a] + m.extentMin[a]) / v) * v;
-            cells[a] = int(std::ceil((m.extentMax[a] - m.extentMin[a]) / v)) + 1;   // +1: the origin snaps down
-        }
-        obj.originSet = true;
-        obj.frame.origin = m.anchor;
-        const Eigen::Vector3i bricks = (cells.array() + (BRICK_DIM - 1)) / BRICK_DIM;
-        if (allocate) {
-            for (int z = 0; z < bricks.z(); ++z)
-                for (int y = 0; y < bricks.y(); ++y)
-                    for (int x = 0; x < bricks.x(); ++x) obj.brickAt(BrickKey{x, y, z});
-        }
-        for (Brick& b : obj.bricks) {
-            b.occ.fill(0);
-            b.mat.fill(0);
-            b.count = 0;
-            b.dirty = true;
-        }
-        obj.dirty = true;
-        obj.voxelCount = 0;
-        const Eigen::Vector3i limit = bricks * BRICK_DIM;
-        bool paletteFits = true;
-        for (const ObjectVoxel& vox : m.voxels) {
-            const Eigen::Vector3i c = obj.toLattice(vox.position);
-            if ((c.array() < 0).any() || (c.array() >= limit.array()).any()) continue;   // outside the extent
-            const Eigen::Vector4f rgba(vox.color.x(), vox.color.y(), vox.color.z(), std::clamp(1.0f - m.transmission, 0.0f, 1.0f));
-            const size_t before = obj.palette.size();
-            const uint8_t pal = obj.paletteIndex(PaletteEntry{packRGBA8(rgba), m.renderMatIdx, 0, 0});
-            if (obj.palette.size() != before && !allocate) paletteFits = false;
-            obj.setVoxel(c.x(), c.y(), c.z(), pal);
-        }
-        return paletteFits;
-    }
-
-public:
-    ///@brief Draws an object from a list of voxels that changes every frame (a walking character).
-    ///       It lives only in the renderer for now: not in the tree, so raycasts and physics do not
-    ///       see it. It gets a fixed block of bricks covering its extent around the anchor; each
-    ///       call clears those bricks, moves them with the anchor and fills them, so moving costs a
-    ///       few bricks' upload instead of a rebuild. The first call, a new colour or a changed
-    ///       extent rebuilds the bricks once
-    ///@param objectId Object id, not used by any voxel in the tree
-    ///@param voxelSize Edge of every voxel
-    ///@param anchor Where the object is this frame
-    ///@param extentMin Box around the anchor that holds every voxel it will have (voxels outside are dropped)
-    ///@param extentMax
-    ///@param voxels This frame's voxels, cell centres at (k + 0.5) * voxelSize
-    ///@param mat Material of every voxel (its albedo is replaced by each voxel's colour)
-    void setMovingObject(int objectId, float voxelSize, const Vec3& anchor, const Vec3& extentMin, const Vec3& extentMax,
-                         const std::vector<ObjectVoxel>& voxels, const VoxelMat& mat) {
-        MovingObject& m = movingObjects_[objectId];
-        const bool layoutChanged = m.voxelSize != voxelSize || m.extentMin != extentMin || m.extentMax != extentMax;
-        m.voxelSize = voxelSize;
-        m.anchor = anchor;
-        m.extentMin = extentMin;
-        m.extentMax = extentMax;
-        m.voxels = voxels;
-        m.transmission = mat.transmission;
-        m.renderMatIdx = renderMaterials_.getOrAdd(mat.renderMaterial());
-        auto it = brickWorld_.objects.find(objectId);
-        if (layoutChanged || !bricksUploaded_ || bricksDirty_ || it == brickWorld_.objects.end()) {
-            bricksDirty_ = true;
-            return;
-        }
-        if (!layOutMovingObject(it->second, m, false)) bricksDirty_ = true;
-    }
-
-    ///@brief Stops drawing a moving object
-    void removeMovingObject(int objectId) {
-        if (movingObjects_.erase(objectId)) bricksDirty_ = true;
-    }
-private:
 
 public:
 
@@ -4061,17 +4234,21 @@ public:
     ///@brief Moves a fragment onto a fresh object id, inheriting materials and policy
     void reassignFragment(const std::vector<std::shared_ptr<NodeData>>& frag, int sourceObjectId);
 
+    ///@brief Moves the voxels that stay put into bricks and frees what they leave behind, all at once. For building a scene:
+    ///       adding many voxels does it along the way, and the worker does it bit by bit (setAutoOptimize)
     void optimize() {
+        TreeChange change(gate_);
         if (root_ != INVALID_IDX) {
-            optimizeRecursive(root_);
-            generateLODs();
             measureVoxelSizes(false);
+            compactVoxels(true, Pass::STORE);
+            if (lodVoxels_) generateLODs();
+            bricksDirty_ = true;
         }
-        if (pointPoolFragmentation() > 1.5f) compactPointPool();
-        if (bondArenaFragmentation() > 1.5f) compactBonds();
+        tidyStores();
     }
 
     void printStats(std::ostream& os = std::cout) const {
+        TreeUse use(gate_);
         if (root_ == INVALID_IDX) {
             os << "[Octree Stats] Tree is null/empty." << std::endl;
             return;
@@ -4110,31 +4287,35 @@ public:
         os << "  Tree Height       : " << maxTreeDepth << "\n";
         os << "  Unloaded Nodes    : " << unloaded << "\n";
         os << "Data:\n";
-        os << "  Total Points      : " << size << " (Tracked) / " << actualPoints << " (Counted)\n";
+        os << "  Total Points      : " << size << " (Tracked) / " << actualPoints << " in the tree, " << compactedCount_ << " in bricks\n";
         os << "  Points/Leaf (Avg) : " << std::fixed << std::setprecision(2) << avgPointsPerLeaf << "\n";
         os << "  Points/Leaf (Min) : " << minPointsInLeaf << "\n";
         os << "  Points/Leaf (Max) : " << maxPointsInLeaf << "\n";
         os << "Bounds:\n";
-        os << "  Min               : [" << nodeAt(root_)->bounds().first.transpose() << "]\n";
-        os << "  Max               : [" << nodeAt(root_)->bounds().second.transpose() << "]\n";
+        os << "  Min               : [" << worldMeters(limits_.min()).transpose() << "]\n";
+        os << "  Max               : [" << worldMeters(limits_.max()).transpose() << "]\n";
         os << "Memory (Approx):\n";
         os << "  Node Structure    : " << (nodeMem / 1024.0) << " KB\n";
         os << "  Point Data        : " << (dataMem / 1024.0) << " KB\n";
+        os << "  Bricks            : " << (brickMemory() / 1024.0) << " KB\n";
         os << "========================================\n" << std::defaultfloat;
     }
 
     bool empty() const { return size == 0; }
 
-    void clear(Vec3 minBound = Vec3::Constant(-1.0), Vec3 maxBound = Vec3::Constant(1.0)) {
+    void clear(const ExactPosition& minBound = Vec3::Constant(-1.0), const ExactPosition& maxBound = Vec3::Constant(1.0)) {
+        TreeUse use(gate_);
         if (root_ != INVALID_IDX) {
             clearNode(root_);
             clearNode(root_);
         }
         store_.clear();
-        root_ = store_.add(OctreeNode(minBound, maxBound));
+        forgetBricks();
+        plantRoot(minBound, maxBound);
         size = 0;
+        bricksDirty_ = true;
         s_lock lock(objectsMutex_);
-        for (const auto& kv : objects_) kv.second->forgetVoxelSizes();
+        for (const auto& kv : objects_) kv.second->forgetVoxels();
     }
     
     void getLoadedStatsSafe(uint32_t idx, size_t& loadedNodes, size_t& loadedPoints) const {
@@ -4153,7 +4334,12 @@ public:
         }
     }
 
+    size_t brickMemory() const {
+        return brickWorld_.totalBricks() * (sizeof(Brick) + sizeof(BrickPlace_<T>) + sizeof(std::pair<BrickKey, uint32_t>) + 2 * sizeof(void*));
+    }
+
     size_t getEstimatedMemoryUsageMB() const {
+        TreeUse use(gate_);
         size_t loadedNodes = 0;
         size_t loadedPoints = 0;
         getLoadedStatsSafe(root_, loadedNodes, loadedPoints);
@@ -4161,14 +4347,15 @@ public:
         size_t nodeMem = loadedNodes * sizeof(OctreeNode);
         size_t pointMem = loadedPoints * (sizeof(NodeData) + sizeof(std::shared_ptr<NodeData>));
         
-        return (nodeMem + pointMem) / (1024 * 1024);
+        return (nodeMem + pointMem + brickMemory()) / (1024 * 1024);
     }
 
     size_t getLoadedPointCount() const {
+        TreeUse use(gate_);
         size_t loadedNodes = 0;
         size_t loadedPoints = 0;
         getLoadedStatsSafe(root_, loadedNodes, loadedPoints);
-        return loadedPoints;
+        return loadedPoints + compactedCount_;
     }
 
     ///@brief Compacts the point-storage pool, reclaiming dead slots left by

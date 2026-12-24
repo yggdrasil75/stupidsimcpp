@@ -416,8 +416,8 @@ public:
             
             switch (currentColorMode) {
                 case DebugColorMode::PLATES:
-                    if (pt->objectId != UNASSIGNED_PLATE && pt->objectId < sim.plates.size()) {
-                        color = sim.plates[pt->objectId].debugColor;
+                    if (pt->objectId() != UNASSIGNED_PLATE && pt->objectId() < sim.plates.size()) {
+                        color = sim.plates[pt->objectId()].debugColor;
                     } else {
                         color = v3(0.5f, 0.5f, 0.5f);
                     }
@@ -485,8 +485,8 @@ public:
             
             switch (currentColorMode) {
                 case DebugColorMode::PLATES:
-                    if (pt->objectId != UNASSIGNED_PLATE && pt->objectId < sim.plates.size()) {
-                        color = sim.plates[pt->objectId].debugColor;
+                    if (pt->objectId() != UNASSIGNED_PLATE && pt->objectId() < sim.plates.size()) {
+                        color = sim.plates[pt->objectId()].debugColor;
                     } else {
                         color = v3(0.5f, 0.5f, 0.5f);
                     }
@@ -602,8 +602,8 @@ public:
                     p_pos = p.altPos->tectonicPos;
                     break;
                 case DebugMapMode::TECTONICCOLOR: 
-                    if (pt->objectId != UNASSIGNED_PLATE && pt->objectId < sim.plates.size()) {
-                        p_pos = sim.plates[pt->objectId].debugColor;
+                    if (pt->objectId() != UNASSIGNED_PLATE && pt->objectId() < sim.plates.size()) {
+                        p_pos = sim.plates[pt->objectId()].debugColor;
                     } else {
                         p_pos = v3(0.5f, 0.5f, 0.5f);
                     }

@@ -89,12 +89,13 @@ void main() {
         HitData hit = w.hit;
         GPURenderData hitData = hit.pt;
         
-        vec4 albedo = surfaceColor(hit, ray.origin + ray.dir * hit.t);
+        vec3 hitPos = ray.origin + ray.dir * hit.t;
+        vec4 albedo = surfaceColor(hit, hitPos);
         float alpha = albedo.a;
         GPUMaterial mat = materials[hitData.materialIdx];
 
         bool isInternalVoxel = (hasPrev && hitData.objectId == prevOid
-                                && abs(hit.t - prevExit) <= 1e-3 * max(1.0, hit.t));
+                                && touching(prevExit, hit.t, hitPos, hitData.size));
         if (isInternalVoxel && mat.chromaticity == 0u) {
             float thickness = max(0.0, hit.tExit - hit.t);
             trans *= exp(-unpackRGB9E5(mat.absorption) * thickness);
@@ -115,7 +116,6 @@ void main() {
 
             if (vp.vctEnabled > 0.5 && !isInternalVoxel) {
                 // Cone-traced indirect diffuse + AO from the radiance volume.
-                vec3 hitPos = ray.origin + ray.dir * hit.t;
                 float ao;
                 float coneMax = length(vp.volExtent) * 0.5;
                 vec3 indirect = coneTraceDiffuse(hitPos, hit.normal, coneMax, ao);

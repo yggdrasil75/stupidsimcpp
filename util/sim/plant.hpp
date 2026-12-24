@@ -1391,7 +1391,7 @@ private:
         for (auto& node : waterNodes) {
             if (!node || node->data->pt != ParticleType::SNOW) continue;
             auto s = std::static_pointer_cast<SnowParticle>(node->data);
-            v3 pos = node->position;
+            v3 pos = node->position();
             if (currentTemperature > config.frostThreshold) {
                 float warmth = (currentTemperature - config.frostThreshold);
                 s->meltProgress += dt * warmth * 0.05f;
@@ -1408,7 +1408,7 @@ private:
         for (auto& node : waterNodes) {
             if (!node || node->data->pt != ParticleType::WATER) continue;
             auto w = std::static_pointer_cast<WaterParticle>(node->data);
-            v3 pos = node->position;
+            v3 pos = node->position();
 
             // Moving water is still in transit; let it settle and re-arm its check.
             if (w->velocity.norm() > 0.5f) { w->absorbCooldown = 0; continue; }
@@ -1738,13 +1738,13 @@ private:
                             v3 wetForce(0,0,0), warmForce(0,0,0);
                             for (auto& n : cells) {
                                 if (n->data->pt == ParticleType::WATER) {
-                                    wetForce += (n->position - pos).normalized();
+                                    wetForce += (n->position() - pos).normalized();
                                 } else if (n->data->pt == ParticleType::DIRT) {
                                     auto d = std::static_pointer_cast<DirtParticle>(n->data);
                                     if (d->hydration > 80.0f)
-                                        wetForce += (n->position - pos).normalized() * (d->hydration / 200.0f);
+                                        wetForce += (n->position() - pos).normalized() * (d->hydration / 200.0f);
                                     if (d->temperature > currentTemperature)
-                                        warmForce += (n->position - pos).normalized();
+                                        warmForce += (n->position() - pos).normalized();
                                 }
                             }
                             if (wetForce.norm() > 0) envForce += wetForce.normalized() * p->dna->stem.hydrotropism;
@@ -1757,7 +1757,7 @@ private:
                             for(auto& n : neighbors) {
                                 if (n->data->pt == ParticleType::DIRT || 
                                    (n->data->pt == ParticleType::PLANT && std::static_pointer_cast<PlantParticle>(n->data)->plantId != p->plantId)) {
-                                    v3 diff = pos - n->position;
+                                    v3 diff = pos - n->position();
                                     touchForce += -diff.normalized() * 0.5f;
                                     touchForce.y() += 1.0f;
                                 }
@@ -1778,10 +1778,10 @@ private:
                                 if (n->data->pt == ParticleType::DIRT) {
                                     auto d = std::static_pointer_cast<DirtParticle>(n->data);
                                     if (d->hydration > 50.0f) {
-                                        waterForce += (n->position - pos).normalized() * (d->hydration / 100.0f);
+                                        waterForce += (n->position() - pos).normalized() * (d->hydration / 100.0f);
                                     }
                                 } else if (n->data->pt == ParticleType::WATER) {
-                                    waterForce += (n->position - pos).normalized();
+                                    waterForce += (n->position() - pos).normalized();
                                 }
                             }
                             if (waterForce.norm() > 0) {

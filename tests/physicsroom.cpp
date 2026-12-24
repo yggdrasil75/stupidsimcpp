@@ -165,8 +165,8 @@ int main(int argc, char** argv) {
     for (auto& wp : oct.getWeakNodesByObjectId(OID::BONE_A)) if (auto sp = wp.lock()) aNodes.push_back(sp);
     for (auto& wp : oct.getWeakNodesByObjectId(OID::BONE_B)) if (auto sp = wp.lock()) bNodes.push_back(sp);
 
-    std::sort(aNodes.begin(), aNodes.end(), [](const NodePtr& x, const NodePtr& y){ return x->position.z() > y->position.z(); });
-    std::sort(bNodes.begin(), bNodes.end(), [](const NodePtr& x, const NodePtr& y){ return x->position.z() < y->position.z(); });
+    std::sort(aNodes.begin(), aNodes.end(), [](const NodePtr& x, const NodePtr& y){ return x->position().z() > y->position().z(); });
+    std::sort(bNodes.begin(), bNodes.end(), [](const NodePtr& x, const NodePtr& y){ return x->position().z() < y->position().z(); });
 
     int fibers = 0;
     int pairCount = std::min<int>(16, (int)std::min(aNodes.size(), bNodes.size()));
@@ -174,7 +174,7 @@ int main(int argc, char** argv) {
         NodePtr a = aNodes[i];
         NodePtr best = nullptr; float bd = 1e9f;
         for (int j = 0; j < pairCount; ++j) {
-            float d = (a->position - bNodes[j]->position).squaredNorm();
+            float d = (a->position() - bNodes[j]->position()).squaredNorm();
             if (d < bd) { bd = d; best = bNodes[j]; }
         }
         if (best && oct.addMuscleFiber(muscleObj, MUSCLE_SUBOBJ, a, best, 300.0f, 0.0f, 0.4f))

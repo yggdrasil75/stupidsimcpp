@@ -13,7 +13,7 @@ layout(push_constant) uniform Push {
     int detail;
 } pc;
 
-const int GUIDE_STRIDE = 8;
+const int GUIDE_STRIDE = 9;
 layout(std430, binding = 0) readonly buffer GuideBuf { float guide[]; };       // width*height*GUIDE_STRIDE
 layout(std430, binding = 1) writeonly buffer AdaptiveBuf { float adaptive[]; }; // lowW*lowH*5
 layout(std430, binding = 2) writeonly buffer SeedBuf { float seed[]; };         // lowW*lowH*5

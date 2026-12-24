@@ -27,6 +27,7 @@ struct GPURenderData {
     uint materialIdx;
     int objectId;
     uint extent;
+    uint frame;
 };
 
 vec3 unpackExtent(uint e) {
@@ -79,8 +80,8 @@ layout(binding = 3) uniform CameraData {
     int wcMaxAge;
     int guideWidth;
     int guideHeight;
-    vec3 wcOrigin;
-    float wcInvCellSize;
+    vec3 viewOrigin;
+    float pad0;
     vec3 ddgiOrigin;
     float ddgiEnabled;
     vec3 ddgiSpacing;
@@ -183,6 +184,7 @@ GPURenderData brickHitPoint(BrickHit h) {
     p.materialIdx = palette[h.pal].renderMatIdx;
     p.objectId = int(h.objectId);
     p.extent = brickPaletteExtent(h.pal);
+    p.frame = h.frame;
     return p;
 }
 
@@ -191,20 +193,21 @@ HitData hitFromBrick(BrickHit h, vec3 dir) {
     d.id = int(h.brick);
     d.t = h.t;
     d.tExit = h.tExit;
-    d.normal = smoothNormal(h.brick, h.cell, h.level, h.normal, dir);
+    d.normal = turnToView(h.frame, smoothNormal(h.brick, h.cell, h.level, h.normal, turnToLocal(h.frame, dir)));
     d.pal = h.pal;
     d.pt = brickHitPoint(h);
     return d;
 }
 
 vec4 surfaceColor(HitData hit, vec3 p) {
+    p = toLocal(hit.pt.frame, p);
     vec3 color = blendedColor(uint(hit.id), hit.pal, p) * colorNoise(uint(hit.id), hit.pal, p, hit.t * pixelAngle());
     return vec4(srgbToLinear(color), unpackRGBA8(hit.pt.color).a);
 }
 
 bool nearestVoxel(Ray ray, out HitData hit) {
     BrickHit h;
-    if (!brickTrace(ray.origin, ray.dir, ray.invDir, cam.maxDist, -1, h)) return false;
+    if (!brickTrace(ray.origin, ray.dir, cam.maxDist, -1, h)) return false;
     hit = hitFromBrick(h, ray.dir);
     return true;
 }
@@ -227,10 +230,11 @@ bool firstLayer(Ray ray, out LayerWalk w) {
 
 bool nextLayer(Ray ray, inout LayerWalk w) {
     if (++w.bricks >= MAX_LAYERS) return false;
-    float after = max(w.hit.t, w.hit.tExit - 1e-5 * max(1.0, w.hit.tExit));
+    vec3 exitPoint = ray.origin + ray.dir * w.hit.tExit;
+    float after = max(w.hit.t, w.hit.tExit - smallStep(exitPoint, w.hit.pt.size));
     BrickHit h;
-    if (!brickTraceAfter(ray.origin, ray.dir, ray.invDir, after, cam.maxDist, -1, h)) return false;
-    bool same = int(h.objectId) == w.hit.pt.objectId && abs(h.t - w.hit.tExit) <= 1e-3 * max(1.0, h.t);
+    if (!brickTraceAfter(ray.origin, ray.dir, after, cam.maxDist, -1, h)) return false;
+    bool same = int(h.objectId) == w.hit.pt.objectId && touching(w.hit.tExit, h.t, exitPoint, w.hit.pt.size);
     if (!same && ++w.index >= w.budget) return false;
     w.hit = hitFromBrick(h, ray.dir);
     return true;

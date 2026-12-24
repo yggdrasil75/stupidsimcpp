@@ -9,6 +9,7 @@ const uint BRICK_EXTENT_REUSE  = 1u << 31;
 #ifndef BRICK_BINDING_BASE
 #define BRICK_BINDING_BASE 11
 #define BRICK_INFO_BINDING 18
+#define FRAME_BINDING 19
 #endif
 #include "brick_decode.glsl"
 
@@ -60,9 +61,12 @@ int normalCellSlot(GPUBrick h, ivec3 c, int level) {
 }
 
 const float SMOOTH_LIFT = 1.5;
-const uint NORMAL_CONVEX = 1u;
-const uint NORMAL_OUTWARD = 2u;
+const int NORMAL_STEPS = 63;
+const int NORMAL_MIDDLES = 8;
+const float NORMAL_FIRST_MIDDLE = -1.75;
+const float NORMAL_STEP_FACE = 0.35;
 
+///@param face, dir In the brick's frame, as is the result
 vec3 smoothNormal(uint b, ivec3 c, int level, vec3 face, vec3 dir) {
     uint at = BRICK_INFO(b).detailOffset;
     if (at == BRICK_NO_DETAIL) return face;
@@ -73,32 +77,35 @@ vec3 smoothNormal(uint b, ivec3 c, int level, vec3 face, vec3 dir) {
     uint i = slot < 32 ? brickLowBits(h.coarse[0], slot) : bitCount(h.coarse[0]) + brickLowBits(h.coarse[1], slot - 32);
     uint packed = (brickMatWord(brickNormalsAt(h, at, header) + (i >> 1u)) >> ((i & 1u) * 16u)) & 0xFFFFu;
     if (packed == 0xFFFFu) return face;
-    vec2 e = vec2(float(packed & 0x7Fu), float((packed >> 7u) & 0x7Fu)) / 63.0 - 1.0;
-    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
-    if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(n.xy, vec2(0.0)));
-    n = normalize(n);
+    bool unsure = (packed & 1u) != 0u;
+    int middle = int(packed >> 1u) % NORMAL_MIDDLES, axis = int(packed >> 1u) / NORMAL_MIDDLES;
+    vec2 e = vec2(axis / NORMAL_STEPS, axis % NORMAL_STEPS) * (2.0 / float(NORMAL_STEPS - 1)) - 1.0;
+    e = vec2(e.x + e.y, e.x - e.y) * 0.5;
+    vec3 n = normalize(vec3(e, 1.0 - abs(e.x) - abs(e.y)));
 
-    uint side = packed >> 14u;
     float along = dot(n, face);
-    if (side == NORMAL_OUTWARD) {
-        if (along < -0.35 || (along < 0.35 && dot(n, dir) > 0.1)) return face;
-        along = 1.0;
-    }
-    if (abs(along) < 0.35) {
-        along = -dot(n, dir);
-        if (side == NORMAL_CONVEX && along < 0.0) return face;
-        if (abs(along) < 0.4) {
-            along = dot(n, cam.up);
-            if (abs(along) < 0.5 * length(cam.up)) return face;
-        }
+    if (abs(along) < NORMAL_STEP_FACE) {
+        vec3 open = (vec3(c) + 0.5 + face) * float(1 << level) - vec3(ivec3(slot & 3, (slot >> 2) & 3, slot >> 4) * 2 + 1);
+        along = unsure ? -dot(n, dir) : dot(open, n) - NORMAL_FIRST_MIDDLE - 0.5 * float(middle);
     }
     n = normalize(mix(face, along < 0.0 ? -n : n, float(header & 0xFFu) / 255.0));
     ivec3 above = ivec3(floor(vec3(c) + 0.5 + 0.5 * face + SMOOTH_LIFT * n));
-    if (above == clamp(above, ivec3(0), ivec3(brickLevelDim(level) - 1)) && brickOccupied(h, b, above, level)) return face;
+    bool inBrick = above == clamp(above, ivec3(0), ivec3(brickLevelDim(level) - 1));
+    if (inBrick ? brickOccupied(h, b, above, level) : unsure) return face;
     float toward = -dot(n, dir);
     return toward < 0.05 ? normalize(n - dir * (0.05 - toward)) : n;
 }
 
+///@brief A distance too small to see that still counts at p: a thousandth of a voxel, or more where floats are coarser
+float smallStep(vec3 p, float voxel) {
+    vec3 a = abs(p);
+    return max(voxel * 1e-3, max(a.x, max(a.y, a.z)) * 5e-7);
+}
+
+///@brief Whether a ray that left one voxel at tExit enters the next at t with no gap between
+bool touching(float tExit, float t, vec3 p, float voxel) { return abs(t - tExit) <= 100.0 * smallStep(p, voxel); }
+
+///@brief A voxel a ray enters; the normal is in its frame
 struct BrickHit {
     float t;
     float tExit;
@@ -108,6 +115,7 @@ struct BrickHit {
     uint pal;
     uint objectId;
     int level;
+    uint frame;
 };
 
 struct BrickDDA {
@@ -244,6 +252,26 @@ bool brickDDAFirst(GPUBrick g, uint b, vec3 ro, vec3 rd, vec3 invD, float tEnter
     return brickDDANext(g, b, s, tMax, hit);
 }
 
+///@brief A ray in the frame of the region it is being tested against
+struct LocalRay {
+    uint frame;
+    vec3 ro;
+    vec3 rd;
+    vec3 invD;
+};
+const uint NO_FRAME = 0xFFFFFFFFu;
+
+vec3 safe_invDir(vec3 d);
+
+void enterFrame(rayQueryEXT rq, inout LocalRay r) {
+    uint frame = uint(rayQueryGetIntersectionInstanceIdEXT(rq, false));
+    if (frame == r.frame) return;
+    r.frame = frame;
+    r.ro = rayQueryGetIntersectionObjectRayOriginEXT(rq, false);
+    r.rd = rayQueryGetIntersectionObjectRayDirectionEXT(rq, false);
+    r.invD = safe_invDir(r.rd);
+}
+
 uint brickCandidate(rayQueryEXT rq) {
     return uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false))
          + (rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false) << 24u)
@@ -251,23 +279,27 @@ uint brickCandidate(rayQueryEXT rq) {
 }
 
 ///@brief Closest occupied voxel over the whole scene. skipObjectId excludes one object (-1 = none).
-bool brickTrace(vec3 ro, vec3 rd, vec3 invD, float tMax, int skipObjectId, out BrickHit best) {
+bool brickTrace(vec3 ro, vec3 rd, float tMax, int skipObjectId, out BrickHit best) {
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ro, 0.0, rd, tMax);
+    LocalRay r;
+    r.frame = NO_FRAME;
     float tBest = tMax;
     bool found = false;
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
         uint b = brickCandidate(rq);
         GPUBrick g = BRICK(b);
+        enterFrame(rq, r);
         float tIn, tOut;
-        if (!brickBounds(g, ro, invD, tIn, tOut)) continue;
+        if (!brickBounds(g, r.ro, r.invD, tIn, tOut)) continue;
         if (tIn >= tBest) continue;
         if (skipObjectId != -1 && int(BRICK_INFO(b).objectId) == skipObjectId) continue;
         BrickHit h;
-        if (brickDDAFirst(g, b, ro, rd, invD, max(tIn, 0.0), min(tOut, tBest), h) && h.t < tBest) {
+        if (brickDDAFirst(g, b, r.ro, r.rd, r.invD, max(tIn, 0.0), min(tOut, tBest), h) && h.t < tBest) {
             tBest = h.t;
             best = h;
+            best.frame = r.frame;
             found = true;
             rayQueryGenerateIntersectionEXT(rq, h.t);
         }
@@ -276,27 +308,31 @@ bool brickTrace(vec3 ro, vec3 rd, vec3 invD, float tMax, int skipObjectId, out B
 }
 
 ///@brief Nearest occupied voxel strictly beyond tAfter
-bool brickTraceAfter(vec3 ro, vec3 rd, vec3 invD, float tAfter, float tMax, int skipObjectId, out BrickHit best) {
+bool brickTraceAfter(vec3 ro, vec3 rd, float tAfter, float tMax, int skipObjectId, out BrickHit best) {
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ro, tAfter, rd, tMax);
+    LocalRay r;
+    r.frame = NO_FRAME;
     float tBest = tMax;
     bool found = false;
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
         uint b = brickCandidate(rq);
         GPUBrick g = BRICK(b);
+        enterFrame(rq, r);
         float tIn, tOut;
-        if (!brickBounds(g, ro, invD, tIn, tOut)) continue;
+        if (!brickBounds(g, r.ro, r.invD, tIn, tOut)) continue;
         if (tIn >= tBest || tOut <= tAfter) continue;
         if (skipObjectId != -1 && int(BRICK_INFO(b).objectId) == skipObjectId) continue;
         BrickDDA dda;
-        brickDDAStart(g, ro, rd, invD, max(tIn, 0.0), dda);
+        brickDDAStart(g, r.ro, r.rd, r.invD, max(tIn, 0.0), dda);
         BrickHit h;
         while (brickDDANext(g, b, dda, min(tOut, tBest), h)) {
             if (h.t <= tAfter) continue;
             if (h.t < tBest) {
                 tBest = h.t;
                 best = h;
+                best.frame = r.frame;
                 found = true;
                 rayQueryGenerateIntersectionEXT(rq, h.t);
             }
@@ -344,7 +380,7 @@ uint brickIdPalette(VoxelId id) {
     return brickCellPalette(BRICK(id.brick), id.brick, level, brickCellSlot(c, level));
 }
 
-///@brief The voxel or coarse cell behind an id in the point-array format
+///@brief The voxel or coarse cell behind an id in the point-array format, in its frame
 GPURenderData brickPoint(VoxelId id) {
     uint b = id.brick;
     ivec3 c;
@@ -355,6 +391,7 @@ GPURenderData brickPoint(VoxelId id) {
     GPURenderData p;
     p.size = h.pitch * float(1 << level);
     p.position = brickMin(h) + (vec3(c) + vec3(0.5)) * p.size;
+    p.frame = BRICK_INFO(b).frame;
     p.color = palette[pal].colorRGBA8;
     p.materialIdx = palette[pal].renderMatIdx;
     p.objectId = int(BRICK_INFO(b).objectId);

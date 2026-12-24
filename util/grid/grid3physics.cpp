@@ -5,8 +5,9 @@ namespace Grid {
 template<typename T>
 struct FluidMoveAction {
     std::shared_ptr<NodeData_<T>> node;
-    Vec3 oldPos;
-    Vec3 newPos;
+    Vec3 oldLocal;
+    ExactPosition oldPos;
+    ExactPosition newPos;
     bool solidNearby = true;
 };
 
@@ -19,12 +20,12 @@ struct Fragment_ {
 
 template<typename T>
 void Octree<T>::beginPhysicsFrame(PhysicsFrameContext& ctx) {
+    TreeUse use(gate_);
     ctx.valid = false;
     if (root_ == INVALID_IDX) return;
 
-    const BoundingBox domainBounds = nodeAt(root_)->bounds();
-    ctx.domLo = domainBounds.first;
-    ctx.domHi = domainBounds.second;
+    ctx.domLo = worldMeters(limits_.min()).template cast<float>();
+    ctx.domHi = worldMeters(limits_.max()).template cast<float>();
 
     ScopedFunctionTimer _tSetup("beginPhysicsFrame.setupMaterials");
     int maxObjId = -1;
@@ -80,7 +81,7 @@ void Octree<T>::beginPhysicsFrame(PhysicsFrameContext& ctx) {
             auto sp = activePhysicsNodes_[i].lock();
             if (!sp) continue;
             if (!sp->isActive()) continue;
-            int objIdx = sp->objectId + 1;
+            int objIdx = sp->objectId() + 1;
             if (objIdx < 0 || objIdx >= (int)ctx.fastMatsSize) continue;
             const auto& mats = ctx.fastMats[objIdx];
             if (sp->physMatIdx >= mats.size()) continue;
@@ -109,10 +110,10 @@ void Octree<T>::gatherSolidNeighborhood(PhysicsFrameContext& ctx) {
                  (int64_t)std::floor(p.z() * invC) };
     };
 
-    std::array<int64_t,3> keyMin = keyOf(ctx.sphNodes[0]->position);
+    std::array<int64_t,3> keyMin = keyOf(ctx.sphNodes[0]->position());
     std::array<int64_t,3> keyMax = keyMin;
     for (const auto& n : ctx.sphNodes) {
-        auto k = keyOf(n->position);
+        auto k = keyOf(n->position());
         for (int a = 0; a < 3; ++a) {
             keyMin[a] = std::min(keyMin[a], k[a]);
             keyMax[a] = std::max(keyMax[a], k[a]);
@@ -133,26 +134,22 @@ void Octree<T>::gatherSolidNeighborhood(PhysicsFrameContext& ctx) {
             else if (d > 0.0f) regionHi[a] += d;
         }
     }
-    BoundingBox region{regionLo, regionHi};
-
-    std::vector<Vec3> regionCorners = {regionLo, regionHi};
-    int rd = 0;
-    uint32_t solidStart = getHighestCommonNode(regionCorners, root_, rd);
-    if (solidStart == INVALID_IDX) solidStart = root_;
+    const WorldBox region(worldPoint(regionLo.template cast<double>()), worldPoint(regionHi.template cast<double>()));
+    const uint32_t solidStart = getHighestCommonNode(region);
 
     std::vector<uint32_t> stack{solidStart};
     while (!stack.empty()) {
         uint32_t curIdx = stack.back();
         stack.pop_back();
         const OctreeNode* cur = nodeAt(curIdx);
-        if (!cur || !boxIntersectsBox(cur->bounds(), region) || !cur->isLoaded()) continue;
+        if (!cur || !cur->bounds().intersects(region) || !cur->isLoaded()) continue;
         for (const auto& pt : pointsView(curIdx)) {
             if (!pt || !pt->isActive()) continue;
-            int oi = pt->objectId + 1;
+            int oi = pt->objectId() + 1;
             if (oi < 0 || oi >= (int)ctx.fastMatsSize) continue;
             if (pt->physMatIdx >= ctx.fastMats[oi].size()) continue;
             if (ctx.fastMats[oi][pt->physMatIdx].type == BodyType::FLUID) continue;
-            const Vec3& pp = pt->position;
+            const Vec3 pp = pt->position();
             if (pp.x() < regionLo.x() || pp.x() > regionHi.x() ||
                 pp.y() < regionLo.y() || pp.y() > regionHi.y() ||
                 pp.z() < regionLo.z() || pp.z() > regionHi.z()) continue;
@@ -161,10 +158,24 @@ void Octree<T>::gatherSolidNeighborhood(PhysicsFrameContext& ctx) {
         if (!cur->isLeaf())
             for (int i = 0; i < 8; ++i) if (cur->hasChild(i)) stack.push_back(cur->firstChild + i);
     }
+
+    std::vector<uint32_t> places;
+    bricksIn(root_, region, places);
+    for (uint32_t p : places) {
+        const BrickPlace_<T>& place = brickPlaces_[p];
+        const Brick& b = *place.get();
+        for (int w = 0; w < BRICK_OCC_WORDS; ++w)
+            for (uint64_t bits = b.compacted(w); bits != 0u; bits &= bits - 1u) {
+                const Vec3 pp = place.object->toWorld(place.bricks->voxelMiddle(b, w * 64 + std::countr_zero(bits))).template cast<float>();
+                if ((pp.array() >= regionLo.array()).all() && (pp.array() <= regionHi.array()).all())
+                    ctx.solidCells[keyOf(pp)].push_back({pp, place.bricks->voxelSize});
+            }
+    }
 }
 
 template<typename T>
 void Octree<T>::substepPhysics(float dt, PhysicsFrameContext& ctx) {
+    TreeUse use(gate_);
     TIME_FUNCTION;
     if (!ctx.valid || dt <= 0.0f) return;
 
@@ -205,9 +216,13 @@ void Octree<T>::substepPhysics(float dt, PhysicsFrameContext& ctx) {
     std::vector<Cell> cells;
     cells.reserve(sphNodes.size());
     std::vector<int> partCell(sphNodes.size());
+    std::vector<Vec3> at(sphNodes.size());
+    const ExactPosition first = sphNodes[0]->position();
 
     for (int i = 0; i < (int)sphNodes.size(); ++i) {
-        auto key = keyOf(sphNodes[i]->position);
+        const ExactPosition position = sphNodes[i]->position();
+        at[i] = position - first;
+        auto key = keyOf(position);
         auto it = cellIndex.find(key);
         int ci;
         if (it == cellIndex.end()) {
@@ -253,7 +268,7 @@ void Octree<T>::substepPhysics(float dt, PhysicsFrameContext& ctx) {
         float densityFraction = 0.0f;
         for (int j : nb) {
             auto& neighbor = sphNodes[j];
-            float r = (node->position - neighbor->position).norm();
+            float r = (at[i] - at[j]).norm();
             if (r < h) {
                 float V_j = std::min(neighbor->size * neighbor->size * neighbor->size, maxKernelVol);
                 densityFraction += V_j * K.Poly6(r);
@@ -276,19 +291,20 @@ void Octree<T>::substepPhysics(float dt, PhysicsFrameContext& ctx) {
 
         Vec3 gravityDir = phys_gravity;
         if (phys_useGravityPoint) {
-            Vec3 toCenter = phys_gravityCenter - node->position;
+            Vec3 toCenter = phys_gravityCenter - node->position();
             float dist = toCenter.norm();
             gravityDir = (dist > 1e-4f) ? (toCenter / dist) * phys_gravityStrength : Vec3(0,0,0);
         }
         node->physics->force = gravityDir * mass_i;
 
+        const Vec3 position = node->position();
         Vec3 fPress = Vec3::Zero();
         Vec3 fVisc = Vec3::Zero();
 
         for (int j : cell.fluidNeighbors) {
             if (j == i) continue;
             auto& neighbor = sphNodes[j];
-            Vec3 diff = node->position - neighbor->position;
+            Vec3 diff = at[i] - at[j];
             float r = diff.norm();
             if (r < 1e-5f) {
                 Vec3 rnd = Vec3::Random();
@@ -308,7 +324,7 @@ void Octree<T>::substepPhysics(float dt, PhysicsFrameContext& ctx) {
 
         float baseG = (phys_gravityStrength > 0.1f) ? phys_gravityStrength : 9.81f;
         for (const auto& solid : cell.solids) {
-            Vec3 diff = node->position - solid.pos;
+            Vec3 diff = position - solid.pos;
             float r = diff.norm();
             float minDist = (node->size + solid.size) * 0.5f;
             if (r >= minDist) continue;
@@ -330,7 +346,7 @@ void Octree<T>::substepPhysics(float dt, PhysicsFrameContext& ctx) {
         if (phys_solidBoundary) {
             const float wallH = h;
             for (int a = 0; a < 3; ++a) {
-                float dLo = node->position[a] - domLo[a];
+                float dLo = position[a] - domLo[a];
                 if (dLo < wallH) {
                     float q = std::min(std::max(dLo, 1e-4f) / wallH, 1.0f);
                     float oq = 1.0f - q;
@@ -338,7 +354,7 @@ void Octree<T>::substepPhysics(float dt, PhysicsFrameContext& ctx) {
                     float approach = -node->physics->velocity[a];
                     if (approach > 0.0f) fVisc[a] += approach * mass_i * 50.0f * (1.0f - q);
                 }
-                float dHi = domHi[a] - node->position[a];
+                float dHi = domHi[a] - position[a];
                 if (dHi < wallH) {
                     float q = std::min(std::max(dHi, 1e-4f) / wallH, 1.0f);
                     float oq = 1.0f - q;
@@ -369,7 +385,7 @@ void Octree<T>::substepPhysics(float dt, PhysicsFrameContext& ctx) {
             for (int j : nb) {
                 if (j == i) continue;
                 auto& neighbor = sphNodes[j];
-                float r = (node->position - neighbor->position).norm();
+                float r = (at[i] - at[j]).norm();
                 if (r < h) {
                     float V_j = std::min(neighbor->size * neighbor->size * neighbor->size, maxKernelVol);
                     accum += V_j * K.Poly6(r) * (neighbor->physics.read().velocity - node->physics->velocity);
@@ -406,15 +422,15 @@ void Octree<T>::substepPhysics(float dt, PhysicsFrameContext& ctx) {
         node->setStatic(false);
         node->setSettled(false);
 
-        Vec3 np = node->position + vel * dt;
+        ExactPosition np = node->position() + vel * dt;
 
         {
-            Vec3 diff = np - node->position;
+            Vec3 diff = np - node->position();
             float dist = diff.norm();
             if (dist > 1e-5f) {
                 Vec3 dir = diff / dist;
                 RayHit_<T> hit;
-                if (this->raycast(node->position, dir, dist + node->size * 0.5f, hit, node, true, true, &fastMats)) {
+                if (this->raycast(node->position(), dir, dist + node->size * 0.5f, hit, node, true, true, &fastMats)) {
                     np = hit.hitPoint + hit.normal * (node->size * 0.51f);
                     float vn = node->physics->velocity.dot(hit.normal);
                     if (vn < 0.0f) {
@@ -444,13 +460,14 @@ void Octree<T>::substepPhysics(float dt, PhysicsFrameContext& ctx) {
             }
         }
 
-        if (np.allFinite()) node->position = np;
+        if (np.allFinite()) node->setPosition(np);
     }
     _tIntegrate.stop();
 }
 
 template<typename T>
 void Octree<T>::endPhysicsFrame(PhysicsFrameContext& ctx) {
+    TreeUse use(gate_);
     TIME_FUNCTION;
     if (!ctx.valid) return;
     if (ctx.sphNodes.empty()) {
@@ -462,21 +479,17 @@ void Octree<T>::endPhysicsFrame(PhysicsFrameContext& ctx) {
 
     struct Relocation {
         std::shared_ptr<NodeData> node;
-        Vec3 oldKeyPos;
+        Vec3 oldLocal;
         uint32_t start;
-        int depth;
     };
     std::vector<Relocation> relocs;
     relocs.reserve(ctx.sphNodes.size());
 
     for (auto& node : ctx.sphNodes) {
         if (!node) continue;
-        if (node->position == node->physics->lastTreePos) continue;
-        std::vector<Vec3> span = { node->physics->lastTreePos, node->position };
-        int depth = 0;
-        uint32_t start = getHighestCommonNode(span, root_, depth);
-        if (start == INVALID_IDX) start = root_;
-        relocs.push_back({node, node->physics->lastTreePos, start, depth});
+        if (node->local == node->physics->lastTreeLocal) continue;
+        const WorldPoint before = node->object->toGrid(node->physics->lastTreeLocal), now = node->place();
+        relocs.push_back({node, node->physics->lastTreeLocal, getHighestCommonNode(WorldBox(before.cwiseMin(now), before.cwiseMax(now)))});
     }
 
     std::sort(relocs.begin(), relocs.end(),
@@ -492,24 +505,20 @@ void Octree<T>::endPhysicsFrame(PhysicsFrameContext& ctx) {
         for (size_t i = g; i < gEnd; ++i) {
             auto& rc = relocs[i];
             auto pd = rc.node;
-            Vec3 target = pd->position;
-            pd->position = rc.oldKeyPos;
-            bool removed = removeRecursive(rc.start, pd->getCubeBounds(), pd);
-            if (!removed) removeRecursive(root_, pd->getCubeBounds(), pd);
-            pd->position = target;
-            bool inserted = insertRecursive(rc.start, pd, rc.depth);
-            if (!inserted) inserted = insertRecursive(root_, pd, 0);
+            const WorldPoint before = pd->object->toGrid(rc.oldLocal);
+            if (!removeRecursive(rc.start, before, pd)) removeRecursive(root_, before, pd);
+            bool inserted = insertRecursive(rc.start, pd);
+            if (!inserted) inserted = insertRecursive(root_, pd);
             if (!inserted) {
-                #pragma omp atomic
                 size--;
             }
-            pd->physics->lastTreePos = target;
+            pd->physics->lastTreeLocal = pd->local;
         }
         g = gEnd;
     }
     for (const auto& rc : relocs) {
-        brickMoveVoxel(*rc.node, rc.oldKeyPos);
-        noteMoved(*rc.node);
+        brickMoveVoxel(*rc.node, rc.oldLocal);
+        rc.node->object->growExtent(*rc.node);
     }
     _tRelocate.stop();
 
@@ -526,7 +535,7 @@ void Octree<T>::multiStepPhysics(float dt, int steps) {
     if (!ctx.valid) return;
 
     for (auto& node : ctx.sphNodes)
-        if (node) node->physics->lastTreePos = node->position;
+        if (node) node->physics->lastTreeLocal = node->local;
 
     float subDt = dt / steps;
     for (int s = 0; s < steps; ++s) substepPhysics(subDt, ctx);
@@ -562,7 +571,7 @@ void Octree<T>::stepRigidLattice(
 
         Vec3 g = phys_gravity;
         if (phys_useGravityPoint) {
-            Vec3 toC = phys_gravityCenter - node->position;
+            Vec3 toC = phys_gravityCenter - node->position();
             float d = toC.norm();
             g = (d > 1e-4f) ? (toC / d) * phys_gravityStrength : Vec3(0,0,0);
         }
@@ -585,7 +594,7 @@ void Octree<T>::stepRigidLattice(
                 continue;
             }
 
-            Vec3 d = other->position - node->position;
+            Vec3 d = other->position() - node->position();
             float len = d.norm();
             if (len < 1e-6f) {
                 bid = nextBid;
@@ -672,15 +681,16 @@ void Octree<T>::stepRigidLattice(
         node->setStatic(false);
         node->setSettled(false);
         moves[i].node = node;
-        moves[i].oldPos = node->position;
-        Vec3 np = node->position + node->physics->velocity * dt;
-        if (!np.allFinite() || !node->position.allFinite()) {
+        moves[i].oldLocal = node->local;
+        moves[i].oldPos = node->position();
+        ExactPosition np = node->position() + node->physics->velocity * dt;
+        if (!np.allFinite() || !node->position().allFinite()) {
             node->physics->velocity.setZero();
-            if (!node->position.allFinite()) {
+            if (!node->position().allFinite()) {
                 valid[i] = 0;
                 continue;
             }
-            np = node->position;
+            np = node->position();
         }
         moves[i].newPos = np;
         valid[i] = 1;
@@ -699,7 +709,7 @@ void Octree<T>::stepRigidLattice(
             Bond_<T>& bond = store_.bonds.arena[bid];
             uint32_t nextBid = bond.nextFor(selfId);
             if (bond.broken && bond.live && seenBonds.insert(bid).second) {
-                fracturedObjects.insert(node->objectId);
+                fracturedObjects.insert(node->objectId());
                 brokenBonds.push_back(bid);
             }
             bid = nextBid;
@@ -710,18 +720,14 @@ void Octree<T>::stepRigidLattice(
     struct RRelocation {
         int idx;
         uint32_t start;
-        int depth;
     };
     std::vector<RRelocation> rrelocs;
     rrelocs.reserve(rigidNodes.size());
     for (int i = 0; i < (int)rigidNodes.size(); ++i) {
         if (!valid[i]) continue;
         auto& mv = moves[i];
-        std::vector<Vec3> span = { mv.oldPos, mv.newPos };
-        int depth = 0;
-        uint32_t start = getHighestCommonNode(span, root_, depth);
-        if (start == INVALID_IDX) start = root_;
-        rrelocs.push_back({i, start, depth});
+        const WorldPoint before = mv.node->place(), now = worldPoint(mv.newPos.exact());
+        rrelocs.push_back({i, getHighestCommonNode(WorldBox(before.cwiseMin(now), before.cwiseMax(now)))});
     }
 
     std::sort(rrelocs.begin(), rrelocs.end(),
@@ -738,20 +744,20 @@ void Octree<T>::stepRigidLattice(
             auto& rc = rrelocs[r];
             auto& mv = moves[rc.idx];
             auto pd = mv.node;
-            if (!removeRecursive(rc.start, pd->getCubeBounds(), pd))
-                removeRecursive(root_, pd->getCubeBounds(), pd);
-            pd->position = mv.newPos;
-            if (!insertRecursive(rc.start, pd, rc.depth))
-                if (!insertRecursive(root_, pd, 0)) {
-                    #pragma omp atomic
+            const WorldPoint before = pd->place();
+            if (!removeRecursive(rc.start, before, pd))
+                removeRecursive(root_, before, pd);
+            pd->setPosition(mv.newPos);
+            if (!insertRecursive(rc.start, pd))
+                if (!insertRecursive(root_, pd)) {
                     size--;
                 }
         }
         g = gEnd;
     }
     for (const auto& rc : rrelocs) {
-        brickMoveVoxel(*moves[rc.idx].node, moves[rc.idx].oldPos);
-        noteMoved(*moves[rc.idx].node);
+        brickMoveVoxel(*moves[rc.idx].node, moves[rc.idx].oldLocal);
+        moves[rc.idx].node->object->growExtent(*moves[rc.idx].node);
     }
     _tRRelocate.stop();
 
@@ -764,7 +770,7 @@ void Octree<T>::stepRigidLattice(
 template<typename T>
 const PhysicsMaterial_* Octree<T>::physMatOf(const std::shared_ptr<NodeData>& n,
         const std::vector<std::vector<PhysicsMaterial_>>& fastMats, size_t fastMatsSize) const {
-    int oi = n->objectId + 1;
+    int oi = n->objectId() + 1;
     if (oi < 0 || oi >= (int)fastMatsSize) return nullptr;
     if (n->physMatIdx >= fastMats[oi].size()) return nullptr;
     return &fastMats[oi][n->physMatIdx];
@@ -865,7 +871,7 @@ void Octree<T>::resolveFracture(int objectId,
 
 template<typename T>
 void Octree<T>::freezeFragment(const std::vector<std::shared_ptr<NodeData>>& frag) {
-    auto obj = getOrCreateObject(frag.front()->objectId);
+    auto obj = getOrCreateObject(frag.front()->objectId());
     PhysicsMaterial_ pmat;
     pmat.type = BodyType::STATIC;
     uint16_t staticIdx = obj->getOrAddPhysicsMaterial(pmat);
@@ -877,6 +883,7 @@ void Octree<T>::freezeFragment(const std::vector<std::shared_ptr<NodeData>>& fra
         n->physMatIdx = staticIdx;
         n->setStatic(true);
         n->setSettled(false);
+        brickRefreshVoxel(n);
     }
 }
 
@@ -893,21 +900,24 @@ void Octree<T>::reassignFragment(const std::vector<std::shared_ptr<NodeData>>& f
         dst->objectFlags = src->objectFlags;
         dst->physicsMaterials = src->physicsMaterials;
         dst->physicsMatMap = src->physicsMatMap;
+        dst->origin = src->origin;
+        dst->turn = src->turn;
+        dst->placed.store(true);
     }
 
     Vec3 center = Vec3::Zero();
-    for (const auto& n : frag) center += n->position;
+    for (const auto& n : frag) center += n->position();
     center /= static_cast<float>(frag.size());
 
     {
         u_lock dstLock(dst->objMutex);
-        dst->centerPosition = center;
+        dst->center = dst->toLocal(center.template cast<double>());
         dst->extent.setEmpty();
     }
 
     for (const auto& n : frag) {
-        n->objectId = dst->id;
-        dst->noteReach(n->position, n->size);
+        n->setObject(dst.get());
+        dst->growExtent(*n);
     }
     bricksDirty_ = true;   // voxels changed object, which changes brick grouping
 }

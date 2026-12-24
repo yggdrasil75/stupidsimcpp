@@ -9,7 +9,7 @@ layout(push_constant) uniform Push {
     uint frame;
 } pc;
 
-const int GUIDE_STRIDE = 8;
+const int GUIDE_STRIDE = 9;
 layout(std430, binding = 0) readonly buffer ImportanceBuf { float importance[]; };
 layout(std430, binding = 1) readonly buffer StatsBuf { uint stats[]; };
 layout(std430, binding = 2) buffer ListBuf { uint pixelList[]; };
