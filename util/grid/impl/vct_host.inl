@@ -169,18 +169,32 @@ void vctUploadBrickList(uint32_t slot, const std::vector<uint32_t>& list) {
     if (!list.empty()) writeMapped(vctBrickListBuf[slot], list.data(), list.size() * sizeof(uint32_t));
 }
 
+///@brief Lists the loaded bricks in a box, relative to the view cell. Regions whose full bricks are not loaded give their far ones
+void vctListBricks(const BrickWorld& world, const BrickGPUData& g, const Eigen::AlignedBox3f& box) {
+    for (size_t r = 0; r < g.regions.size(); ++r) {
+        const BrickRegion& reg = g.regions[r];
+        if (reg.box.isEmpty() || !box.intersects(reg.view.boxToView(reg.box))) continue;
+        const BrickSlot& slot = brickSlots[r * BRICK_LEVELS];
+        const BrickSlot& far = brickSlots[r * BRICK_LEVELS + 1];
+        for (uint32_t k = 0; !slot.loaded && far.loaded && k < far.bricks.units; ++k) vctPending.list.push_back(uint32_t(far.bricks.at) + k);
+        for (uint32_t k = 0; slot.loaded && k < reg.members.size(); ++k) {
+            const BrickObject& obj = world.objects.at(reg.members[k].first);
+            if (box.intersects(reg.view.boxToView(brickBoxIn(reg, obj, obj.bricks[reg.members[k].second])))) vctPending.list.push_back(uint32_t(slot.bricks.at) + k);
+        }
+    }
+}
+
 ///@brief Queues a radiance volume update for a cubic region of the world
 ///@param volMin Minimum corner of the volume
 ///@param side Edge length of the volume; cells are side / VCT_RES on every axis
 ///@param enabled False to leave the volume empty (cone tracing then adds nothing)
-///@param bricks The uploaded brick world
+///@param world,bricks The uploaded brick world
 ///@param bricksRebuilt True when the brick list was rebuilt, forcing a full revoxelization
-///@param dirtyBricks Bricks changed since the last update, when not rebuilt
-void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
-                          const BrickGPUData& bricks, bool bricksRebuilt, const std::vector<uint32_t>& dirtyBricks,
-                          const std::vector<Eigen::AlignedBox3f>& vacated) {
+///@param changed Where bricks changed since the last update, when not rebuilt, relative to the view cell
+void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled, const BrickWorld& world, const BrickGPUData& bricks, bool bricksRebuilt,
+                          const std::vector<Eigen::AlignedBox3f>& changed) {
     if (!vctReady) return;
-    if (!vctBrickVoxPipe || !vctBrickVoxLayout.sets[0] || !vctResolvePipe || brickCount == 0) enabled = false;
+    if (!vctBrickVoxPipe || !vctBrickVoxLayout.sets[0] || !vctResolvePipe || bricks.regions.empty()) enabled = false;
 
     side = std::max(side, 1e-3f);
     const Vec3 vmin = volMin;
@@ -205,27 +219,21 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
     if (boundsChanged || bricksRebuilt) {
         vctPending.list.clear();
         const Eigen::AlignedBox3f volume(vmin, vmin + vext);
-        for (uint32_t i = 0; i < brickCount; ++i) {
-            if (brickFarLevelOf(bricks.bricks[i]) != 0) continue;
-            if (volume.intersects(brickViewBox(bricks, i))) vctPending.list.push_back(i);
-        }
+        vctListBricks(world, bricks, volume);
         vctPending.active = true;
         vctPending.full = true;
         vctBuiltMin = vmin;
         vctBuiltExtent = vext;
         return;
     }
-    if (dirtyBricks.empty()) return;
+    if (changed.empty()) return;
 
     // region: cells covered by the dirty bricks, grown by one cell so a voxel straddling
     // the boundary is re-evaluated on both sides
     Eigen::Vector3i rmin = Eigen::Vector3i::Constant(int(VCT_RES));
     Eigen::Vector3i rmax = Eigen::Vector3i::Constant(-1);
     const Eigen::AlignedBox3f volume(vmin, vmin + vext);
-    std::vector<Eigen::AlignedBox3f> boxes = vacated;
-    boxes.reserve(dirtyBricks.size() + vacated.size());
-    for (uint32_t i : dirtyBricks) boxes.push_back(brickViewBox(bricks, i));
-    for (const Eigen::AlignedBox3f& box : boxes) {
+    for (const Eigen::AlignedBox3f& box : changed) {
         if (!volume.intersects(box)) continue;
         Eigen::Vector3i cmin, cmax;
         vctCellRange(box.min(), box.max(), cmin, cmax);
@@ -236,17 +244,9 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled,
     rmin = (rmin - Eigen::Vector3i::Ones()).cwiseMax(Eigen::Vector3i::Zero());
     rmax = (rmax + Eigen::Vector3i::Ones()).cwiseMin(Eigen::Vector3i::Constant(int(VCT_RES) - 1));
 
-    std::vector<uint32_t>& touching = vctPending.list;
-    touching.clear();
-    touching.reserve(dirtyBricks.size() * 4);
-    for (uint32_t i = 0; i < brickCount; ++i) {
-        if (brickFarLevelOf(bricks.bricks[i]) != 0) continue;
-        const Eigen::AlignedBox3f box = brickViewBox(bricks, i);
-        Eigen::Vector3i cmin, cmax;
-        vctCellRange(box.min(), box.max(), cmin, cmax);
-        if ((cmax.array() < rmin.array()).any() || (cmin.array() > rmax.array()).any()) continue;
-        touching.push_back(i);
-    }
+    vctPending.list.clear();
+    vctListBricks(world, bricks, Eigen::AlignedBox3f(vmin + rmin.cast<float>() * vctParams.voxelSize,
+                                                     vmin + (rmax + Eigen::Vector3i::Ones()).cast<float>() * vctParams.voxelSize));
     vctPending.active = true;
     vctPending.full = false;
     vctPending.regionMin = rmin;
@@ -264,20 +264,6 @@ void vctWriteBrickVoxDescriptors(uint32_t slot) {
 ///       voxelizer at it. Call before recording starts, since growing the list buffer submits.
 void vctPreparePending(uint32_t frame) {
     if (!vctPending.active) return;
-    std::vector<uint32_t> placed;
-    placed.reserve(vctPending.list.size());
-    std::unordered_set<size_t> stoodIn;
-    for (uint32_t i : vctPending.list) {
-        const size_t index = brickSlotOf(i);
-        const BrickSlot& slot = brickSlots[index];
-        if (slot.loaded) {
-            placed.push_back(uint32_t(slot.bricks.at) + i - slotFirst(index));
-        } else if (stoodIn.insert(index).second && brickSlots[index + 1].loaded) {
-            const BrickSlot& far = brickSlots[index + 1];
-            for (uint32_t k = 0; k < far.bricks.units; ++k) placed.push_back(uint32_t(far.bricks.at) + k);
-        }
-    }
-    vctPending.list.swap(placed);
     vctUploadBrickList(frame, vctPending.list);
     vctWriteBrickVoxDescriptors(frame);
 }

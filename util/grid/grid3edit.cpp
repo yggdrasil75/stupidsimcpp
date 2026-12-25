@@ -88,7 +88,7 @@ bool Octree<T>::bevelObject(int objectId, int layers) {
             }
         }
         if (toRemoveVec.empty()) break;
-        const uint32_t start = getHighestCommonNode(getNodesBounds(toRemoveVec));
+        const uint32_t start = markCommonNode(getNodesBounds(toRemoveVec));
         size -= removeSpecificNodesBatchRecursive(start, toRemove);
         any = true;
     }
@@ -184,7 +184,7 @@ bool Octree<T>::flattenSurface(const Camera& cam, int px, int py, int width, int
         }
     }
     if (toRemoveVec.empty()) return false;
-    const uint32_t start = getHighestCommonNode(getNodesBounds(toRemoveVec));
+    const uint32_t start = markCommonNode(getNodesBounds(toRemoveVec));
     size -= removeSpecificNodesBatchRecursive(start, toRemove);
     return true;
 }

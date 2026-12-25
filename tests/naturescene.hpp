@@ -27,6 +27,7 @@
 #include "../eigen/Eigen/Dense"
 #include "../util/grid/grid3eigen.hpp"
 #include "../util/noise/pnoise2.hpp"
+#include "../util/bonsai.hpp"
 
 using Vec3 = Eigen::Vector3f;
 using Octree = Grid::Octree<int>;
@@ -68,6 +69,8 @@ namespace cfg {
     constexpr int OID_MUSHROOM = 21;
     constexpr int OID_STONE    = 22;   // campfire ring
     constexpr int OID_EMBER    = 23;
+    constexpr int OID_BONSAI   = 24;
+    constexpr int OID_BONSAI_ROCK = 29;
     constexpr int OID_DROP     = 30;   // falling water drops: OID_DROP + n
 
     constexpr int SKY_SUN  = 1;
@@ -85,6 +88,7 @@ namespace site {
     const Vec3 campfire(4.5f, 11.0f, 0.0f);
     const Vec3 obsidian(-9.0f, -1.5f, 0.0f);
     const Vec3 gravelBed(10.5f, 5.0f, 0.0f);
+    const Vec3 bonsai(-6.0f, -5.5f, 0.0f);
 }
 
 static std::mt19937 rng(20261208);
@@ -230,18 +234,17 @@ struct DistanceGrid {
     }
 };
 
+static DistanceGrid buildStreamGrid(const std::vector<StreamPoint>& s) {
+    std::vector<Eigen::Vector2f> points;
+    for (const StreamPoint& p : s) points.push_back(p.p);
+    DistanceGrid grid;
+    grid.build(points);
+    return grid;
+}
+
 ///@brief The coarse distance grid of a stream (built on first use)
 static const DistanceGrid& streamGrid(const std::vector<StreamPoint>& s) {
-    static DistanceGrid inlet, outlet;
-    static bool built = false;
-    if (!built) {
-        std::vector<Eigen::Vector2f> a, b;
-        for (const StreamPoint& p : inletStream()) a.push_back(p.p);
-        for (const StreamPoint& p : outletStream()) b.push_back(p.p);
-        inlet.build(a);
-        outlet.build(b);
-        built = true;
-    }
+    static const DistanceGrid inlet = buildStreamGrid(inletStream()), outlet = buildStreamGrid(outletStream());
     return &s == &inletStream() ? inlet : outlet;
 }
 
@@ -551,41 +554,52 @@ static size_t buildTerrain(Octree& octree, float half = cfg::groundHalf) {
             const float x = -half + (i - 1) * s, y = -half + (j - 1) * s;
             heights[size_t(i) * w + j] = std::round(rawGroundHeight(x, y) / s) * s;
         }
+    struct Column {
+        int oid = 0;
+        int layers = 0;
+        int depth = 0;
+        float waterTop = 0.0f;
+        VoxelMat top;
+    };
+    VoxelMat below = mat::make(Vec3(0.30f, 0.21f, 0.13f), 0.97f);
+    below.group = GROUP_SUBSOIL;
+    const VoxelMat water = mat::water();
+    constexpr int ROWS = 64;
+    std::vector<Column> columns(size_t(ROWS) * (n + 1));
     size_t count = 0;
-    for (int i = 0; i <= n; ++i)
-        for (int j = 0; j <= n; ++j) {
-            const float x = -half + i * s, y = -half + j * s;
-            if ((Eigen::Vector2f(x, y) - site::mound.head<2>()).norm() < site::moundRadius) continue;
-            const size_t c = size_t(i + 1) * w + (j + 1);
-            const float h = heights[c];
-            int oid = 0;
-            VoxelMat top = groundMaterial(x, y, h, oid);
-            VoxelMat below = mat::make(Vec3(0.30f, 0.21f, 0.13f), 0.97f);
-            below.group = GROUP_SUBSOIL;
-            // each column reaches down to its lowest neighbour, so steps never show a gap
-            const float lowest = std::min(std::min(heights[c - w], heights[c + w]), std::min(heights[c - 1], heights[c + 1]));
-            const int layers = std::max(2, int(std::round((h - lowest) / s)) + 1);
-            for (int layer = 0; layer < layers; ++layer) {
-                octree.addVoxel(Vec3(x, y, h - layer * s), layer <= 3 ? oid : cfg::OID_SOIL, s,
-                                layer <= 3 ? top : below);
-                ++count;
+    for (int first = 0; first <= n; first += ROWS) {
+        const int last = std::min(first + ROWS, n + 1);
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int i = first; i < last; ++i)
+            for (int j = 0; j <= n; ++j) {
+                Column& column = columns[size_t(i - first) * (n + 1) + j];
+                column = Column();
+                const float x = -half + i * s, y = -half + j * s;
+                if ((Eigen::Vector2f(x, y) - site::mound.head<2>()).norm() < site::moundRadius) continue;
+                const size_t c = size_t(i + 1) * w + (j + 1);
+                const float h = heights[c];
+                column.top = groundMaterial(x, y, h, column.oid);
+                const float lowest = std::min(std::min(heights[c - w], heights[c + w]), std::min(heights[c - 1], heights[c + 1]));
+                column.layers = std::max(2, int(std::round((h - lowest) / s)) + 1);
+                float level = -1e9f;
+                const bool inPond = (Eigen::Vector2f(x, y) - site::pond.head<2>()).norm() < site::pondRadius * 1.3f;
+                if (inPond) level = cfg::waterLevel;
+                float bed, surface, valley, valleyHeight;
+                if (streamAt(x, y, bed, surface, valley, valleyHeight)) level = std::max(level, surface);
+                if (level <= -1e8f || h >= level - 0.5f * s) continue;
+                column.waterTop = std::round(level / s) * s;
+                column.depth = std::max(1, int(std::round((column.waterTop - h) / s)));
             }
-            // water: the pond up to its level, the streams up to theirs
-            float level = -1e9f;
-            const bool inPond = (Eigen::Vector2f(x, y) - site::pond.head<2>()).norm() < site::pondRadius * 1.3f;
-            if (inPond) level = cfg::waterLevel;
-            float bed, surface, valley, valleyHeight;
-            if (streamAt(x, y, bed, surface, valley, valleyHeight)) level = std::max(level, surface);
-            if (level > -1e8f && h < level - 0.5f * s) {
-                VoxelMat wm = mat::water();
-                const float top = std::round(level / s) * s;
-                const int depth = std::max(1, int(std::round((top - h) / s)));
-                for (int k = 0; k < depth; ++k) {
-                    octree.addVoxel(Vec3(x, y, top - k * s), cfg::OID_WATER, s, wm);
-                    ++count;
-                }
+        for (int i = first; i < last; ++i)
+            for (int j = 0; j <= n; ++j) {
+                const Column& column = columns[size_t(i - first) * (n + 1) + j];
+                const float x = -half + i * s, y = -half + j * s, h = heights[size_t(i + 1) * w + (j + 1)];
+                for (int layer = 0; layer < column.layers; ++layer)
+                    octree.addVoxel(Vec3(x, y, h - layer * s), layer <= 3 ? column.oid : cfg::OID_SOIL, s, layer <= 3 ? column.top : below);
+                for (int k = 0; k < column.depth; ++k) octree.addVoxel(Vec3(x, y, column.waterTop - k * s), cfg::OID_WATER, s, water);
+                count += column.layers + column.depth;
             }
-        }
+    }
     return count;
 }
 
@@ -839,6 +853,7 @@ static bool clearForPlant(float x, float y, float reach) {
     if ((q - site::mound.head<2>()).norm() < site::moundRadius + 1.0f + reach) return false;
     if ((q - site::campfire.head<2>()).norm() < 5.0f + reach) return false;
     if ((q - site::obsidian.head<2>()).norm() < 2.0f + reach) return false;
+    if ((q - site::bonsai.head<2>()).norm() < 1.5f + reach) return false;
     const std::vector<StreamPoint>* streams[2] = {&inletStream(), &outletStream()};
     for (const std::vector<StreamPoint>* st : streams) {
         float d, w, lvl;
@@ -1055,6 +1070,27 @@ static void buildLogAndMushrooms(Octree& octree) {
     }
 }
 
+///@brief The top of the rock that the bonsai stands on
+static Vec3 bonsaiSpot() {
+    const float s = cfg::fineStep;
+    return Vec3(site::bonsai.x(), site::bonsai.y(), std::round((groundSurface(site::bonsai.x(), site::bonsai.y()) + 0.6f) / s) * s);
+}
+
+static void buildBonsaiRock(Octree& octree) {
+    const float s = cfg::fineStep;
+    const Vec3 top = bonsaiSpot();
+    VoxelMat rock = mat::make(Vec3(0.4f, 0.4f, 0.4f), 0.85f);
+    for (int k = 1; k <= 36; ++k)
+        for (int i = -26; i <= 26; ++i)
+            for (int j = -20; j <= 20; ++j) {
+                const Vec3 p = top + Vec3(i * s, j * s, (0.5f - k) * s);
+                const float bulge = 1.0f + 0.012f * std::min(k, 14) + 0.14f * (noise.normalizedNoise(Vec3(p * 3.1f)) - 0.5f) - (k < 3 ? 0.03f * (3 - k) : 0.0f);
+                if (std::pow(std::abs(i) / 20.0f, 3.0f) + std::pow(std::abs(j) / 14.5f, 3.0f) > bulge * bulge * bulge) continue;
+                scatterColor(rock, Vec3(0.27f, 0.27f, 0.26f), Vec3(0.55f, 0.53f, 0.49f), p, 0.01f);
+                octree.addVoxel(p, cfg::OID_BONSAI_ROCK, s, rock);
+            }
+}
+
 struct LightingPass {
     std::string name;
     Vec3 sunDir;
@@ -1117,9 +1153,10 @@ static void setupWorldPhysics(Octree& octree) {
 ///@brief Builds the whole world into octree, printing what it is building
 static void smoothSurfaces(Octree& octree) {
     const int ground[] = {cfg::OID_SOIL, cfg::OID_PATH, cfg::OID_SAND, cfg::OID_MUD, cfg::OID_GRAVEL, cfg::OID_MOSS};
-    for (int id : ground) octree.setObjectSmoothness(id, 0.6f);
+    for (int id : ground) octree.setObjectSmoothness(id, 1.0f);
     octree.setObjectSmoothness(cfg::OID_BARK, 1.0f);
     octree.setObjectSmoothness(cfg::OID_LOG, 1.0f);
+    octree.setObjectSmoothness(cfg::OID_BONSAI_ROCK, 1.0f);
 }
 
 static void varyColors(Octree& octree) {
@@ -1150,6 +1187,9 @@ static void buildWorld(Octree& octree) {
     scatterTrees(octree);
     buildGrassAndFlowers(octree);
     buildLilyPads(octree);
+    std::cout << "Bonsai..." << std::endl;
+    buildBonsaiRock(octree);
+    Bonsai(octree, bonsaiSpot(), cfg::OID_BONSAI).build();
     std::cout << "Campfire..." << std::endl;
     buildCampfire(octree);
     buildLogAndMushrooms(octree);

@@ -291,6 +291,7 @@ int main() {
     octree.setLODMinDistance(1024);
     octree.setLODFalloff(0.01f);
     octree.setMaxDistance(4096);
+    octree.setMemoryLimit(32768);
     octree.printStats();
 
     const std::vector<LightingPass> passes = lightingPasses();
@@ -308,6 +309,7 @@ int main() {
                      aboveGround(site::broadleaf.x(), site::broadleaf.y(), 4.2f), 60.0f},
         {"obsidian", aboveGround(site::obsidian.x() + 2.6f, site::obsidian.y() - 2.9f, 1.1f),
                      aboveGround(site::obsidian.x(), site::obsidian.y(), 0.3f), 45.0f},
+        {"bonsai",   bonsaiSpot() + Vec3(-0.75f, -1.15f, 0.55f), bonsaiSpot() + Vec3(0.0f, 0.0f, 0.28f), 35.0f},
     };
 
     // The renderer drops its temporal history by itself at a camera cut or a lighting change, so
@@ -354,7 +356,6 @@ int main() {
     //     finishSection(writer);
     // }
 
-    // ---- stills by day: fast, reference, and one cold superblended frame per view ----
     startSection("Fast Section");
     {
         ScopedFunctionTimer timer("Fast Section");
@@ -393,6 +394,7 @@ int main() {
         Grid::InFlightFrame inflight;
         std::string pending;
         for (const View& v : views) {
+            std::cout << "  " << v.name << std::endl;
             Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(makeCamera(v), cfg::height, cfg::width,
                 cfg::superScale, frame::colormap::RGB, cfg::superSamples, cfg::bounces, true, true);
             if (!pending.empty()) writer.enqueue(octree.endSuperBlendedRenderFrameVulkan(inflight), pending);
@@ -403,7 +405,6 @@ int main() {
     }
     finishSection(writer);
 
-    // ---- day video: from view to view ----
     startSection("Day Video");
     {
         ScopedFunctionTimer timer("Day Video");
@@ -430,7 +431,6 @@ int main() {
     }
     finishSection(writer);
 
-    // ---- sunset video: low orbit of the pond through the mist ----
     applyLighting(octree, passes[1]);
     startSection("Sunset Video");
     {
@@ -453,7 +453,6 @@ int main() {
     }
     finishSection(writer);
 
-    // ---- night video: orbit of the campfire, lit only by the fire and the moon ----
     applyLighting(octree, passes[2]);
     startSection("Night Video");
     {
@@ -476,7 +475,6 @@ int main() {
     }
     finishSection(writer);
 
-    // ---- sunset and night stills: each view settles for a while, then its last frame is saved ----
     startSection("Lighting Stills");
     {
         ScopedFunctionTimer timer("Lighting Stills");
@@ -504,7 +502,6 @@ int main() {
     }
     finishSection(writer);
 
-    // ---- noon to night: once round the scene while the sky turns ----
     if (cfg::dayNightVideo) {
         startSection("Day to Night Video");
         ScopedFunctionTimer timer("Day to Night Video");
@@ -540,7 +537,6 @@ int main() {
         finishSection(writer);
     }
 
-    // ---- physics: water drops falling into the pond, by day ----
     applyLighting(octree, passes[0]);
     startSection("Rain Section");
     {

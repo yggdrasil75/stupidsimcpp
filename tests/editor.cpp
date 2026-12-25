@@ -107,7 +107,7 @@ private:
     int   lastCharCount = 0;
 
     bool orbiting = false;
-    Vec3 orbitTarget = Vec3::Zero();
+    ExactPosition orbitTarget;
     float orbitAzimuth = 0.0f;
     float orbitElevation = 0.0f;
     float orbitRadius = 6.0f;

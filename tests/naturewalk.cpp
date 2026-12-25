@@ -34,6 +34,7 @@ struct RenderSettings {
     int maxBounces = 4;
     int lightingInterval = 1;
     bool supersampleFar = false;
+    int memoryLimitMB = 32768;
     int brickMemoryMB = 0;
     int brickLoadMB = 32;
     bool globalIllumination = true;
@@ -51,11 +52,12 @@ public:
         octree.setBrickLoadLimit(uint64_t(rs.brickLoadMB));
         octree.setLODFalloff(0.01f);
         octree.setMaxDistance(4096);
+        octree.setMemoryLimit(size_t(rs.memoryLimitMB));
         passes = lightingPasses();
         applyLighting(octree, passes[passIndex]);
         octree.setSkyHorizon(Vec3::UnitZ());
 
-        person.placeAt(octree, site::obsidian.x() + 3.0f, site::obsidian.y() - 3.0f, passThrough);
+        person.placeAt(octree, site::obsidian + Vec3(3.0f, -3.0f, 0.0f), passThrough);
         person.yaw = std::atan2(site::pond.y() - person.position.y(), site::pond.x() - person.position.x());
         viewYaw = person.yaw;
         cam.up = Vec3(0, 0, 1);
@@ -105,7 +107,7 @@ private:
     // free camera, as in the editor
     float moveSpeed = 4.0f;
     bool orbiting = false;
-    Vec3 orbitTarget = Vec3::Zero();
+    ExactPosition orbitTarget;
     float orbitAzimuth = 0.0f;
     float orbitElevation = 0.0f;
     float orbitRadius = 6.0f;
@@ -146,7 +148,7 @@ private:
         if (viewDistance <= 0.0f) {
             cam.origin = person.eye();
         } else {
-            const Vec3 head = person.position + Vec3(0, 0, 1.5f * person.height / 1.8f);
+            const ExactPosition head = person.position + Vec3(0, 0, 1.5f * person.height / 1.8f);
             cam.origin = head - look * viewDistance;
         }
         cam.direction = look;
@@ -234,7 +236,7 @@ private:
         numF("Camera distance (0 = eyes)", &viewDistance, 0.25f);
         viewDistance = std::max(0.0f, viewDistance);
         if (ImGui::Button("Back to start")) {
-            person.placeAt(octree, site::obsidian.x() + 3.0f, site::obsidian.y() - 3.0f, passThrough);
+            person.placeAt(octree, site::obsidian + Vec3(3.0f, -3.0f, 0.0f), passThrough);
         }
         ImGui::SeparatorText("Controls");
         if (cameraMode == CameraMode::WALK) {
@@ -283,6 +285,11 @@ private:
             ImGui::Checkbox("Global illumination", &rs.globalIllumination);
             ImGui::Checkbox("Use LOD", &rs.useLod);
         }
+        if (numI("World memory MB (0: no limit)", &rs.memoryLimitMB, 1024)) {
+            rs.memoryLimitMB = std::max(rs.memoryLimitMB, 0);
+            octree.setMemoryLimit(size_t(rs.memoryLimitMB));
+        }
+        ImGui::Text("World in memory: %zu MB, out to %.0f m", octree.getEstimatedMemoryUsageMB(), octree.getKeepDistance());
         if (numI("Brick memory MB (0: automatic)", &rs.brickMemoryMB, 256)) {
             rs.brickMemoryMB = std::max(rs.brickMemoryMB, 0);
             octree.setBrickMemoryBudget(uint64_t(rs.brickMemoryMB));

@@ -55,10 +55,12 @@ SUPPORT_OBJS = $(addprefix $(OBJ_DIR)/, $(addsuffix .o, $(basename $(notdir $(SU
 OBJS = $(addprefix $(OBJ_DIR)/, $(addsuffix .o, $(basename $(notdir $(SRC)))))
 EDITOR_OBJS = $(OBJ_DIR)/editor.o $(OBJ_DIR)/imgui_impl_vulkan.o $(SUPPORT_OBJS)
 NATUREWALK_OBJS = $(OBJ_DIR)/naturewalk.o $(OBJ_DIR)/imgui_impl_vulkan.o $(SUPPORT_OBJS)
+BONSAI_OBJS = $(OBJ_DIR)/bonsai.o $(OBJ_DIR)/imgui_impl_vulkan.o $(SUPPORT_OBJS)
 UNAME_S := $(shell uname -s)
 EXE := $(BIN_DIR)/g2gradc
 EDITOR_EXE := $(BIN_DIR)/editor
 NATUREWALK_EXE := $(BIN_DIR)/naturewalk
+BONSAI_EXE := $(BIN_DIR)/bonsai
 
 GLSLC := glslc --target-env=vulkan1.3
 
@@ -94,7 +96,7 @@ $(OBJ_DIR)/%.o: $(GRID_DIR)/%.cpp
 PRIMARY_TESTS := materialtestv2 physicsroom naturetest naturetestv2
 PRIMARY_EXES := $(addprefix $(BIN_DIR)/,$(PRIMARY_TESTS))
 
-all: $(EXE) $(PRIMARY_EXES) $(EDITOR_EXE) $(NATUREWALK_EXE) $(SHADER_SPVS)
+all: $(EXE) $(PRIMARY_EXES) $(EDITOR_EXE) $(NATUREWALK_EXE) $(BONSAI_EXE) $(SHADER_SPVS)
 	@echo "Build complete for $(UNAME_S)"
 
 $(PRIMARY_EXES): $(BIN_DIR)/%: $(OBJ_DIR)/%.o $(SUPPORT_OBJS)
@@ -123,8 +125,11 @@ editor: $(EDITOR_EXE) $(SHADER_SPVS)
 $(NATUREWALK_EXE): $(NATUREWALK_OBJS)
 	$(CXX) -o $@ $^ $(CXXFLAGS) $(LIBS)
 
+$(BONSAI_EXE): $(BONSAI_OBJS)
+	$(CXX) -o $@ $^ $(CXXFLAGS) $(LIBS)
+
 -include $(wildcard $(OBJ_DIR)/*.d)
 
 clean:
 	rm -f $(OBJ_DIR)/*.d $(BIN_DIR)/*.spv.d
-	rm -f $(EXE) $(PRIMARY_EXES) $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(PRIMARY_TESTS))) $(EDITOR_EXE) $(NATUREWALK_EXE) $(OBJS) $(EDITOR_OBJS) $(NATUREWALK_OBJS) $(SHADER_SPVS)
+	rm -f $(EXE) $(PRIMARY_EXES) $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(PRIMARY_TESTS))) $(EDITOR_EXE) $(NATUREWALK_EXE) $(BONSAI_EXE) $(OBJS) $(EDITOR_OBJS) $(NATUREWALK_OBJS) $(BONSAI_OBJS) $(SHADER_SPVS)

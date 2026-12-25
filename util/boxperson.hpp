@@ -19,7 +19,7 @@ class BoxPerson {
 public:
     using Vec3 = Eigen::Vector3f;
 
-    Vec3 position = Vec3::Zero();
+    ExactPosition position;
     float yaw = 0.0f;
     float height = 1.8f;
 
@@ -31,15 +31,14 @@ public:
     float gravity = 9.81f;
 
     ///@brief Top of the solid ground below a point
-    ///@param top Height to look down from (above any ledge it could step onto)
+    ///@param from Where to look down from (above any ledge it could step onto)
     ///@param depth How far below top to look
     ///@param passThrough Objects that are not ground (water, grass, leaves, fire)
     ///@param out Height of the ground
     ///@return Whether there is ground within depth
     template<typename T>
-    static bool groundBelow(Grid::Octree<T>& octree, float x, float y, float top, float depth,
+    static bool groundBelow(Grid::Octree<T>& octree, ExactPosition from, float depth,
                             const std::vector<int>& passThrough, float& out) {
-        Vec3 from(x, y, top);
         const Vec3 down(0.0f, 0.0f, -1.0f);
         std::shared_ptr<typename Grid::Octree<T>::NodeData> skip;
         float travelled = 0.0f;
@@ -77,13 +76,11 @@ public:
         const Vec3 tries[3] = {dir * dist, Vec3(dir.x() * dist, 0, 0), Vec3(0, dir.y() * dist, 0)};
         Vec3 moved = Vec3::Zero();
         float groundZ = 0.0f;
-        bool haveGround = groundBelow(octree, position.x(), position.y(), position.z() + climb, climb + 50.0f,
-                                      passThrough, groundZ);
+        bool haveGround = groundBelow(octree, position + Vec3(0, 0, climb), climb + 50.0f, passThrough, groundZ);
         for (const Vec3& t : tries) {
             if (t.squaredNorm() < 1e-12f) continue;
             float g;
-            const Vec3 to = position + t;
-            if (!groundBelow(octree, to.x(), to.y(), position.z() + climb, climb + 50.0f, passThrough, g)) continue;
+            if (!groundBelow(octree, position + t + Vec3(0, 0, climb), climb + 50.0f, passThrough, g)) continue;
             if (g > position.z() + climb) continue;   // a wall, or a ledge too high
             moved = t;
             groundZ = g;
@@ -94,25 +91,25 @@ public:
 
         // stand on the ground, stepping up at once and falling down
         if (haveGround && groundZ >= position.z()) {
-            position.z() = groundZ;
+            position += Vec3(0, 0, groundZ - position.z());
             fallSpeed_ = 0.0f;
         } else {
             fallSpeed_ += gravity * dt;
-            position.z() -= fallSpeed_ * dt;
+            position -= Vec3(0, 0, fallSpeed_ * dt);
             if (haveGround && position.z() <= groundZ) {
-                position.z() = groundZ;
+                position += Vec3(0, 0, groundZ - position.z());
                 fallSpeed_ = 0.0f;
             }
         }
         face(dir, dt);
     }
 
-    ///@brief Puts the character on the ground below (x, y)
+    ///@brief Puts the character on the ground within 100 m of a place
     template<typename T>
-    void placeAt(Grid::Octree<T>& octree, float x, float y, const std::vector<int>& passThrough) {
+    void placeAt(Grid::Octree<T>& octree, const ExactPosition& at, const std::vector<int>& passThrough) {
         float g = 0.0f;
-        position = Vec3(x, y, 0.0f);
-        if (groundBelow(octree, x, y, 100.0f, 200.0f, passThrough, g)) position.z() = g;
+        position = at;
+        if (groundBelow(octree, position + Vec3(0, 0, 100.0f), 200.0f, passThrough, g)) position += Vec3(0, 0, g - position.z());
         fallSpeed_ = 0.0f;
     }
 
@@ -129,7 +126,7 @@ public:
     }
 
     ///@brief Eye position, for a camera looking out of the head
-    Vec3 eye() const {
+    ExactPosition eye() const {
         const float s = height / 1.8f;
         return position + Vec3(0, 0, 1.58f * s) + forward() * (0.06f * s);
     }

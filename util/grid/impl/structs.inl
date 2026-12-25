@@ -72,7 +72,7 @@ static constexpr int DDGI_RAYS_PER_PROBE = 1024;
 static constexpr int DDGI_PROBES_X = 16;
 static constexpr int DDGI_PROBES_Y = 16;
 static constexpr int DDGI_PROBES_Z = 16;
-///@brief Probes refreshed per frame, round-robin over the grid (2048 probes -> full pass in 8 frames)
+static constexpr int DDGI_PROBE_GRIDS = 2;
 static constexpr int DDGI_PROBES_PER_FRAME = 256;
 static constexpr float DDGI_HYSTERESIS = 0.80f;
 static constexpr float DDGI_DEPTH_SHARPNESS = 50.0f;
@@ -274,7 +274,12 @@ static void writeVal(std::ofstream& out, const V& val) {
 }
 
 template<typename V>
-static void readVal(std::ifstream& in, V& val) {
+static void appendVal(std::string& out, const V& val) {
+    out.append(reinterpret_cast<const char*>(&val), sizeof(V));
+}
+
+template<typename V>
+static void readVal(std::istream& in, V& val) {
     in.read(reinterpret_cast<char*>(&val), sizeof(V));
 }
 
@@ -1330,6 +1335,7 @@ struct OctreeNode_ {
         else flags.fetch_and(~LOADED_BIT, std::memory_order_relaxed);
     }
     void setDirty(bool v) {
+        if (v == isDirty()) return;
         if (v) flags.fetch_or(DIRTY_BIT, std::memory_order_relaxed);
         else flags.fetch_and(~DIRTY_BIT, std::memory_order_relaxed);
     }
@@ -1887,6 +1893,11 @@ struct OctreeNodeStore {
         return NodeList.size();
     }
 
+    size_t nodesInUse() const {
+        s_lock lock(mutex);
+        return NodeList.size() - freeBlocks.size() * 8;
+    }
+
     uint32_t add(const OctreeNode_<T>& node) {
         u_lock lock(mutex);
         if (NodeList.size() >= u32M) return INVALID_IDX;
@@ -2050,15 +2061,100 @@ struct PaletteEntryHash {
     }
 };
 
-///@brief 8^3 dense block. Voxel (lx, ly, lz) lives at linear index lx + ly*8 + lz*64.
+static constexpr BrickKey BRICK_NO_KEY{INT32_MIN, INT32_MIN, INT32_MIN};
+
 struct Brick {
     BrickKey key;
-    std::array<uint8_t, BRICK_VOXELS> mat{};
-    std::array<uint64_t, BRICK_OCC_WORDS> occ{};
-    std::array<uint64_t, BRICK_OCC_WORDS> inTree{};
-    uint32_t count = 0;
     uint32_t place = INVALID_IDX;
-    bool dirty = true;
+    uint16_t count = 0;
+    bool dirty = false;
+    bool listed = false;
+    uint8_t bits = 0;
+    uint8_t colors = 0;
+    uint8_t single = BRICK_EMPTY;
+    std::array<uint64_t, BRICK_OCC_WORDS> occ{};
+    std::unique_ptr<uint8_t[]> cells;
+    std::unique_ptr<std::array<uint64_t, BRICK_OCC_WORDS>> treeCells;
+
+    static size_t listSize(uint8_t bits) { return bits < 8 ? size_t(1) << bits : 0; }
+    static size_t cellBytes(uint8_t bits) { return bits == 0 ? 0 : listSize(bits) + BRICK_VOXELS / 8 * bits; }
+
+    void write(int i, uint8_t n) {
+        uint8_t& at = cells[listSize(bits) + size_t(i) * bits / 8];
+        const int shift = i * bits & 7;
+        at = uint8_t((at & ~(((1 << bits) - 1) << shift)) | (n << shift));
+    }
+
+    ///@brief Makes room for another color, after forgetting the ones no voxel has any more
+    void widen(uint8_t added) {
+        uint8_t mats[BRICK_VOXELS], list[256];
+        int8_t known[256];
+        std::memset(known, -1, sizeof(known));
+        unpackMats(mats);
+        int n = 0;
+        list[n++] = added;
+        known[added] = 0;
+        for (int w = 0; w < BRICK_OCC_WORDS && n <= 16; ++w)
+            for (uint64_t b = occ[w]; b != 0u && n <= 16; b &= b - 1u) {
+                const uint8_t m = mats[w * 64 + std::countr_zero(b)];
+                if (known[m] >= 0) continue;
+                known[m] = int8_t(n);
+                list[n++] = m;
+            }
+        bits = n <= 2 ? 1 : n <= 4 ? 2 : n <= 16 ? 4 : 8;
+        cells = std::make_unique<uint8_t[]>(cellBytes(bits));
+        colors = uint8_t(bits < 8 ? n : 0);
+        std::memcpy(cells.get(), list, colors);
+        for (int w = 0; w < BRICK_OCC_WORDS; ++w)
+            for (uint64_t b = occ[w]; b != 0u; b &= b - 1u) {
+                const int i = w * 64 + std::countr_zero(b);
+                write(i, bits < 8 ? uint8_t(known[mats[i]]) : mats[i]);
+            }
+    }
+
+    Brick() = default;
+    Brick(Brick&&) = default;
+    Brick& operator=(Brick&&) = default;
+    Brick(const Brick& o) : key(o.key), place(o.place), count(o.count), dirty(o.dirty), listed(o.listed), bits(o.bits), colors(o.colors), single(o.single), occ(o.occ) {
+        if (o.cells) {
+            cells = std::make_unique<uint8_t[]>(cellBytes(bits));
+            std::memcpy(cells.get(), o.cells.get(), cellBytes(bits));
+        }
+        if (o.treeCells) treeCells = std::make_unique<std::array<uint64_t, BRICK_OCC_WORDS>>(*o.treeCells);
+    }
+    Brick& operator=(const Brick& o) { return *this = Brick(o); }
+
+    size_t memory() const { return sizeof(Brick) + cellBytes(bits) + (treeCells ? sizeof(occ) : 0); }
+
+    bool showsTree() const { return treeCells && *treeCells != std::array<uint64_t, BRICK_OCC_WORDS>{}; }
+
+    void write(std::string& out) const {
+        appendVal(out, key);
+        appendVal(out, uint16_t(compactedCount()));
+        appendVal(out, bits);
+        appendVal(out, colors);
+        appendVal(out, single);
+        for (int w = 0; w < BRICK_OCC_WORDS; ++w) appendVal(out, compacted(w));
+        out.append(reinterpret_cast<const char*>(cells.get()), cellBytes(bits));
+    }
+
+    ///@param pal What each palette entry of the time it was written is now
+    void read(std::istringstream& in, const std::array<uint8_t, 256>& pal) {
+        readVal(in, key);
+        readVal(in, count);
+        readVal(in, bits);
+        readVal(in, colors);
+        readVal(in, single);
+        readVal(in, occ);
+        if (bits == 0) {
+            single = pal[single];
+            return;
+        }
+        cells = std::make_unique<uint8_t[]>(cellBytes(bits));
+        in.read(reinterpret_cast<char*>(cells.get()), cellBytes(bits));
+        const size_t names = bits < 8 ? colors : BRICK_VOXELS;
+        for (size_t i = 0; i < names; ++i) cells[i] = pal[cells[i]];
+    }
 
     static constexpr int idx(int lx, int ly, int lz) {
         return lx + ly * BRICK_DIM + lz * BRICK_DIM * BRICK_DIM;
@@ -2069,8 +2165,71 @@ struct Brick {
         return (occ[i >> 6] >> (i & 63)) & 1ull;
     }
 
-    uint8_t matAt(int lx, int ly, int lz) const {
-        return mat[idx(lx, ly, lz)];
+    ///@brief The palette entry of an occupied cell
+    uint8_t matAt(int i) const {
+        if (bits == 0) return single;
+        const uint8_t n = uint8_t(cells[listSize(bits) + size_t(i) * bits / 8] >> (i * bits & 7)) & uint8_t((1 << bits) - 1);
+        return bits < 8 ? cells[n] : n;
+    }
+    uint8_t matAt(int lx, int ly, int lz) const { return matAt(idx(lx, ly, lz)); }
+
+    ///@brief Whether all of its voxels have one palette entry
+    bool isPlain() const { return bits == 0; }
+
+    ///@brief matAt of every cell. Empty ones get anything
+    void unpackMats(uint8_t mats[BRICK_VOXELS]) const {
+        if (bits == 0) std::memset(mats, single, BRICK_VOXELS);
+        else if (bits == 8) std::memcpy(mats, cells.get(), BRICK_VOXELS);
+        else for (int i = 0; i < BRICK_VOXELS; ++i) mats[i] = matAt(i);
+    }
+
+    void setMat(int i, uint8_t palIdx) {
+        const uint64_t bit = 1ull << (i & 63);
+        if (bits == 0) {
+            if (single == palIdx || count == 0 || (count == 1 && (occ[i >> 6] & bit))) {
+                single = palIdx;
+                return;
+            }
+            widen(palIdx);
+        }
+        if (bits == 8) return write(i, palIdx);
+        uint8_t n = 0;
+        while (n < colors && cells[n] != palIdx) ++n;
+        if (n == colors) {
+            if (colors == listSize(bits)) return widen(palIdx), setMat(i, palIdx);
+            cells[colors++] = palIdx;
+        }
+        write(i, n);
+    }
+
+    ///@brief Shows the voxels of the tree that another brick at its place shows, where it has none
+    ///@return How many had no room
+    uint32_t showAlso(const Brick& other) {
+        uint32_t hidden = 0;
+        for (int w = 0; w < BRICK_OCC_WORDS; ++w)
+            for (uint64_t from = other.occ[w]; from != 0u; from &= from - 1u) {
+                const int i = w * 64 + std::countr_zero(from);
+                if ((occ[w] >> (i & 63)) & 1u) {
+                    ++hidden;
+                    continue;
+                }
+                set(i % BRICK_DIM, i / BRICK_DIM % BRICK_DIM, i / (BRICK_DIM * BRICK_DIM), other.matAt(i));
+                setInTree(i, true);
+            }
+        dirty = other.dirty;
+        listed = other.listed;
+        return hidden;
+    }
+
+    uint64_t inTree(int word) const { return treeCells ? (*treeCells)[word] : 0u; }
+    void setInTree(int i, bool v) {
+        if (!treeCells) {
+            if (!v) return;
+            treeCells = std::make_unique<std::array<uint64_t, BRICK_OCC_WORDS>>();
+            treeCells->fill(0u);
+        }
+        uint64_t& word = (*treeCells)[i >> 6];
+        word = v ? word | 1ull << (i & 63) : word & ~(1ull << (i & 63));
     }
 
     ///@return True if the voxel changed
@@ -2081,19 +2240,16 @@ struct Brick {
         if (palIdx == BRICK_EMPTY) {
             if (!was) return false;
             occ[i >> 6] &= ~bit;
-            inTree[i >> 6] &= ~bit;
-            mat[i] = BRICK_EMPTY;
+            setInTree(i, false);
             --count;
-            dirty = true;
             return true;
         }
-        if (was && mat[i] == palIdx) return false;
+        if (was && matAt(i) == palIdx) return false;
+        setMat(i, palIdx);
         if (!was) {
             occ[i >> 6] |= bit;
             ++count;
         }
-        mat[i] = palIdx;
-        dirty = true;
         return true;
     }
 
@@ -2101,7 +2257,7 @@ struct Brick {
         return count == 0;
     }
 
-    uint64_t compacted(int word) const { return occ[word] & ~inTree[word]; }
+    uint64_t compacted(int word) const { return occ[word] & ~inTree(word); }
     bool isCompacted(int i) const { return (compacted(i >> 6) >> (i & 63)) & 1u; }
     uint32_t compactedCount() const {
         uint32_t n = 0;
@@ -2111,32 +2267,85 @@ struct Brick {
     static Eigen::Vector3i cellAt(int i) { return Eigen::Vector3i(i % BRICK_DIM, i / BRICK_DIM % BRICK_DIM, i / (BRICK_DIM * BRICK_DIM)); }
 
     uint32_t dropTreeVoxels() {
-        uint32_t dropped = 0;
+        if (!treeCells) return 0;
+        const uint32_t before = count;
+        count = 0;
         for (int w = 0; w < BRICK_OCC_WORDS; ++w) {
-            for (uint64_t bits = inTree[w]; bits != 0u; bits &= bits - 1u) mat[w * 64 + std::countr_zero(bits)] = BRICK_EMPTY;
-            dropped += uint32_t(std::popcount(inTree[w]));
-            occ[w] &= ~inTree[w];
-            inTree[w] = 0u;
+            occ[w] = compacted(w);
+            count += uint32_t(std::popcount(occ[w]));
         }
-        count -= dropped;
-        return dropped;
+        treeCells.reset();
+        return before - count;
     }
 
     ///@brief The box of occupied cells, in cells: lo inclusive, hi exclusive. Empty bricks give the whole brick
     void occupiedBounds(int lo[3], int hi[3]) const {
-        lo[0] = lo[1] = lo[2] = BRICK_DIM;
-        hi[0] = hi[1] = hi[2] = 0;
-        for (int i = 0; i < BRICK_VOXELS; ++i) {
-            if (!((occ[i >> 6] >> (i & 63)) & 1ull)) continue;
-            const int c[3] = {i % BRICK_DIM, (i / BRICK_DIM) % BRICK_DIM, i / (BRICK_DIM * BRICK_DIM)};
-            for (int a = 0; a < 3; ++a) {
-                lo[a] = std::min(lo[a], c[a]);
-                hi[a] = std::max(hi[a], c[a] + 1);
-            }
+        lo[0] = lo[1] = lo[2] = 0;
+        hi[0] = hi[1] = hi[2] = BRICK_DIM;
+        if (count == 0) return;
+        uint64_t layer = 0u;
+        for (int z = 0; z < BRICK_DIM; ++z) layer |= occ[z];
+        uint32_t row = 0u, column = 0u;
+        for (int y = 0; y < BRICK_DIM; ++y) {
+            const uint32_t xs = uint32_t(layer >> (y * BRICK_DIM)) & 0xFFu;
+            row |= xs;
+            if (xs) column |= 1u << y;
         }
-        if (count == 0) {
-            lo[0] = lo[1] = lo[2] = 0;
-            hi[0] = hi[1] = hi[2] = BRICK_DIM;
+        lo[0] = std::countr_zero(row);
+        hi[0] = std::bit_width(row);
+        lo[1] = std::countr_zero(column);
+        hi[1] = std::bit_width(column);
+        while (!occ[lo[2]]) ++lo[2];
+        while (!occ[hi[2] - 1]) --hi[2];
+    }
+};
+
+///@brief Finds bricks by key. Holds only their numbers, the keys stay in the bricks
+class BrickIndex {
+    std::vector<uint32_t> slots;
+
+    static size_t spread(const BrickKey& k) { return size_t(uint64_t(BrickKeyHash()(k)) * 0x9E3779B97F4A7C15ull >> 20); }
+
+public:
+    void clear() { slots.clear(); }
+    size_t memory() const { return slots.capacity() * sizeof(uint32_t); }
+
+    uint32_t find(const std::deque<Brick>& bricks, const BrickKey& k) const {
+        if (slots.empty()) return INVALID_IDX;
+        for (size_t s = spread(k);; ++s) {
+            const uint32_t i = slots[s & (slots.size() - 1)];
+            if (i == INVALID_IDX || bricks[i].key == k) return i;
+        }
+    }
+
+    ///@brief Adds a brick whose key it does not have
+    void add(const std::deque<Brick>& bricks, uint32_t brick) {
+        if (slots.size() < 2 * bricks.size()) return rebuild(bricks);
+        size_t s = spread(bricks[brick].key);
+        while (slots[s & (slots.size() - 1)] != INVALID_IDX) ++s;
+        slots[s & (slots.size() - 1)] = brick;
+    }
+
+    void remove(const std::deque<Brick>& bricks, uint32_t brick) {
+        const size_t mask = slots.size() - 1;
+        size_t gap = spread(bricks[brick].key) & mask;
+        while (slots[gap] != brick) gap = (gap + 1) & mask;
+        for (size_t s = (gap + 1) & mask; slots[s] != INVALID_IDX; s = (s + 1) & mask) {
+            if (((s - spread(bricks[slots[s]].key)) & mask) < ((s - gap) & mask)) continue;
+            slots[gap] = slots[s];
+            gap = s;
+        }
+        slots[gap] = INVALID_IDX;
+    }
+
+    ///@brief Lists all bricks, with room for more
+    void rebuild(const std::deque<Brick>& bricks) {
+        slots.assign(std::bit_ceil(bricks.size() * 2 + 16), INVALID_IDX);
+        for (uint32_t i = 0; i < bricks.size(); ++i) {
+            if (bricks[i].key == BRICK_NO_KEY) continue;
+            size_t s = spread(bricks[i].key);
+            while (slots[s & (slots.size() - 1)] != INVALID_IDX) ++s;
+            slots[s & (slots.size() - 1)] = i;
         }
     }
 };
@@ -2155,19 +2364,38 @@ struct BrickObject {
     std::vector<PaletteEntry> palette;
     std::unordered_map<PaletteEntry, uint8_t, PaletteEntryHash> paletteLookup;
     std::deque<Brick> bricks;
-    std::unordered_map<BrickKey, uint32_t, BrickKeyHash> lookup;
+    BrickIndex lookup;
+    bool onGpu = false;
+    std::vector<uint32_t> changed;
+    std::vector<uint32_t> spare;
+    size_t colorsUploaded = 0;
     BrickKey keyMin{INT32_MAX, INT32_MAX, INT32_MAX};
     BrickKey keyMax{INT32_MIN, INT32_MIN, INT32_MIN};
     uint64_t voxelCount = 0;
     uint64_t compacted = 0;
     uint32_t paletteOverflowHits = 0;
-    bool dirty = true;
     float smoothness = 0.0f;
     std::array<uint32_t, COLOR_GROUPS> noise{};
-    bool recolor = false;
 
     BrickObject() {
         palette.push_back(PaletteEntry{});
+    }
+
+    void copyAllButBricks(const BrickObject& o) {
+        objectId = o.objectId;
+        voxelSize = o.voxelSize;
+        objectOrigin = o.objectOrigin;
+        turn = o.turn;
+        turned = o.turned;
+        originSet = o.originSet;
+        base = o.base;
+        origin = o.origin;
+        start = o.start;
+        palette = o.palette;
+        keyMin = o.keyMin;
+        keyMax = o.keyMax;
+        smoothness = o.smoothness;
+        noise = o.noise;
     }
 
     uint8_t exactPaletteIndex(const PaletteEntry& e) {
@@ -2261,33 +2489,74 @@ struct BrickObject {
 
     Eigen::Vector3d brickMiddle(const BrickKey& k) const { return middleOf(Eigen::Vector3i(k.x, k.y, k.z), BRICK_DIM); }
 
-    Brick& brickAt(const BrickKey& k) {
-        auto it = lookup.find(k);
-        if (it != lookup.end()) return bricks[it->second];
-        uint32_t idx = static_cast<uint32_t>(bricks.size());
-        bricks.emplace_back();
-        bricks.back().key = k;
-        lookup.emplace(k, idx);
-        extendBounds(k);
-        return bricks.back();
+    void noteChange(uint32_t brick) {
+        if (!onGpu || std::exchange(bricks[brick].dirty, true)) return;
+        changed.push_back(brick);
     }
 
+    Brick& brickAt(const BrickKey& k) { return bricks[addBrick(k)]; }
+
+    ///@brief The number of the brick with a key, a new one if there is none
+    uint32_t addBrick(const BrickKey& k) {
+        const uint32_t known = indexOf(k);
+        if (known != INVALID_IDX) return known;
+        uint32_t idx = static_cast<uint32_t>(bricks.size());
+        if (spare.empty()) bricks.emplace_back();
+        else {
+            idx = spare.back();
+            spare.pop_back();
+        }
+        bricks[idx].key = k;
+        lookup.add(bricks, idx);
+        extendBounds(k);
+        return idx;
+    }
+
+    ///@brief Forgets what a brick holds, not that the object has it
+    void dropBrick(uint32_t brick) {
+        lookup.remove(bricks, brick);
+        bricks[brick] = Brick();
+        bricks[brick].key = BRICK_NO_KEY;
+        spare.push_back(brick);
+    }
+
+    ///@brief Moves the bricks together where others went to disk
+    ///@return The new number of each brick
+    std::vector<uint32_t> closeGaps() {
+        std::vector<uint32_t> now(bricks.size(), INVALID_IDX);
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < bricks.size(); ++i) {
+            if (bricks[i].key == BRICK_NO_KEY) continue;
+            now[i] = kept;
+            if (kept != i) bricks[kept] = std::move(bricks[i]);
+            ++kept;
+        }
+        bricks.resize(kept);
+        bricks.shrink_to_fit();
+        spare = std::vector<uint32_t>();
+        lookup.rebuild(bricks);
+        for (uint32_t& c : changed) c = now[c];
+        return now;
+    }
+
+    uint32_t indexOf(const BrickKey& k) const { return lookup.find(bricks, k); }
+
     const Brick* findBrick(const BrickKey& k) const {
-        auto it = lookup.find(k);
-        if (it == lookup.end()) return nullptr;
-        return &bricks[it->second];
+        const uint32_t known = indexOf(k);
+        return known == INVALID_IDX ? nullptr : &bricks[known];
     }
 
     ///@brief Set one voxel by integer lattice coordinate. Clearing a voxel never allocates a brick.
     void setVoxel(int32_t vx, int32_t vy, int32_t vz, uint8_t palIdx) {
         BrickKey k{floorDiv(vx), floorDiv(vy), floorDiv(vz)};
-        if (palIdx == BRICK_EMPTY && lookup.find(k) == lookup.end()) return;
-        Brick& b = brickAt(k);
+        if (palIdx == BRICK_EMPTY && indexOf(k) == INVALID_IDX) return;
+        const uint32_t at = addBrick(k);
+        Brick& b = bricks[at];
         const int lx = vx - k.x * BRICK_DIM, ly = vy - k.y * BRICK_DIM, lz = vz - k.z * BRICK_DIM, i = Brick::idx(lx, ly, lz);
         if (b.isCompacted(i)) return;
         uint32_t before = b.count;
-        if (b.set(lx, ly, lz, palIdx)) dirty = true;
-        if (palIdx != BRICK_EMPTY) b.inTree[i >> 6] |= 1ull << (i & 63);
+        if (b.set(lx, ly, lz, palIdx)) noteChange(at);
+        if (palIdx != BRICK_EMPTY) b.setInTree(i, true);
         voxelCount += static_cast<int64_t>(b.count) - static_cast<int64_t>(before);
     }
 
@@ -2309,16 +2578,24 @@ struct BrickObject {
         if (palette.size() <= BRICK_PALETTE_MAX / 2) return;
         std::array<uint8_t, BRICK_PALETTE_MAX + 1> now{};
         std::vector<PaletteEntry> kept(1);
-        for (Brick& b : bricks)
+        for (Brick& b : bricks) {
+            Brick packed;
+            packed.key = b.key;
             for (int w = 0; w < BRICK_OCC_WORDS; ++w)
                 for (uint64_t bits = b.occ[w]; bits != 0u; bits &= bits - 1u) {
-                    uint8_t& pal = b.mat[w * 64 + std::countr_zero(bits)];
-                    if (now[pal] == BRICK_EMPTY) {
-                        now[pal] = uint8_t(kept.size());
-                        kept.push_back(palette[pal]);
+                    const int i = w * 64 + std::countr_zero(bits);
+                    uint8_t& pal = now[b.matAt(i)];
+                    if (pal == BRICK_EMPTY) {
+                        pal = uint8_t(kept.size());
+                        kept.push_back(palette[b.matAt(i)]);
                     }
-                    pal = now[pal];
+                    packed.set(i % BRICK_DIM, i / BRICK_DIM % BRICK_DIM, i / (BRICK_DIM * BRICK_DIM), pal);
                 }
+            packed.place = b.place;
+            packed.dirty = b.dirty;
+            packed.listed = b.listed;
+            b = std::move(packed);
+        }
         palette.swap(kept);
         paletteLookup.clear();
         for (size_t i = 1; i < palette.size(); ++i) paletteLookup.emplace(palette[i], uint8_t(i));
@@ -2332,12 +2609,12 @@ struct BrickObject {
         keyMin = BrickKey{INT32_MAX, INT32_MAX, INT32_MAX};
         keyMax = BrickKey{INT32_MIN, INT32_MIN, INT32_MIN};
         for (uint32_t i = 0; i < bricks.size(); ++i) {
-            lookup.emplace(bricks[i].key, i);
             extendBounds(bricks[i].key);
         }
+        spare.clear();
+        lookup.rebuild(bricks);
     }
 
-private:
     void extendBounds(const BrickKey& k) {
         keyMin.x = std::min(keyMin.x, k.x);
         keyMin.y = std::min(keyMin.y, k.y);
@@ -2351,6 +2628,7 @@ private:
 ///@brief Whole scene as bricks on a world-aligned lattice
 struct BrickWorld {
     float voxelSize = 0.0f;
+    bool onGpu = false;
     std::unordered_map<int, float> objectPitch;
     std::unordered_map<int, BrickObject> objects;
 
@@ -2359,6 +2637,7 @@ struct BrickWorld {
         if (it != objects.end()) return it->second;
         BrickObject& o = objects[objectId];
         o.objectId = objectId;
+        o.onGpu = onGpu;
         std::unordered_map<int, float>::const_iterator p = objectPitch.find(objectId);
         o.voxelSize = p != objectPitch.end() ? p->second : voxelSize;
         return o;
@@ -2367,6 +2646,19 @@ struct BrickWorld {
     uint64_t totalVoxels() const {
         uint64_t n = 0;
         for (const auto& kv : objects) n += kv.second.voxelCount;
+        return n;
+    }
+
+    ///@brief Bytes in use, from a sample of the bricks
+    size_t memory() const {
+        size_t n = 0;
+        for (const auto& kv : objects) {
+            const BrickObject& obj = kv.second;
+            const size_t step = obj.bricks.size() / 4096 + 1;
+            size_t bytes = 0;
+            for (size_t i = 0; i < obj.bricks.size(); i += step) bytes += obj.bricks[i].memory() - sizeof(Brick);
+            n += obj.lookup.memory() + (obj.bricks.size() - obj.spare.size()) * sizeof(Brick) + bytes * step;
+        }
         return n;
     }
 

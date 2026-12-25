@@ -173,6 +173,11 @@ layout(binding = 0) uniform CameraData {
     vec4 skyEast;
     vec4 skyImpRotation;
     vec4 skyLightDisc[MAX_SKY_LIGHTS];
+    vec3 ddgiFineOrigin;
+    float ddgiFineEnabled;
+    vec3 ddgiFineSpacing;
+    float ddgiFineNormalBias;
+    ivec3 ddgiFineScroll;
 } cam;
 bool adaptiveEnabled() { return cam.dispatchSamples >= cam.targetSamples; }
 
@@ -194,13 +199,11 @@ layout(std430, binding = 32) readonly buffer LightClusterBuffer { LightCluster l
 // cell (first, count) into the cluster lists that follow: the clusters whose reach touches the cell
 layout(std430, binding = 33) readonly buffer LightGridBuffer { uint lightGrid[]; };
 const uint LIGHT_GRID_HEADER = 8u;
+const int LIGHT_GRID_SPLIT = 4;
+const uint LIGHT_GRID_SPLIT_BIT = 0x80000000u;
 layout(std430, binding = 34) readonly buffer LightClusterOfBuffer { uint lightClusterOf[]; };
-// Sky sampling distribution (buildSkyImportance in grid3render.cpp): enabled, grid width, grid
-// height, the sky's irradiance on an open upward surface, then the row CDF and each row's column CDF
 layout(std430, binding = 28) readonly buffer SkyImportanceBuffer { float skyImp[]; };
 const uint SKY_IMP_HEADER = 4u;
-// Sky luminance seen after a bounce is capped at this (fireflies from the sun's painted disc);
-// sky sampling uses the same capped sky. Must match LUM_CAP in buildSkyImportance
 const float SKY_BOUNCE_LUM_CAP = 5.0;
 layout(binding = 5) uniform accelerationStructureEXT tlas;
 layout(std430, binding = 6) buffer OutputBuffer { float pixels[]; };
@@ -214,18 +217,12 @@ layout(std430, binding = 13) buffer CounterBuf{ Counters ctr; };
 layout(std430, binding = 14) buffer PathHitBuffer { PathHit pathsHit[]; };
 layout(std430, binding = 15) readonly buffer SellmeierBuffer { float sellmeierLUT[]; };
 
-// full-resolution guide: rgb (composited through transparency), depth, object id, normal
 layout(std430, binding = 30) readonly buffer GuideBuffer { float guide[]; };
 const int GUIDE_STRIDE = 9;
 
-///@brief Whether this dispatch's paths aim at guide pixels (base tiles of a superblended frame), so
-///       the path tracer's albedo per pixel is the guide's colour there
 bool guidedPaths() { return cam.pixelListMode == 0 && cam.guideWidth > 0; }
 
-layout(std430, binding = 29) buffer ShadowLightBuffer { vec4 shadowLight[]; };   // SHADOW_KINDS per path
-
-// Ray statistics: 64-bit counters as (low, high) word pairs: [0..2] extend rays, bricks walked,
-// DDA steps; [3..5] the same for shadow rays
+layout(std430, binding = 29) buffer ShadowLightBuffer { vec4 shadowLight[]; };
 
 struct FogVolume {
     vec4 minB;
@@ -237,16 +234,9 @@ struct FogVolume {
 };
 layout(std430, binding = 16) readonly buffer FogVolumeBuffer { FogVolume fogVolumes[]; };
 
-// Fog light grid (fog_light.comp): per cell, the transmittance to the sun and to the moon (through
-// geometry and fog; w of the first = frames averaged), the sky and bounced light arriving there,
-// how much of its strongest local light cluster it sees (x; y = that cluster) and its average
-// density as a fraction of the volume's peak (w: the wisps, for marches that skip the noise). Two copies:
-// fog_light writes copy frameCount & 1 from the other one; the path tracer reads it
 layout(std430, binding = 31) buffer FogLightBuffer { vec4 fogLight[]; };
 const int FOG_GRID_VEC4S = 4;
-const int FOG_GRID_HISTORY = 32;   // frames a cell averages over
-
-// binding 17: the world cache (world_cache.glsl), used by output_temporal and wc_resolve
+const int FOG_GRID_HISTORY = 32;
 
 layout(std430, binding = 18) buffer DDGIIrradianceBuffer { vec4 ddgiIrradiance[]; };
 layout(std430, binding = 19) buffer DDGIDepthBuffer { vec2 ddgiDepth[]; };
@@ -269,23 +259,32 @@ vec3 octDecode(vec2 f) {
     return normalize(d);
 }
 
-ivec3 ddgiWorldCell(ivec3 c) {
-    return c + ivec3(cam.ddgiScrollX, cam.ddgiScrollY, cam.ddgiScrollZ);
+struct ProbeGrid {
+    vec3 origin;
+    vec3 spacing;
+    ivec3 scroll;
+    float normalBias;
+    int first;
+};
+
+ProbeGrid ddgiGrid(bool fine) {
+    if (fine) return ProbeGrid(cam.ddgiFineOrigin, cam.ddgiFineSpacing, cam.ddgiFineScroll, cam.ddgiFineNormalBias, cam.ddgiProbesX * cam.ddgiProbesY * cam.ddgiProbesZ);
+    return ProbeGrid(cam.ddgiOrigin, cam.ddgiSpacing, ivec3(cam.ddgiScrollX, cam.ddgiScrollY, cam.ddgiScrollZ), cam.ddgiNormalBias, 0);
 }
 
-int ddgiProbeIndex(ivec3 c) {
+int ddgiProbeIndex(ProbeGrid g, ivec3 c) {
     ivec3 n = ivec3(cam.ddgiProbesX, cam.ddgiProbesY, cam.ddgiProbesZ);
-    ivec3 s = ((ddgiWorldCell(c) % n) + n) % n;
-    return (s.z * cam.ddgiProbesY + s.y) * cam.ddgiProbesX + s.x;
+    ivec3 s = (((c + g.scroll) % n) + n) % n;
+    return g.first + (s.z * cam.ddgiProbesY + s.y) * cam.ddgiProbesX + s.x;
 }
 
-float ddgiProbeKey(ivec3 c) {
-    ivec3 w = ddgiWorldCell(c) & 255;
+float ddgiProbeKey(ProbeGrid g, ivec3 c) {
+    ivec3 w = (c + g.scroll) & 255;
     return float(1 + (w.x | (w.y << 8) | (w.z << 16)));
 }
 
-vec3 ddgiProbePosition(ivec3 c) {
-    return cam.ddgiOrigin + vec3(c) * cam.ddgiSpacing;
+vec3 ddgiProbePosition(ProbeGrid g, ivec3 c) {
+    return g.origin + vec3(c) * g.spacing;
 }
 
 vec3 ddgiSampleIrradiance(int probe, vec3 dir) {
@@ -302,12 +301,12 @@ vec2 ddgiSampleDepth(int probe, vec3 dir) {
     return ddgiDepth[base + t.y * cam.ddgiDepthRes + t.x];
 }
 
-vec3 ddgiIrradianceAt(vec3 p, vec3 n, vec3 viewDir) {
+vec3 ddgiIrradianceIn(ProbeGrid g, vec3 p, vec3 n, vec3 viewDir) {
     if (cam.ddgiProbesX <= 0 || cam.ddgiProbesY <= 0 || cam.ddgiProbesZ <= 0) return vec3(0.0);
 
-    vec3 biased = p + (-viewDir) * cam.ddgiNormalBias;
+    vec3 biased = p + (-viewDir) * g.normalBias;
 
-    vec3 grid = (biased - cam.ddgiOrigin) / cam.ddgiSpacing;
+    vec3 grid = (biased - g.origin) / g.spacing;
     ivec3 baseCell = ivec3(floor(grid));
     vec3 frac = grid - vec3(baseCell);
 
@@ -320,7 +319,7 @@ vec3 ddgiIrradianceAt(vec3 p, vec3 n, vec3 viewDir) {
     for (int i = 0; i < 8; ++i) {
         ivec3 offs = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
         ivec3 c = clamp(baseCell + offs, ivec3(0), maxCell);
-        vec3 probePos = ddgiProbePosition(c);
+        vec3 probePos = ddgiProbePosition(g, c);
         vec3 toProbe = probePos - biased;
         float dist = length(toProbe);
         vec3 dirToProbe = (dist > 1e-6) ? (toProbe / dist) : n;
@@ -331,7 +330,7 @@ vec3 ddgiIrradianceAt(vec3 p, vec3 n, vec3 viewDir) {
         float ndl = dot(n, dirToProbe);
         w *= max(0.0, (ndl + 1.0) * 0.5);
 
-        vec2 md = ddgiSampleDepth(ddgiProbeIndex(c), -dirToProbe);
+        vec2 md = ddgiSampleDepth(ddgiProbeIndex(g, c), -dirToProbe);
         float mean = md.x;
         float variance = abs(md.x * md.x - md.y);
         if (dist > mean) {
@@ -342,13 +341,22 @@ vec3 ddgiIrradianceAt(vec3 p, vec3 n, vec3 viewDir) {
         }
 
         if (w < 1e-4) continue;
-        if (ddgiIrradiance[ddgiProbeIndex(c) * cam.ddgiIrrRes * cam.ddgiIrrRes].a != ddgiProbeKey(c)) continue;
-        sum += ddgiSampleIrradiance(ddgiProbeIndex(c), n) * w;
+        if (ddgiIrradiance[ddgiProbeIndex(g, c) * cam.ddgiIrrRes * cam.ddgiIrrRes].a != ddgiProbeKey(g, c)) continue;
+        sum += ddgiSampleIrradiance(ddgiProbeIndex(g, c), n) * w;
         wSum += w;
     }
 
     if (wSum <= 0.0) return vec3(0.0);
     return sum / wSum;
+}
+
+vec3 ddgiIrradianceAt(vec3 p, vec3 n, vec3 viewDir) {
+    bool fine = false;
+    if (cam.ddgiFineEnabled != 0.0) {
+        vec3 at = (p - cam.ddgiFineOrigin) / cam.ddgiFineSpacing;
+        fine = all(greaterThanEqual(at, vec3(0.0))) && all(lessThanEqual(at, vec3(cam.ddgiProbesX, cam.ddgiProbesY, cam.ddgiProbesZ) - 1.0));
+    }
+    return ddgiIrradianceIn(ddgiGrid(fine), p, n, viewDir);
 }
 
 
@@ -951,6 +959,12 @@ uvec2 lightCellAt(vec3 x) {
     ivec3 c = ivec3(floor((x - o) / cell));
     if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, d))) return uvec2(0u);
     uint i = LIGHT_GRID_HEADER + uint((c.z * d.y + c.y) * d.x + c.x) * 2u;
+    while ((lightGrid[i + 1u] & LIGHT_GRID_SPLIT_BIT) != 0u) {
+        o += vec3(c) * cell;
+        cell /= float(LIGHT_GRID_SPLIT);
+        c = clamp(ivec3(floor((x - o) / cell)), ivec3(0), ivec3(LIGHT_GRID_SPLIT - 1));
+        i = lightGrid[i] + uint((c.z * LIGHT_GRID_SPLIT + c.y) * LIGHT_GRID_SPLIT + c.x) * 2u;
+    }
     return uvec2(lightGrid[i], lightGrid[i + 1u]);
 }
 

@@ -403,6 +403,7 @@ int main() {
     octree.setLODMinDistance(1024);
     octree.setLODFalloff(0.01f);
     octree.setMaxDistance(4096);
+    octree.setMemoryLimit(32768);
     octree.printStats();
 
     std::vector<LightingPass> passes = {
