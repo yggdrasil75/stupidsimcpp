@@ -5,7 +5,7 @@ struct GPURenderData {
     vec3 position;
     float size;
     uint color;
-    uint materialIdx;
+    uint chromaticity;
     int  objectId;
     uint extent;
 };

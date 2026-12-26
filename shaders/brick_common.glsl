@@ -34,13 +34,11 @@ int brickCellSlot(ivec3 c, int level) {
 }
 
 ///@brief Whether a cell holds anything. Fine cells look at the coarse cell around them first
-bool brickOccupied(GPUBrick h, uint b, ivec3 c, int level) {
+bool brickOccupied(GPUBrick h, ivec3 c, int level) {
     if (level >= 2) return ((h.coarse[2] >> uint(level == 3 ? 8 : brickCellSlot(c, 2))) & 1u) != 0u;
-    int i = level == 0 ? brickCellSlot(c >> 1, 1) : brickCellSlot(c, 1);
-    if ((((i < 32 ? h.coarse[0] : h.coarse[1]) >> uint(i & 31)) & 1u) == 0u) return false;
-    if (level == 1) return true;
-    i = brickCellSlot(c, 0);
-    return ((brickOccWord(b, uint(i >> 5)) >> uint(i & 31)) & 1u) != 0u;
+    ivec2 at = level == 0 ? brickMaskAt(c) : ivec2(brickCellSlot(c, 1), 0);
+    if ((((at.x < 32 ? h.coarse[0] : h.coarse[1]) >> uint(at.x & 31)) & 1u) == 0u) return false;
+    return level == 1 || brickVoxelAt(h, at);
 }
 
 void brickOccupiedBox(GPUBrick h, out vec3 lo, out vec3 hi) {
@@ -74,8 +72,8 @@ vec3 smoothNormal(uint b, ivec3 c, int level, vec3 face, vec3 dir) {
     if ((header & 0xFFu) == 0u) return face;
     GPUBrick h = BRICK(b);
     int slot = normalCellSlot(h, c, level);
-    uint i = slot < 32 ? brickLowBits(h.coarse[0], slot) : bitCount(h.coarse[0]) + brickLowBits(h.coarse[1], slot - 32);
-    uint packed = (brickMatWord(brickNormalsAt(h, at, header) + (i >> 1u)) >> ((i & 1u) * 16u)) & 0xFFFFu;
+    uint i = brickCoarseRank(h, slot);
+    uint packed = (brickMatWord(brickNormalsAt(h, at) + (i >> 1u)) >> ((i & 1u) * 16u)) & 0xFFFFu;
     if (packed == 0xFFFFu) return face;
     bool unsure = (packed & 1u) != 0u;
     int middle = int(packed >> 1u) % NORMAL_MIDDLES, axis = int(packed >> 1u) / NORMAL_MIDDLES;
@@ -91,7 +89,7 @@ vec3 smoothNormal(uint b, ivec3 c, int level, vec3 face, vec3 dir) {
     n = normalize(mix(face, along < 0.0 ? -n : n, float(header & 0xFFu) / 255.0));
     ivec3 above = ivec3(floor(vec3(c) + 0.5 + 0.5 * face + SMOOTH_LIFT * n));
     bool inBrick = above == clamp(above, ivec3(0), ivec3(brickLevelDim(level) - 1));
-    if (inBrick ? brickOccupied(h, b, above, level) : unsure) return face;
+    if (inBrick ? brickOccupied(h, above, level) : unsure) return face;
     float toward = -dot(n, dir);
     return toward < 0.05 ? normalize(n - dir * (0.05 - toward)) : n;
 }
@@ -105,6 +103,8 @@ float smallStep(vec3 p, float voxel) {
 ///@brief Whether a ray that left one voxel at tExit enters the next at t with no gap between
 bool touching(float tExit, float t, vec3 p, float voxel) { return abs(t - tExit) <= 100.0 * smallStep(p, voxel); }
 
+const uint NO_PALETTE = 0xFFFFFFFFu;
+
 ///@brief A voxel a ray enters; the normal is in its frame
 struct BrickHit {
     float t;
@@ -113,7 +113,6 @@ struct BrickHit {
     uint brick;
     ivec3 cell;
     uint pal;
-    uint objectId;
     int level;
     uint frame;
 };
@@ -217,20 +216,19 @@ bool brickDDAInside(BrickDDA s) {
 bool brickDDANext(GPUBrick g, uint b, inout BrickDDA s, float tMax, out BrickHit hit) {
     if (!brickDDAInside(s)) return false;
     for (int iter = 0; iter < 3 * BRICK_DIM + 1; ++iter) {
-        if (!s.consumed && brickOccupied(g, b, s.cell, s.level)) {
+        if (!s.consumed && brickOccupied(g, s.cell, s.level)) {
             if (s.t >= tMax) return false;
             hit.t = s.t;
             hit.normal = s.normal;
             hit.brick = b;
             hit.cell = s.cell;
             hit.level = s.level;
-            hit.pal = brickCellPalette(g, b, s.level, brickCellSlot(s.cell, s.level));
-            hit.objectId = BRICK_INFO(b).objectId;
-            bool opaque = (palette[hit.pal].colorRGBA8 >> 24) >= 254u;
+            hit.pal = brickBlocks(g) ? NO_PALETTE : brickCellPalette(g, b, s.level, brickCellSlot(s.cell, s.level));
+            bool opaque = hit.pal == NO_PALETTE || (palette[hit.pal] >> 24u) >= 254u;
             for (int run = 0; run < 3 * BRICK_DIM && !opaque; ++run) {
                 BrickDDA peek = s;
                 brickDDAStep(peek);
-                if (!brickDDAInside(peek) || !brickOccupied(g, b, peek.cell, s.level)) break;
+                if (!brickDDAInside(peek) || !brickOccupied(g, peek.cell, s.level)) break;
                 if (brickCellPalette(g, b, s.level, brickCellSlot(peek.cell, s.level)) != hit.pal) break;
                 s = peek;
             }
@@ -241,6 +239,14 @@ bool brickDDANext(GPUBrick g, uint b, inout BrickDDA s, float tMax, out BrickHit
         brickDDAStep(s);
         if (s.t >= tMax) return false;
         if (!brickDDAInside(s)) return false;
+    }
+    return false;
+}
+
+bool brickDDABlocked(GPUBrick g, BrickDDA s, float tMax) {
+    for (int iter = 0; iter < 3 * BRICK_DIM + 1 && s.t < tMax && brickDDAInside(s); ++iter) {
+        if (brickOccupied(g, s.cell, s.level)) return true;
+        brickDDAStep(s);
     }
     return false;
 }
@@ -342,17 +348,9 @@ bool brickTraceAfter(vec3 ro, vec3 rd, float tAfter, float tMax, int skipObjectI
     return found;
 }
 
-///@brief Extent word for a palette entry: marks static and cache-reusable surfaces
-uint brickPaletteExtent(uint pal) {
-    uint f = palette[pal].flags;
-    return ((f & PALETTE_FLAG_STATIC) != 0u ? BRICK_EXTENT_STATIC : 0u)
-         | ((f & PALETTE_FLAG_REUSE)  != 0u ? BRICK_EXTENT_REUSE  : 0u);
-}
-
-vec4 brickPaletteColor(uint pal) {
-    uint c = palette[pal].colorRGBA8;
-    vec4 rgba = vec4(float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float((c >> 24) & 0xFFu));
-    return rgba / 255.0;
+uint brickPaletteExtent(uint flags) {
+    return ((flags & PALETTE_FLAG_STATIC) != 0u ? BRICK_EXTENT_STATIC : 0u)
+         | ((flags & PALETTE_FLAG_REUSE)  != 0u ? BRICK_EXTENT_REUSE  : 0u);
 }
 
 ///@brief A voxel or coarse cell; cell -1 is none
@@ -373,28 +371,42 @@ void brickIdCell(VoxelId id, out ivec3 c, out int level) {
     c = ivec3(i % dim, (i / dim) % dim, i / (dim * dim));
 }
 
-uint brickIdPalette(VoxelId id) {
+VoxelLook lookOf(VoxelId id) {
     ivec3 c;
     int level;
     brickIdCell(id, c, level);
-    return brickCellPalette(BRICK(id.brick), id.brick, level, brickCellSlot(c, level));
+    return paletteLook(BRICK_INFO(id.brick).paletteOffset, brickCellPalette(BRICK(id.brick), id.brick, level, brickCellSlot(c, level)));
 }
 
-///@brief The voxel or coarse cell behind an id in the point-array format, in its frame
-GPURenderData brickPoint(VoxelId id) {
-    uint b = id.brick;
-    ivec3 c;
-    int level;
-    brickIdCell(id, c, level);
-    GPUBrick h = BRICK(b);
-    uint pal = brickCellPalette(h, b, level, brickCellSlot(c, level));
+GPURenderData brickCellBox(GPUBrick h, GPUBrickInfo info, ivec3 c, int level) {
     GPURenderData p;
     p.size = h.pitch * float(1 << level);
     p.position = brickMin(h) + (vec3(c) + vec3(0.5)) * p.size;
-    p.frame = BRICK_INFO(b).frame;
-    p.color = palette[pal].colorRGBA8;
-    p.materialIdx = palette[pal].renderMatIdx;
-    p.objectId = int(BRICK_INFO(b).objectId);
-    p.extent = brickPaletteExtent(pal);
+    p.frame = info.frame;
+    p.objectId = int(info.objectId);
+    p.color = 0u;
+    p.chromaticity = 0u;
+    p.extent = 0u;
+    return p;
+}
+
+GPURenderData brickBox(VoxelId id) {
+    ivec3 c;
+    int level;
+    brickIdCell(id, c, level);
+    return brickCellBox(BRICK(id.brick), BRICK_INFO(id.brick), c, level);
+}
+
+GPURenderData brickPoint(VoxelId id, out VoxelLook look) {
+    ivec3 c;
+    int level;
+    brickIdCell(id, c, level);
+    GPUBrick h = BRICK(id.brick);
+    GPUBrickInfo info = BRICK_INFO(id.brick);
+    look = paletteLook(info.paletteOffset, brickCellPalette(h, id.brick, level, brickCellSlot(c, level)));
+    GPURenderData p = brickCellBox(h, info, c, level);
+    p.color = look.color;
+    p.chromaticity = look.mat.chromaticity;
+    p.extent = brickPaletteExtent(look.flags);
     return p;
 }

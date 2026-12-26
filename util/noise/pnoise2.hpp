@@ -81,10 +81,10 @@ private:
     /// @return Dot product of gradient vector and distance vector
     /// @note Core of Perlin noise; changes affect basic noise character
     static double grad(int hash, double x, double y, double z = 0.0) {
-        int h = hash & 15;
-        double u = h < 8 ? x : y;
-        double v = h < 4 ? y : (h == 12 || h == 14 ? x : z);
-        return ((h & 1) == 0 ? u : -u) + ((h & 2) == 0 ? v : -v);
+        static constexpr int SECOND[16] = {1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 0, 2, 0, 2};
+        const int h = hash & 15;
+        const double at[3] = {x, y, z};
+        return double(1 - 2 * (h & 1)) * at[h >> 3] + double(1 - (h & 2)) * at[SECOND[h]];
     }
 
     /// @brief Gradient function for 2D only Perlin noise

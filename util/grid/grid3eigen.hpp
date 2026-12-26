@@ -230,7 +230,7 @@ private:
             readVal(in, objectId);
             const std::shared_ptr<GridObject> obj = getOrCreateObject(objectId);
             pt->object = obj.get();
-            uint8_t f;
+            uint16_t f;
             readVal(in, f);
             pt->flags.store(f, std::memory_order_relaxed);
             readVal(in, pt->size);
@@ -481,13 +481,12 @@ private:
     }
 
     bool hasLights(const std::vector<uint32_t>& places) const {
-        s_lock lock(renderMaterials_.mutex);
         const BrickObject* last = nullptr;
         for (uint32_t p : places) {
             if (brickPlaces_[p].bricks == last) continue;
             last = brickPlaces_[p].bricks;
             for (const PaletteEntry& look : last->palette)
-                if (look.renderMatIdx < renderMaterials_.materials.size() && renderMaterials_.materials[look.renderMatIdx].chromaticity != 0u) return true;
+                if (brickPlaces_[p].object->getRenderMaterial(look.renderMatIdx).chromaticity != 0u) return true;
         }
         return false;
     }
@@ -661,13 +660,6 @@ private:
             objects_.clear();
             for (const auto& pair : other.objects_) objects_[pair.first] = std::make_shared<GridObject>(*pair.second);
         }
-        {
-            s_lock lockOther(other.renderMaterials_.mutex);
-            u_lock lockThis(renderMaterials_.mutex);
-            renderMaterials_.materials = other.renderMaterials_.materials;
-            renderMaterials_.matMap = other.renderMaterials_.matMap;
-            renderMaterials_.version = other.renderMaterials_.version;
-        }
         store_.clear();
         root_ = INVALID_IDX;
         if (other.root_ != INVALID_IDX) {
@@ -693,13 +685,7 @@ private:
             objects_ = std::move(other.objects_);
             removedObjects_ = std::move(other.removedObjects_);
         }
-        {
-            u_lock lockOther(other.renderMaterials_.mutex);
-            u_lock lockThis(renderMaterials_.mutex);
-            renderMaterials_.materials = std::move(other.renderMaterials_.materials);
-            renderMaterials_.matMap = std::move(other.renderMaterials_.matMap);
-            renderMaterials_.version = other.renderMaterials_.version;
-        }
+        lodObject_ = std::exchange(other.lodObject_, std::make_shared<GridObject>(-1));
         activePhysicsNodes_ = std::move(other.activePhysicsNodes_);
         writer_ = other.writer_ = BrickWriter();
         brickWorld_ = std::exchange(other.brickWorld_, BrickWorld());
@@ -792,7 +778,8 @@ private:
         scanVoxelSizes(root_, scans);
         for (auto& kv : scans) kv.second.object->endVoxelSizeScan(kv.second.smallest);
     }
-    RenderMaterialStore renderMaterials_;
+    ///@property Has the materials of averaged voxels
+    std::shared_ptr<GridObject> lodObject_ = std::make_shared<GridObject>(-1);
 
     Skybox skybox_;
     Vec3 skylight_ = {0.1f, 0.1f, 0.1f};
@@ -1207,20 +1194,15 @@ public:
         return true;
     }
 
-    ///@brief Looks up a render material by its grid-global index
-    ///@param idx Index into the grid-wide render material store
-    ///@return The material, or a default RenderMaterial if idx is out of range
-    RenderMaterial getRenderMaterial(uint32_t idx) const {
-        return renderMaterials_.get(idx);
+    ///@brief Looks up a render material of an object by its index there, a default one if it has none
+    RenderMaterial getRenderMaterial(int objectId, uint8_t idx) const {
+        const std::shared_ptr<GridObject> obj = getObject(objectId);
+        return obj ? obj->getRenderMaterial(idx) : RenderMaterial();
     }
 
-    ///@brief Interns a render material in the grid-global store, deduplicating
-    ///@param mat The material to insert or look up
-    ///@return The grid-global index for the material
-    uint32_t getOrAddRenderMaterial(const RenderMaterial& mat) {
-        return renderMaterials_.getOrAdd(mat);
-    }
-    
+    ///@brief The index of a render material in an object's list
+    uint8_t getOrAddRenderMaterial(int objectId, const RenderMaterial& mat) { return getOrCreateObject(objectId)->getOrAddRenderMaterial(mat); }
+
     ///@brief Computes and returns the environmental cached skybox flattened array
     ///@param outW Updates variable to the width of the rendered skybox
     ///@param outH Updates variable to the height of the rendered skybox
@@ -1670,7 +1652,7 @@ private:
             avgPos += item->position() * v;
             avgColor += item->color() * v;
             
-            RenderMaterial mat = renderMaterials_.get(item->renderMatIdx);
+            const RenderMaterial mat = item->renderMaterial();
             
             avgChromaticity += mat.emittanceRGB() * v;
             avgRoughness += mat.roughness * v;
@@ -1727,7 +1709,8 @@ private:
             RenderMaterial avgMat(packRGB9E5(e), float(avgRoughness * invVol),
                             float(avgMetallic * invVol), B, C);
             
-            lod->renderMatIdx = renderMaterials_.getOrAdd(avgMat);
+            lod->object = lodObject_.get();
+            lod->setMaterial(avgMat);
             
             lod->setActive(true);
             lod->setVisible(true);
@@ -1941,7 +1924,7 @@ private:
         voxel->rgba = look.colorRGBA8;
         voxel->renderMatIdx = look.renderMatIdx;
         voxel->physMatIdx = look.physMatIdx;
-        voxel->flags.store(uint8_t(ACTIVE_BIT | VISIBLE_BIT | STATIC_BIT | (look.flags & COLOR_BITS)), std::memory_order_relaxed);
+        voxel->flags.store(uint16_t(ACTIVE_BIT | VISIBLE_BIT | STATIC_BIT | (look.flags & (COLOR_BITS | MATERIAL_BITS))), std::memory_order_relaxed);
         voxel->setSettled(true);
         return voxel;
     }
@@ -2081,7 +2064,7 @@ private:
         GridObject* object = nullptr;
         BrickObject* bricks = nullptr;
         RenderMaterial material;
-        uint32_t materialIdx = 0;
+        uint8_t materialIdx = 0;
         PhysicsMaterial_ body;
         uint16_t bodyIdx = 0;
         uint32_t brick = INVALID_IDX;
@@ -2109,35 +2092,39 @@ private:
         writer_.object = object.get();
         writer_.bricks = &bricks;
         writer_.material = material;
-        writer_.materialIdx = renderMaterials_.getOrAdd(material);
+        writer_.materialIdx = object->getOrAddRenderMaterial(material);
         writer_.body = body;
         writer_.bodyIdx = object->getOrAddPhysicsMaterial(body);
         return true;
     }
 
-    ///@brief Adds a voxel that stays put to its brick, without going through the tree
-    ///@return False if it has to go into the tree: something is in its cell, or its object has other voxels than its bricks can take
-    bool writeToBrick(const ExactPosition& pos, int objectId, float size, uint32_t rgba, const RenderMaterial& material, const PhysicsMaterial_& body, uint8_t colorBits) {
-        if (objectId < 0 || size <= 0.0f) return false;
-        std::lock_guard<std::mutex> lock(writerMutex_);
-        if (writer_.objectId != objectId && !writeTo(objectId, pos, size, material, body)) return false;
-        if (writer_.object->inUse.load(std::memory_order_relaxed) || writer_.object->keepsInTree()) return false;
+    ///@brief Points the writer at an object and looks up the palette entry of a voxel
+    ///@return BRICK_EMPTY if the object's bricks can not take it
+    uint8_t writerPalette(const ExactPosition& pos, int objectId, float size, uint32_t rgba, const RenderMaterial& material, const PhysicsMaterial_& body, uint16_t colorBits) {
+        if (writer_.objectId != objectId && !writeTo(objectId, pos, size, material, body)) return BRICK_EMPTY;
+        if (writer_.object->inUse.load(std::memory_order_relaxed) || writer_.object->keepsInTree()) return BRICK_EMPTY;
         BrickObject& obj = *writer_.bricks;
-        if (std::abs(size - obj.voxelSize) > obj.voxelSize * 0.001f) return false;
+        if (std::abs(size - obj.voxelSize) > obj.voxelSize * 0.001f) return BRICK_EMPTY;
         if (!(writer_.material == material)) {
-            writer_.materialIdx = renderMaterials_.getOrAdd(material);
+            writer_.materialIdx = writer_.object->getOrAddRenderMaterial(material);
             writer_.material = material;
         }
         if (!(writer_.body == body)) {
             writer_.bodyIdx = writer_.object->getOrAddPhysicsMaterial(body);
             writer_.body = body;
         }
-        const Vec3 local = writer_.object->toLocal(pos.exact());
-        if (!obj.originSet) obj.setOriginFrom(local, size);
-        const Eigen::Vector3i cell = obj.toLattice(local);
-        if (!limits_.contains(writer_.object->toGrid(obj.latticeCenter(cell)))) return false;
-        const uint8_t pal = obj.exactPaletteIndex(PaletteEntry{rgba, writer_.materialIdx, writer_.bodyIdx, uint16_t(PALETTE_FLAG_STATIC | colorBits)});
+        if (!obj.originSet) obj.setOriginFrom(writer_.object->toLocal(pos.exact()), size);
+        return obj.exactPaletteIndex(PaletteEntry{rgba, writer_.materialIdx, writer_.bodyIdx, uint16_t(PALETTE_FLAG_STATIC | colorBits)});
+    }
+
+    bool writeToBrick(const ExactPosition& pos, int objectId, float size, uint32_t rgba, const RenderMaterial& material, const PhysicsMaterial_& body, uint16_t colorBits) {
+        if (objectId < 0 || size <= 0.0f) return false;
+        std::lock_guard<std::mutex> lock(writerMutex_);
+        const uint8_t pal = writerPalette(pos, objectId, size, rgba, material, body, colorBits);
         if (pal == BRICK_EMPTY) return false;
+        BrickObject& obj = *writer_.bricks;
+        const Eigen::Vector3i cell = obj.toLattice(writer_.object->toLocal(pos.exact()));
+        if (!limits_.contains(writer_.object->toGrid(obj.latticeCenter(cell)))) return false;
         const BrickKey key = BrickObject::keyOf(cell);
         if (writer_.brick == INVALID_IDX || !(obj.bricks[writer_.brick].key == key)) {
             if (offloadedNodes_ > 0 && obj.indexOf(key) == INVALID_IDX) {
@@ -2165,6 +2152,141 @@ private:
             writer_.object->extent.extend(WorldBox(middle - half, middle + half));
         }
         return true;
+    }
+
+    static constexpr int BATCH_SHARDS = 128;
+
+    struct BatchTarget {
+        uint32_t object = INVALID_IDX;
+        uint8_t pal = BRICK_EMPTY;
+    };
+
+    struct BatchVoxel {
+        BrickKey key;
+        uint32_t object;
+        uint32_t index;
+        uint16_t cell;
+        uint8_t pal;
+        bool centered;
+    };
+
+    struct BatchShard {
+        std::unordered_map<uint32_t, BrickObject> fresh;
+        std::vector<std::pair<uint32_t, uint32_t>> changed;
+        std::unordered_map<uint32_t, size_t> added;
+        std::vector<std::pair<uint32_t, uint32_t>> left;
+    };
+
+    BatchTarget batchTarget(const VoxelBatch& batch, const VoxelBatch::Look& look, std::vector<BrickPlace_<T>>& objects) {
+        const VoxelMat& m = look.mat;
+        const ExactPosition& first = batch.voxels[look.first].at;
+        if (look.objectId < 0 || look.size <= 0.0f || m.bType != BodyType::STATIC || !isBlank(T{}) || !inGrid(first)) return {};
+        const uint32_t rgba = packRGBA8(Eigen::Vector4f(m.albedo.x(), m.albedo.y(), m.albedo.z(), std::clamp(1.0f - m.transmission, 0.0f, 1.0f)));
+        const uint8_t pal = writerPalette(first, look.objectId, look.size, rgba, m.renderMaterial(), PhysicsMaterial_{m.bType, m.mass}, m.colorBits());
+        if (pal == BRICK_EMPTY) return {};
+        uint32_t at = 0;
+        while (at < objects.size() && objects[at].bricks != writer_.bricks) ++at;
+        if (at == objects.size()) objects.push_back(BrickPlace_<T>{writer_.object, writer_.bricks, BRICK_NO_KEY, INVALID_IDX, INVALID_IDX});
+        return {at, pal};
+    }
+
+    void sortBatch(const VoxelBatch& batch, const std::vector<BatchTarget>& targets, const std::vector<BrickPlace_<T>>& objects, size_t from, size_t to,
+                   std::array<std::vector<BatchVoxel>, BATCH_SHARDS>& sorted, std::vector<uint32_t>& left) const {
+        constexpr int TOGETHER = 3;
+        for (size_t i = from; i < to; ++i) {
+            const VoxelBatch::Voxel& v = batch.voxels[i];
+            const BatchTarget& target = targets[v.look];
+            if (target.object == INVALID_IDX) {
+                left.push_back(uint32_t(i - from));
+                continue;
+            }
+            const BrickObject& obj = *objects[target.object].bricks;
+            const Vec3 local = objects[target.object].object->toLocal(v.at.exact());
+            const Eigen::Vector3i cell = obj.toLattice(local);
+            const Vec3 middle = obj.latticeCenter(cell);
+            if (!inGrid(v.at) || !limits_.contains(objects[target.object].object->toGrid(middle))) {
+                left.push_back(uint32_t(i - from));
+                continue;
+            }
+            const BrickKey key = BrickObject::keyOf(cell);
+            const Eigen::Vector3i in = cell - BrickObject::firstCell(key);
+            const size_t hash = BrickKeyHash()(BrickKey{key.x >> TOGETHER, key.y >> TOGETHER, key.z >> TOGETHER}) + target.object;
+            sorted[(hash * 0x9E3779B97F4A7C15ull >> 32) % BATCH_SHARDS].push_back({key, target.object, uint32_t(i - from), uint16_t(Brick::idx(in.x(), in.y(), in.z())),
+                target.pal, (local - middle).cwiseAbs().maxCoeff() <= obj.voxelSize * SAME_PLACE});
+        }
+    }
+
+    void loadForBatch(const std::vector<std::array<std::vector<BatchVoxel>, BATCH_SHARDS>>& sorted, const std::vector<BrickPlace_<T>>& objects) {
+        std::vector<std::unordered_set<BrickKey, BrickKeyHash>> seen(objects.size());
+        for (const std::array<std::vector<BatchVoxel>, BATCH_SHARDS>& part : sorted)
+            for (const std::vector<BatchVoxel>& voxels : part)
+                for (const BatchVoxel& v : voxels) {
+                    const BrickObject& obj = *objects[v.object].bricks;
+                    if (seen[v.object].insert(v.key).second && obj.indexOf(v.key) == INVALID_IDX) loadWithin(root_, boxOf(obj, v.key));
+                }
+    }
+
+    static void fillShard(const std::vector<std::array<std::vector<BatchVoxel>, BATCH_SHARDS>>& sorted, const std::vector<BrickPlace_<T>>& objects, int shard, BatchShard& out) {
+        Brick* brick = nullptr;
+        const BatchVoxel* last = nullptr;
+        size_t* added = nullptr;
+        for (uint32_t p = 0; p < sorted.size(); ++p)
+            for (const BatchVoxel& v : sorted[p][shard]) {
+                BrickObject& obj = *objects[v.object].bricks;
+                if (!last || last->object != v.object || !(last->key == v.key)) {
+                    const uint32_t known = obj.indexOf(v.key);
+                    brick = known == INVALID_IDX ? &out.fresh[v.object].brickAt(v.key) : &obj.bricks[known];
+                    if (known != INVALID_IDX) out.changed.push_back({v.object, known});
+                    added = &out.added[v.object];
+                }
+                last = &v;
+                const int x = v.cell % BRICK_DIM, y = v.cell / BRICK_DIM % BRICK_DIM, z = v.cell / (BRICK_DIM * BRICK_DIM);
+                if (!brick->get(x, y, z)) {
+                    brick->set(x, y, z, v.pal);
+                    ++*added;
+                    continue;
+                }
+                const bool hides = colorRoleOf(obj.palette[v.pal].flags) == ColorRole::BLENDED && colorRoleOf(obj.palette[brick->matAt(v.cell)].flags) != ColorRole::BLENDED;
+                if (!brick->isCompacted(v.cell)) out.left.push_back({p, v.index});
+                else if (v.centered && !hides) brick->set(x, y, z, v.pal);
+            }
+    }
+
+    size_t listShard(BatchShard& shard, const std::vector<BrickPlace_<T>>& objects, std::vector<std::vector<uint32_t>>& left) {
+        size_t all = 0;
+        for (const std::pair<uint32_t, uint32_t>& c : shard.changed) {
+            BrickObject& obj = *objects[c.first].bricks;
+            obj.noteChange(c.second);
+            if (const uint32_t place = obj.bricks[c.second].place; place != INVALID_IDX) markDirty(brickPlaces_[place]);
+            else insertBrick(*objects[c.first].object, obj, c.second);
+        }
+        for (std::pair<const uint32_t, BrickObject>& f : shard.fresh) {
+            BrickObject& obj = *objects[f.first].bricks;
+            GridObject& object = *objects[f.first].object;
+            WorldBox box;
+            for (Brick& b : f.second.bricks) {
+                const uint32_t at = obj.addBrick(b.key);
+                obj.bricks[at] = std::move(b);
+                obj.noteChange(at);
+                insertBrick(object, obj, at);
+                const BrickPlace_<T>& place = brickPlaces_[obj.bricks[at].place];
+                const WorldPoint middle = place.middle(), half = WorldPoint::Constant(int(std::ceil(place.halfWidth() * WORLD_UNITS)));
+                box.extend(WorldBox(middle - half, middle + half));
+                if (memoryLimit_ > 0) addedIn_.extend(Vec3(obj.brickMiddle(obj.bricks[at].key).template cast<float>()));
+            }
+            u_lock lock(object.objMutex);
+            object.extent.extend(box);
+        }
+        for (const std::pair<const uint32_t, size_t>& a : shard.added) {
+            BrickObject& obj = *objects[a.first].bricks;
+            obj.voxelCount += a.second;
+            obj.compacted += a.second;
+            all += a.second;
+        }
+        compactedCount_ += all;
+        size += all;
+        for (const std::pair<uint32_t, uint32_t>& l : shard.left) left[l.first].push_back(l.second);
+        return all;
     }
 
     ///@brief A brick and a little around it
@@ -2933,7 +3055,7 @@ public:
     ///       voxel needs no lookup after it is inserted to set them)
     bool insertMaterial(const T& data, const ExactPosition& pos, bool visible, Vec3 color, float size, bool active,
                         int objectId, const RenderMaterial& rmat, float transmission, BodyType bType, float mass,
-                        float stiffness = 4000.0f, float breakForce = 60.0f, float damping = 0.4f, uint8_t colorBits = 0) {
+                        float stiffness = 4000.0f, float breakForce = 60.0f, float damping = 0.4f, uint16_t colorBits = 0) {
         if (!inGrid(pos)) {
             return false;
         }
@@ -2947,7 +3069,7 @@ public:
         }
         auto obj = getOrCreateObject(objectId);
         obj->placeNear(pos);
-        uint32_t rIdx = renderMaterials_.getOrAdd(rmat);
+        const uint8_t rIdx = obj->getOrAddRenderMaterial(rmat);
         
         uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
         Eigen::Vector4f color4(color.x(), color.y(), color.z(), std::clamp(1.0f - transmission, 0.0f, 1.0f));
@@ -3255,9 +3377,8 @@ public:
             writeVec3(out, pt->position() - center);
             writeVal(out, pt->size);
             writeVec4(out, pt->color());
-            uint8_t f = pt->flags.load(std::memory_order_relaxed);
-            writeVal(out, f);
-            RenderMaterial rmat = getRenderMaterial(pt->renderMatIdx);
+            writeVal(out, pt->flags.load(std::memory_order_relaxed));
+            RenderMaterial rmat = pt->renderMaterial();
             writeVal(out, rmat);
             PhysicsMaterial_ pmat = obj->getPhysicsMaterial(pt->physMatIdx);
             writeVal(out, pmat);
@@ -3299,7 +3420,7 @@ public:
             Vec3 relPos;
             float size;
             Eigen::Vector4f color;
-            uint8_t f;
+            uint16_t f;
             RenderMaterial rmat;
             PhysicsMaterial_ pmat;
             readVec3(in, relPos);
@@ -3309,7 +3430,7 @@ public:
             readVal(in, rmat);
             readVal(in, pmat);
 
-            uint32_t rIdx = getOrAddRenderMaterial(rmat);
+            const uint8_t rIdx = obj->getOrAddRenderMaterial(rmat);
             uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
             const ExactPosition worldPos = placeAt + relPos;
 
@@ -3319,6 +3440,7 @@ public:
 
             auto pointData = std::make_shared<NodeData>(
                 T{}, obj.get(), worldPos, visible, color, size, active, rIdx, pIdx, staticb);
+            pointData->setColorBits(f & (COLOR_BITS | MATERIAL_BITS));
             if (insertRecursive(root_, pointData)) {
                 this->size++;
                 obj->noteVoxel(*pointData);
@@ -3364,6 +3486,52 @@ public:
     bool addVoxel(const ExactPosition& pos, int objectId, float voxel, const VoxelMat& m) {
         return insertMaterial(T{}, pos, true, m.albedo, voxel, true, objectId, m.renderMaterial(), m.transmission, m.bType, m.mass,
                               4000.0f, 60.0f, 0.4f, m.colorBits());
+    }
+
+    ///@brief Adds many voxels at once on all threads, as if one after another in the order of the batches.
+    ///       Leaves out those that would be hidden in another of their object
+    ///@return How many were added
+    size_t addVoxels(const std::vector<VoxelBatch>& batches) {
+        constexpr size_t PART = 1 << 15;
+        std::vector<std::pair<uint32_t, size_t>> parts;
+        std::vector<std::vector<BatchTarget>> targets(batches.size());
+        std::vector<std::vector<uint32_t>> left;
+        size_t added = 0;
+        {
+            TreeUse use(gate_);
+            std::lock_guard<std::mutex> lock(writerMutex_);
+            std::vector<BrickPlace_<T>> objects;
+            for (uint32_t b = 0; b < batches.size(); ++b) {
+                for (const VoxelBatch::Look& look : batches[b].looks) targets[b].push_back(batchTarget(batches[b], look, objects));
+                for (size_t from = 0; from < batches[b].voxels.size(); from += PART) parts.push_back({b, from});
+            }
+            left.resize(parts.size());
+            std::vector<std::array<std::vector<BatchVoxel>, BATCH_SHARDS>> sorted(parts.size());
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (size_t p = 0; p < parts.size(); ++p) {
+                const VoxelBatch& batch = batches[parts[p].first];
+                sortBatch(batch, targets[parts[p].first], objects, parts[p].second, std::min(batch.voxels.size(), parts[p].second + PART), sorted[p], left[p]);
+            }
+            if (offloadedNodes_ > 0) loadForBatch(sorted, objects);
+            std::vector<BatchShard> shards(BATCH_SHARDS);
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (int s = 0; s < BATCH_SHARDS; ++s) fillShard(sorted, objects, s, shards[s]);
+            for (BatchShard& shard : shards) added += listShard(shard, objects, left);
+        }
+        if (memoryLimit_ > 0) {
+            addedSinceRoom_ += added;
+            makeRoom();
+        }
+        for (size_t p = 0; p < parts.size(); ++p) {
+            const VoxelBatch& batch = batches[parts[p].first];
+            std::sort(left[p].begin(), left[p].end());
+            for (uint32_t i : left[p]) {
+                const VoxelBatch::Voxel& v = batch.voxels[parts[p].second + i];
+                const VoxelBatch::Look& look = batch.looks[v.look];
+                added += addVoxel(v.at, look.objectId, look.size, look.mat);
+            }
+        }
+        return added;
     }
 
     ///@brief Filled or hollow axis-aligned box from a voxel lattice.
@@ -3621,16 +3789,16 @@ public:
 
     bool updateRenderMaterial(int objectId, uint32_t index, const RenderMaterial& mat) {
         TreeUse use(gate_);
-        {
-            u_lock lock(renderMaterials_.mutex);
-            if (index >= renderMaterials_.materials.size()) return false;
-            renderMaterials_.matMap.erase(renderMaterials_.materials[index]);
-            renderMaterials_.materials[index] = mat;
-            renderMaterials_.matMap[mat] = index;
-            ++renderMaterials_.version;
-        }
         const std::shared_ptr<GridObject> obj = getObject(objectId);
-        if (root_ != INVALID_IDX && obj && !obj->extent.isEmpty()) invalidateNodeLODRecursive(root_, obj->extent);
+        if (!obj) return false;
+        {
+            u_lock lock(obj->objMutex);
+            if (index >= obj->renderMaterials.size()) return false;
+            obj->renderMatMap.erase(obj->renderMaterials[index]);
+            obj->renderMaterials[index] = mat;
+            obj->renderMatMap[mat] = uint8_t(index);
+        }
+        if (root_ != INVALID_IDX && !obj->extent.isEmpty()) invalidateNodeLODRecursive(root_, obj->extent);
         writer_ = BrickWriter();
         bricksDirty_ = true;
         return true;
@@ -3763,7 +3931,7 @@ public:
             auto obj = getOrCreateObject(objectId);
             obj->placeNear(pos);
             RenderMaterial mat(emittance, roughness, metallic, ior, absorp);
-            uint32_t rIdx = renderMaterials_.getOrAdd(mat);
+            const uint8_t rIdx = obj->getOrAddRenderMaterial(mat);
             
             PhysicsMaterial_ pmat{bType, mass};
             uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
@@ -3828,15 +3996,6 @@ public:
         writeVal(out, limits_);
 
         {
-            s_lock matLock(renderMaterials_.mutex);
-            uint32_t numRMat = renderMaterials_.materials.size();
-            writeVal(out, numRMat);
-            for (const auto& mat : renderMaterials_.materials) {
-                writeVal(out, mat);
-            }
-        }
-
-        {
             s_lock lock(objectsMutex_);
             uint32_t numObjects = objects_.size();
             writeVal(out, numObjects);
@@ -3851,6 +4010,10 @@ public:
                 writeVal(out, obj->origin);
                 writeVal(out, obj->turn.coeffs());
                 
+                const uint32_t numRMat = uint32_t(obj->renderMaterials.size());
+                writeVal(out, numRMat);
+                for (const RenderMaterial& mat : obj->renderMaterials) writeVal(out, mat);
+
                 uint32_t numPMat = obj->physicsMaterials.size();
                 writeVal(out, numPMat);
                 for (const auto& pmat : obj->physicsMaterials) {
@@ -3888,20 +4051,6 @@ public:
         readVal(in, limits_);
 
         {
-            u_lock matLock(renderMaterials_.mutex);
-            renderMaterials_.materials.clear();
-            renderMaterials_.matMap.clear();
-            uint32_t numRMat = 0;
-            readVal(in, numRMat);
-            renderMaterials_.materials.resize(numRMat);
-            for (uint32_t j = 0; j < numRMat; ++j) {
-                readVal(in, renderMaterials_.materials[j]);
-                renderMaterials_.matMap[renderMaterials_.materials[j]] = j;
-            }
-            ++renderMaterials_.version;
-        }
-
-        {
             u_lock lock(objectsMutex_);
             for (const auto& kv : objects_) removedObjects_.push_back(kv.second);
             objects_.clear();
@@ -3918,6 +4067,14 @@ public:
                 readVal(in, obj->origin);
                 readVal(in, obj->turn.coeffs());
                 
+                uint32_t numRMat = 0;
+                readVal(in, numRMat);
+                obj->renderMaterials.resize(numRMat);
+                for (uint32_t j = 0; j < numRMat; ++j) {
+                    readVal(in, obj->renderMaterials[j]);
+                    obj->renderMatMap[obj->renderMaterials[j]] = uint8_t(j);
+                }
+
                 uint32_t numPMat;
                 readVal(in, numPMat);
                 obj->physicsMaterials.resize(numPMat);
@@ -4070,6 +4227,7 @@ public:
         brickMoveVoxel(*pointData, pointData->local, false);
         
         pointData->data = newData;
+        RenderMaterial mat = pointData->renderMaterial();
         sizeRecord->placeNear(newPos);
         pointData->object = sizeRecord.get();
         pointData->setPosition(newPos);
@@ -4081,15 +4239,13 @@ public:
         if (newSize > 0) pointData->size = newSize;
         pointData->setActive(newActive);
         
-        RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
-        
         if (newEmittance >= 0) mat.chromaticity = packRGB9E5(Vec3::Constant(newEmittance));
         if (newRoughness >= 0) mat.roughness = newRoughness;
         if (newMetallic >= 0) mat.metallic = newMetallic;
         if (newTransmission >= 0) pointData->setOpacity(1.0f - newTransmission);
         if (newIor >= 0) sellmeierFromConstant(newIor, mat.sellB, mat.sellC);
         
-        pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
+        pointData->renderMatIdx = sizeRecord->getOrAddRenderMaterial(mat);
         
         bool res = insertRecursive(root_, pointData);
         
@@ -4239,9 +4395,9 @@ public:
         TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
-        RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
+        RenderMaterial mat = pointData->renderMaterial();
         mat.chromaticity = packRGB9E5(chromaticity);
-        pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
+        pointData->setMaterial(mat);
         brickRefreshVoxel(pointData);
         return true;
     }
@@ -4250,9 +4406,9 @@ public:
         TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
-        RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
+        RenderMaterial mat = pointData->renderMaterial();
         sellmeierFromConstant(ior, mat.sellB, mat.sellC);
-        pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
+        pointData->setMaterial(mat);
         brickRefreshVoxel(pointData);
         return true;
     }
@@ -4261,10 +4417,10 @@ public:
         TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
-        RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
+        RenderMaterial mat = pointData->renderMaterial();
         mat.sellB = B;
         mat.sellC = C;
-        pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
+        pointData->setMaterial(mat);
         brickRefreshVoxel(pointData);
         return true;
     }
@@ -4273,9 +4429,9 @@ public:
         TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
-        RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
+        RenderMaterial mat = pointData->renderMaterial();
         mat.roughness = roughness;
-        pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
+        pointData->setMaterial(mat);
         brickRefreshVoxel(pointData);
         return true;
     }
@@ -4284,9 +4440,9 @@ public:
         TreeUse use(gate_);
         auto pointData = find(pos, -2, tolerance);
         if (!pointData) return false;
-        RenderMaterial mat = renderMaterials_.get(pointData->renderMatIdx);
+        RenderMaterial mat = pointData->renderMaterial();
         mat.metallic = metallic;
-        pointData->renderMatIdx = renderMaterials_.getOrAdd(mat);
+        pointData->setMaterial(mat);
         brickRefreshVoxel(pointData);
         return true;
     }
@@ -4322,17 +4478,28 @@ public:
         bricksDirty_ = true;
     }
 
+    ///@brief Varies how rough, metallic and velvety an object is, as setObjectNoise does for its colors
+    ///@param range How far roughness, metallic and sheen go up and down, -1 to 1
+    ///@param size Width of the variations, 0 to follow the noise of the color
+    ///@param group Material group it applies to, -1 for all
+    void setObjectMaterialNoise(int objectId, const Vec3& range, float size = 0.0f, int group = -1) {
+        std::array<uint32_t, COLOR_GROUPS>& noise = getOrCreateObject(objectId)->materialNoise;
+        if (group < 0) noise.fill(packMaterialNoise(range, size));
+        else noise[size_t(group) % COLOR_GROUPS] = packMaterialNoise(range, size);
+        bricksDirty_ = true;
+    }
+
     void setMaterialByObjectId(int objectId, float emittance, float roughness, float metallic) {
         TreeUse use(gate_);
         getOrCreateObject(objectId);
         std::vector<std::shared_ptr<NodeData>> nodes;
         collectNodesByObjectId(objectId, nodes);
         for (auto& n : nodes) {
-            RenderMaterial mat = renderMaterials_.get(n->renderMatIdx);
+            RenderMaterial mat = n->renderMaterial();
             mat.chromaticity = packRGB9E5(Vec3::Constant(emittance));
             mat.roughness = roughness;
             mat.metallic = metallic;
-            n->renderMatIdx = renderMaterials_.getOrAdd(mat);
+            n->renderMatIdx = n->object->getOrAddRenderMaterial(mat);
             invalidateLODForPoint(n);
         }
     }
@@ -4553,7 +4720,7 @@ public:
     ///@brief Bytes of brick data last laid out for the GPU (headers, object records, palette data,
     ///       occupancy, palettes, boxes), without buffer slack or acceleration structures
     size_t brickGpuBytes() const {
-        size_t n = brickGpu_.palette.size() * sizeof(GPUPaletteEntry);
+        size_t n = brickGpu_.palette.size() * sizeof(uint32_t);
         for (const BrickRegion& r : brickGpu_.regions) n += r.fullBytes;
         return n;
     }
@@ -4568,7 +4735,6 @@ private:
     uint32_t lightsFrame_ = 0;
     uint64_t litSkyVersion_ = 0;
     uint64_t uploadedLightsVersion_ = 0;
-    uint64_t uploadedMaterialVersion_ = ~0ull;
     std::vector<uint32_t> brickLightIndices_;
     std::vector<GPULightCluster> brickLightClusters_;
     std::vector<uint32_t> brickLightClusterOf_;
@@ -4613,7 +4779,7 @@ private:
     void updateBrickRadianceVolume(const Camera& cam, const Vec3& boundsMin, const Vec3& boundsMax);
     ///@brief Gives palette entries their group's noise and marks those whose surfaces can use cached lighting
     ///@param g Flattened brick world, before upload
-    void finishPalette(BrickGPUData& g) const;
+    bool finishPalette(BrickGPUData& g);
     ///@brief Drops the temporal history if this frame is a camera cut or follows a lighting edit
     bool detectHistoryCut(const Camera& cam);
     ///@brief Places the irradiance probe grid: spread over the scene on axes where it fits,
@@ -4652,6 +4818,7 @@ private:
         obj.turned = from.turned();
         obj.smoothness = from.smoothness();
         obj.noise = from.noise;
+        obj.materialNoise = from.materialNoise;
     }
 
     ///@brief Has the bricks show every visible voxel, and moves those that stay put out of the tree

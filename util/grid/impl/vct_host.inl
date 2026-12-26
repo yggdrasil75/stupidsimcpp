@@ -119,7 +119,7 @@ void vctInit() {
     // 10 object headers, 11 frames
     vctBrickVoxLayout = makeComputeLayout(12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                           {{5, IMAGE}, {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
-                                           {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}, sizeof(VCTVoxelizePush), true, {0, 1, 2, 10});
+                                           {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}, sizeof(VCTVoxelizePush), true, {0, 1, 10});
 
     vctMipLayout = makeComputeLayout(2, IMAGE, {}, sizeof(VCTMipPush), false);
     vctMipPipe = makeComputePipeline(vctMipLayout, "./bin/vct_mip.spv");
@@ -255,7 +255,7 @@ void vctBuildVolumeBricks(const Vec3& volMin, float side, bool enabled, const Br
 
 void vctWriteBrickVoxDescriptors(uint32_t slot) {
     writeSet(vctBrickVoxLayout, frameSet(vctBrickVoxLayout), {
-        {3, brickPalette}, {4, materialBuffer},
+        {3, brickPalette},
         {7, brickParamBuffer}, {8, vctBrickListBuf[slot]}, {11, brickFrameBuffer}
     });
 }

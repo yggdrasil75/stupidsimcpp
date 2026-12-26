@@ -47,17 +47,16 @@ void main() {
     bool isPrimary = (bounce == 0 && transp == 0 && volum == 0);
     if (isPrimary) {
         if (hitResult == 1) {
-            GPURenderData hd = brickPoint(hitId);
-            GPUMaterial mData = materials[hd.materialIdx];
+            vec3 at = origin + dir * t;
+            GPUMaterial mData = surfaceMaterialAt(hitId.brick, lookOf(hitId), toLocal(BRICK_INFO(hitId.brick).frame, at), pixelWidthAt(at));
             float r, m;
-            uint sellRow;
-            unpackMaterial(mData.materialProps, r, m, sellRow);
+            unpackMaterial(mData.materialProps, r, m);
             float comp = 0.3;
             if (m > 0.0) comp += 0.2;
             if (r > 0.0 && r < 0.9) comp += 0.3;
             if (mData.chromaticity != 0u) comp += 0.2;
             p.rad.w = t;
-            p.i1.z  = hd.objectId;
+            p.i1.z  = surfaceId(int(BRICK_INFO(hitId.brick).objectId), mData);
             p.thp.w = clamp(comp, 0.2, 1.0);
         } else {
             p.rad.w = LARGE;

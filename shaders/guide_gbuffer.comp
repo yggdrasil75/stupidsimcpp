@@ -54,9 +54,10 @@ vec3 guideColour(vec3 rayDir, out bool hit, out HitData first) {
         GPURenderData hp = w.hit.pt;
         vec3 hitPos = ray.origin + ray.dir * w.hit.t;
         vec4 albedo = surfaceColor(w.hit, hitPos);
-        GPUMaterial mat = materials[hp.materialIdx];
+        GPUMaterial mat = w.hit.look.mat;
+        if (!hasPrev) first.look.mat = mat;
         bool emitter = mat.chromaticity != 0u;
-        vec3 absorb = exp(-unpackRGB9E5(mat.absorption) * max(0.0, w.hit.tExit - w.hit.t));
+        vec3 absorb = throughHit(ray, w.hit);
 
         if (hasPrev && hp.objectId == prevOid && !emitter && touching(prevExit, w.hit.t, hitPos, hp.size)) {
             trans *= absorb;
@@ -113,12 +114,16 @@ void main() {
 
     uint o = uint(coord.y * cam.width + coord.x) * uint(GUIDE_STRIDE);
     vec3 n = hitSomething ? first.normal : points;
-    if (hitSomething && float(materials[first.pt.materialIdx].materialProps & 0xFFu) < 255.0 * MIRROR_ROUGHNESS) n *= MIRROR_NORMAL;
+    float surface = -1.0;
+    if (hitSomething) {
+        if (isMetal(first.look.mat) || float(first.look.mat.materialProps & 0xFFu) < 255.0 * MIRROR_ROUGHNESS) n *= MIRROR_NORMAL;
+        surface = float(surfaceId(first.pt.objectId, first.look.mat));
+    }
     guide[o + 0u] = accum.r;
     guide[o + 1u] = accum.g;
     guide[o + 2u] = accum.b;
     guide[o + 3u] = hitSomething ? first.t : 1e30;
-    guide[o + 4u] = hitSomething ? float(first.pt.objectId) : -1.0;
+    guide[o + 4u] = surface;
     guide[o + 5u] = n.x;
     guide[o + 6u] = n.y;
     guide[o + 7u] = n.z;

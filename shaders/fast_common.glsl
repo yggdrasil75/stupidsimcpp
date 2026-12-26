@@ -13,18 +13,11 @@ const float EPS = 1e-8;
 const float LARGE = 1e30;
 #define MAX_LAYERS 64
 
-struct GPUMaterial {
-    uint chromaticity;   // RGB9E5
-    uint materialProps;  // roughness (8) | metallic (8) | ior (8) | sheen (8)
-    uint absorption;     // RGB9E5
-    uint look;
-};
-
 struct GPURenderData {
     vec3 position;
     float size;
     uint color;
-    uint materialIdx;
+    uint chromaticity;
     int objectId;
     uint extent;
     uint frame;
@@ -69,8 +62,6 @@ layout(binding = 3) uniform CameraData {
     int tileOffsetY;
     int emissiveCount;
     int targetSamples;
-    int sellWidth;
-    int sellSecondary;
     int fogVolumeCount;
     int tileW;
     int tileH;
@@ -111,7 +102,6 @@ layout(std430, binding = 5) readonly buffer LightBuffer { uint emissiveIndices[]
 
 layout(std430, binding = 4) readonly buffer SkyboxBuffer { vec4 skyPixels[]; };
 layout(binding = 6) uniform accelerationStructureEXT tlas;
-layout(std430, binding = 8) readonly buffer MaterialBuffer { GPUMaterial materials[]; };
 
 #include "noise.glsl"
 #include "brick_common.glsl"
@@ -164,7 +154,7 @@ struct HitData {
     float t;
     float tExit;
     vec3 normal;
-    uint pal;
+    VoxelLook look;
     GPURenderData pt;
 };
 
@@ -175,15 +165,15 @@ int budgetFromAlpha(float a) {
 }
 
 
-GPURenderData brickHitPoint(BrickHit h) {
+GPURenderData brickHitPoint(BrickHit h, VoxelLook v) {
     GPURenderData p;
     GPUBrick g = BRICK(h.brick);
     p.size = g.pitch * float(1 << h.level);
     p.position = brickMin(g) + (vec3(h.cell) + vec3(0.5)) * p.size;
-    p.color = palette[h.pal].colorRGBA8;
-    p.materialIdx = palette[h.pal].renderMatIdx;
-    p.objectId = int(h.objectId);
-    p.extent = brickPaletteExtent(h.pal);
+    p.color = v.color;
+    p.chromaticity = v.mat.chromaticity;
+    p.objectId = int(BRICK_INFO(h.brick).objectId);
+    p.extent = brickPaletteExtent(v.flags);
     p.frame = h.frame;
     return p;
 }
@@ -194,14 +184,21 @@ HitData hitFromBrick(BrickHit h, vec3 dir) {
     d.t = h.t;
     d.tExit = h.tExit;
     d.normal = turnToView(h.frame, smoothNormal(h.brick, h.cell, h.level, h.normal, turnToLocal(h.frame, dir)));
-    d.pal = h.pal;
-    d.pt = brickHitPoint(h);
+    uint pal = h.pal == NO_PALETTE ? brickCellPalette(BRICK(h.brick), h.brick, h.level, brickCellSlot(h.cell, h.level)) : h.pal;
+    d.look = paletteLook(BRICK_INFO(h.brick).paletteOffset, pal);
+    d.pt = brickHitPoint(h, d.look);
     return d;
 }
 
-vec4 surfaceColor(HitData hit, vec3 p) {
+vec3 throughHit(Ray ray, HitData hit) {
+    vec3 middle = toLocal(hit.pt.frame, ray.origin + ray.dir * (0.5 * (hit.t + hit.tExit)));
+    return exp(-absorptionAt(uint(hit.id), hit.look, middle) * max(0.0, hit.tExit - hit.t));
+}
+
+vec4 surfaceColor(inout HitData hit, vec3 p) {
     p = toLocal(hit.pt.frame, p);
-    vec3 color = blendedColor(uint(hit.id), hit.pal, p) * colorNoise(uint(hit.id), hit.pal, p, hit.t * pixelAngle());
+    vec3 color = surfaceColorAt(uint(hit.id), hit.look, p, hit.t * pixelAngle());
+    hit.look.mat = surfaceMaterialAt(uint(hit.id), hit.look, p, hit.t * pixelAngle());
     return vec4(srgbToLinear(color), unpackRGBA8(hit.pt.color).a);
 }
 
@@ -234,7 +231,7 @@ bool nextLayer(Ray ray, inout LayerWalk w) {
     float after = max(w.hit.t, w.hit.tExit - smallStep(exitPoint, w.hit.pt.size));
     BrickHit h;
     if (!brickTraceAfter(ray.origin, ray.dir, after, cam.maxDist, -1, h)) return false;
-    bool same = int(h.objectId) == w.hit.pt.objectId && touching(w.hit.tExit, h.t, exitPoint, w.hit.pt.size);
+    bool same = int(BRICK_INFO(h.brick).objectId) == w.hit.pt.objectId && touching(w.hit.tExit, h.t, exitPoint, w.hit.pt.size);
     if (!same && ++w.index >= w.budget) return false;
     w.hit = hitFromBrick(h, ray.dir);
     return true;

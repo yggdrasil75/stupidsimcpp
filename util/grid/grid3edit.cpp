@@ -39,7 +39,7 @@ bool Octree<T>::addVoxelAtPixel(const Camera& cam, int px, int py, int width, in
     const ExactPosition newPos = src->position() + hit.normal * src->size;
     if (find(newPos, targetObj, src->size * 0.25f)) return false;
 
-    RenderMaterial rmat = getRenderMaterial(src->renderMatIdx);
+    RenderMaterial rmat = src->renderMaterial();
     const PhysicsMaterial_ pmat = src->object->getPhysicsMaterial(src->physMatIdx);
     float transmission = 1.0f - src->color().w();
     return insertMaterial(T{}, newPos, true, color, src->size, true, targetObj, rmat, transmission, pmat.type, pmat.mass);
@@ -103,7 +103,7 @@ bool Octree<T>::filletObject(int objectId, int layers) {
     Vec3 color(0.5f, 0.5f, 0.5f);
     RenderMaterial rmat;
     PhysicsMaterial_ pmat;
-    uint8_t colorBits = 0;
+    uint16_t colorBits = 0;
     bool any = false;
     for (int pass = 0; pass < layers; ++pass) {
         std::vector<std::shared_ptr<NodeData>> nodes;
@@ -112,7 +112,7 @@ bool Octree<T>::filletObject(int objectId, int layers) {
 
         std::vector<ExactPosition> toAdd;
         float step = nodes[0]->size;
-        rmat = getRenderMaterial(nodes[0]->renderMatIdx);
+        rmat = nodes[0]->renderMaterial();
         pmat = obj->getPhysicsMaterial(nodes[0]->physMatIdx);
         color = nodes[0]->rgb();
         colorBits = nodes[0]->colorBits();
@@ -148,7 +148,7 @@ bool Octree<T>::extrudeFace(const Camera& cam, int px, int py, int width, int he
     auto& src = hit.node;
     int objectId = src->objectId();
     float step = src->size;
-    RenderMaterial rmat = getRenderMaterial(src->renderMatIdx);
+    RenderMaterial rmat = src->renderMaterial();
     PhysicsMaterial_ pmat;
     if (auto obj = getObject(objectId)) pmat = obj->getPhysicsMaterial(src->physMatIdx);
     Vec3 color = src->rgb();

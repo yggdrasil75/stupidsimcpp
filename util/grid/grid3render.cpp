@@ -16,7 +16,7 @@ static bool emissiveSlabMatches(const std::unordered_map<std::array<int64_t, 3>,
             auto it = lattice.find({base[0] + dx, base[1] + dy, base[2]});
             if (it == lattice.end() || it->second.claimedBy != INVALID_IDX) return false;
             const GPURenderData& p = pts[cand[it->second.src]];
-            if (p.materialIdx != seed.materialIdx) return false;
+            if (p.chromaticity != seed.chromaticity) return false;
             if (p.size != seed.size) return false;
             if ((p.extent & ~(EXTENT_STATIC_BIT | EXTENT_REUSE_BIT)) != EXTENT_UNIT) return false;
             if (extentIsStatic(p.extent) != extentIsStatic(seed.extent) || extentIsReusable(p.extent) != extentIsReusable(seed.extent)) return false;
@@ -32,9 +32,7 @@ static void emissiveClaimSlab(std::unordered_map<std::array<int64_t, 3>, Emissiv
             lattice[{base[0] + dx, base[1] + dy, base[2]}].claimedBy = owner;
 }
 
-template<typename MaterialT>
 static int mergeEmissiveProxies(std::vector<GPURenderData>& points,
-                                const std::vector<MaterialT>& materials,
                                 std::vector<uint32_t>& outLights) {
     outLights.clear();
 
@@ -44,8 +42,7 @@ static int mergeEmissiveProxies(std::vector<GPURenderData>& points,
     bool mixedSize = false;
     for (uint32_t i = 0; i < points.size(); ++i) {
         const GPURenderData& p = points[i];
-        if (p.materialIdx >= materials.size()) continue;
-        if (materials[p.materialIdx].chromaticity == 0u) continue;
+        if (p.chromaticity == 0u) continue;
         if ((p.extent & ~(EXTENT_STATIC_BIT | EXTENT_REUSE_BIT)) != EXTENT_UNIT) {
             outLights.push_back(i);
             continue;
@@ -523,7 +520,6 @@ frame Octree<T>::fastRenderFrameVulkan(const Camera& cam, int height, int width,
 
 ///@brief Order emissive proxy indices by radiant power so pickLight's best-first scan works
 static void sortLightsByPower(const std::vector<GPURenderData>& points,
-                              const std::vector<RenderMaterial>& materials,
                               std::vector<uint32_t>& lights) {
     struct LightRef { float power; uint32_t idx; };
     std::vector<LightRef> lightRefs;
@@ -534,7 +530,7 @@ static void sortLightsByPower(const std::vector<GPURenderData>& points,
         float s2 = p.size * p.size;
         float fxy = ext.x() * ext.y(), fyz = ext.y() * ext.z(), fxz = ext.x() * ext.z();
         float faceCells = std::max(fxy, std::max(fyz, fxz));
-        Vec3 emit = unpackRGB9E5(materials[p.materialIdx].chromaticity);
+        Vec3 emit = unpackRGB9E5(p.chromaticity);
         float cr = float(p.color & 0xFFu) / 255.0f;
         float cg = float((p.color >> 8) & 0xFFu) / 255.0f;
         float cb = float((p.color >> 16) & 0xFFu) / 255.0f;
@@ -623,8 +619,7 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& camera
         srgbToLinear(skylight_), tanHalfFov * aspect, srgbToLinear(backgroundColor_), tanHalfFov,
         lowW, lowH, maxBounces, useLod ? 1 : 0, invFogRange, frameCounter_++,
         (int)skyW, (int)skyH, 0, 0, globalIllumination ? 1 : 0,
-        0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, samplesPerPixel,
-        SELL_LUT_WAVELENGTHS, SELL_LUT_SECONDARY
+        0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, samplesPerPixel
     };
 
     const size_t pbrOutSize = size_t(lowW) * size_t(lowH) * 5 * sizeof(float);
@@ -741,25 +736,67 @@ frame Octree<T>::superBlendedRenderFrameVulkan(const Camera& cam, int height, in
 
 
 template<typename T>
-void Octree<T>::finishPalette(BrickGPUData& g) const {
+bool Octree<T>::finishPalette(BrickGPUData& g) {
+    bool changed = false;
     for (const std::pair<const int, BrickPaletteRange>& at : g.paletteRanges) {
-        const BrickObject& obj = brickWorld_.objects.at(at.first);
-        for (size_t i = 1; i < obj.palette.size(); ++i) {
-            GPUPaletteEntry& p = g.palette[at.second.at + i];
-            p = GPUPaletteEntry{obj.palette[i].colorRGBA8, obj.palette[i].renderMatIdx, 0u, obj.palette[i].flags};
-            const RenderMaterial m = renderMaterials_.get(p.renderMatIdx);
-            p.noise = obj.noise[colorGroupOf(p.flags)];
-            if ((p.noise & 0xFFFFFFu) != 0u && (p.noise >> 24) == 0u) p.noise = (p.noise & 0xFFFFFFu) | (packNoise(Vec3::Zero(), obj.voxelSize) & 0xFF000000u);
-            if (m.chromaticity != 0u && colorRoleOf(p.flags) == ColorRole::BLENDED) p.flags &= ~uint32_t(COLOR_BITS);
-            p.flags &= ~uint32_t(PALETTE_FLAG_REUSE);
-            if (!(p.flags & PALETTE_FLAG_STATIC)) continue;
-            const float alpha = float(p.colorRGBA8 >> 24) / 255.0f;
-            if (1.0f - alpha > 0.05f) continue;
-            if (m.roughness < 0.25f) continue;
-            if (m.metallic > 0.5f && m.roughness < 0.5f) continue;
-            p.flags |= PALETTE_FLAG_REUSE;
+        BrickObject& obj = brickWorld_.objects.at(at.first);
+        const std::shared_ptr<GridObject> object = getObject(at.first);
+        std::vector<GPUMaterial> all(1, gpuMaterial(RenderMaterial()));
+        if (object) {
+            s_lock lock(object->objMutex);
+            all.resize(std::max<size_t>(object->renderMaterials.size(), 1), all[0]);
+            for (size_t i = 0; i < object->renderMaterials.size(); ++i) all[i] = gpuMaterial(object->renderMaterials[i]);
         }
+        const std::vector<GPUMaterial> before = std::exchange(obj.materials, {});
+        const uint32_t finest = packNoise(Vec3::Zero(), obj.voxelSize) & 0xFF000000u;
+        std::array<float, COLOR_GROUPS> smoothest, shiniest;
+        smoothest.fill(1.0f);
+        shiniest.fill(0.0f);
+        for (size_t i = 1; i < obj.palette.size(); ++i) {
+            const uint32_t props = all[obj.palette[i].renderMatIdx].materialProps;
+            const int group = materialGroupOf(obj.palette[i].flags);
+            smoothest[group] = std::min(smoothest[group], float(props & 0xFFu) / 255.0f);
+            shiniest[group] = std::max(shiniest[group], float((props >> 8) & 0xFFu) / 255.0f);
+        }
+        for (int group = 0; group < COLOR_GROUPS; ++group) {
+            const uint32_t color = obj.noise[group], material = obj.materialNoise[group];
+            g.palette[at.second.noiseAt(group)] = color >> 24 ? color : color | finest;
+            g.palette[at.second.noiseAt(COLOR_GROUPS + group)] = material;
+        }
+        obj.materialOf.assign(obj.palette.size(), 0u);
+        for (size_t i = 1; i < obj.palette.size(); ++i) {
+            const PaletteEntry& p = obj.palette[i];
+            const GPUMaterial m = all[p.renderMatIdx];
+            uint32_t flags = p.flags & ~uint32_t(PALETTE_FLAG_REUSE);
+            if (m.chromaticity != 0u) flags &= ~uint32_t(COLOR_BITS | MATERIAL_BITS);
+            const int group = materialGroupOf(flags);
+            const uint32_t noise = obj.materialNoise[group];
+            const bool blends = materialRoleOf(flags) == ColorRole::BLENDED;
+            const float rough = (blends ? smoothest[group] : float(m.materialProps & 0xFFu) / 255.0f) - std::abs(float(int8_t(noise))) / 127.0f;
+            const float metal = (blends ? shiniest[group] : float((m.materialProps >> 8) & 0xFFu) / 255.0f) + std::abs(float(int8_t(noise >> 8))) / 127.0f;
+            if ((flags & PALETTE_FLAG_STATIC) && (p.colorRGBA8 >> 24) >= 243u && rough >= 0.246f && (metal <= 0.5f || rough >= 0.497f)) flags |= PALETTE_FLAG_REUSE;
+            if (m.chromaticity != 0u) flags |= PALETTE_FLAG_GLOWS;
+            if ((obj.noise[colorGroupOf(flags)] & 0xFFFFFFu) != 0u) flags |= PALETTE_FLAG_NOISE;
+            if ((noise & 0xFFFFFFu) != 0u) flags |= PALETTE_FLAG_MATERIAL_NOISE;
+            size_t k = 0;
+            while (k < obj.materials.size() && std::memcmp(&obj.materials[k], &m, sizeof(m)) != 0) ++k;
+            if (k == obj.materials.size()) {
+                obj.materials.push_back(m);
+                std::memcpy(&g.palette[at.second.materialAt(uint32_t(k))], &m, sizeof(m));
+            }
+            obj.materialOf[i] = uint8_t(k);
+            g.palette[at.second.colorAt(i)] = p.colorRGBA8;
+            g.palette[at.second.colorAt(i) + 1] = flags | uint32_t(k) << 24;
+        }
+        bool follows;
+        const uint32_t cloudy = brickBlendedGroups(obj, follows)[int(BlendKind::ABSORPTION)];
+        for (size_t i = 1; i < obj.palette.size(); ++i) {
+            uint32_t& flags = g.palette[at.second.colorAt(i) + 1];
+            if (materialRoleOf(flags) != ColorRole::FIXED && ((cloudy >> materialGroupOf(flags)) & 1u)) flags |= PALETTE_FLAG_CLOUDY;
+        }
+        changed = changed || before.size() != obj.materials.size() || std::memcmp(before.data(), obj.materials.data(), before.size() * sizeof(GPUMaterial)) != 0;
     }
+    return changed;
 }
 
 template<typename T>
@@ -768,7 +805,7 @@ void Octree<T>::rebuildBricks() {
     TreeUse use(gate_);
     buildBrickWorld();
     brickGpu_ = brickFlatten(brickWorld_);
-    finishPalette(brickGpu_);
+    if (finishPalette(brickGpu_)) vkCtx.lightingFrame = frameCounter_ + 1;
     vkCtx.init();
     for (const auto& [place, parts] : storedRegions_)
         for (uint32_t r : regionsOf(parts)) ++brickGpu_.regions[r].away;
@@ -806,10 +843,10 @@ static bool canEmit(const BrickObject& obj, const std::vector<RenderMaterial>& m
 }
 
 ///@brief A light proxy's emitted radiance times its largest face area, per colour channel
-static Vec3 lightProxyIntensity(const GPURenderData& p, const std::vector<RenderMaterial>& materials) {
+static Vec3 lightProxyIntensity(const GPURenderData& p) {
     const Vec3 ext = unpackExtent(p.extent);
     const float faceCells = std::max(ext.x() * ext.y(), std::max(ext.y() * ext.z(), ext.x() * ext.z()));
-    const Vec3 emit = unpackRGB9E5(materials[p.materialIdx].chromaticity);
+    const Vec3 emit = unpackRGB9E5(p.chromaticity);
     const Vec3 colour(float(p.color & 0xFFu) / 255.0f, float((p.color >> 8) & 0xFFu) / 255.0f,
                       float((p.color >> 16) & 0xFFu) / 255.0f);
     return emit.cwiseProduct(colour) * (p.size * p.size * faceCells);
@@ -844,7 +881,7 @@ static bool strongerLightEntry(const std::pair<float, uint32_t>& p, const std::p
 ///@param lights Proxy indices, brightest first; reordered by cluster
 ///@param clusters Output clusters (reach left at 0)
 ///@param clusterOf Output cluster of every proxy
-static void clusterLights(const BrickGPUData& g, const std::vector<GPURenderData>& points, const std::vector<RenderMaterial>& materials,
+static void clusterLights(const BrickGPUData& g, const std::vector<GPURenderData>& points,
                           std::vector<uint32_t>& lights, std::vector<GPULightCluster>& clusters,
                           std::vector<uint32_t>& clusterOf) {
     clusters.clear();
@@ -878,7 +915,7 @@ static void clusterLights(const BrickGPUData& g, const std::vector<GPURenderData
                 claimed[m] = 1;
                 ordered.push_back(lights[m]);
                 clusterOf[lights[m]] = uint32_t(clusters.size());
-                const Vec3 I = lightProxyIntensity(points[lights[m]], materials);
+                const Vec3 I = lightProxyIntensity(points[lights[m]]);
                 c.intensity += I;
                 const float w = std::max(1e-6f, I.dot(LUMA));
                 weighted += lightProxyCentre(g, points[lights[m]]) * w;
@@ -1000,7 +1037,7 @@ static void collectLightVoxels(const BrickObject& obj, const std::vector<RenderM
                 if (p.renderMatIdx >= materials.size() || materials[p.renderMatIdx].chromaticity == 0u) continue;
                 const Eigen::Vector3i cell(b.key.x * BRICK_DIM + i % BRICK_DIM, b.key.y * BRICK_DIM + (i / BRICK_DIM) % BRICK_DIM,
                                            b.key.z * BRICK_DIM + i / (BRICK_DIM * BRICK_DIM));
-                GPURenderData& light = out.emplace_back(GPURenderData{(obj.middleOf(cell, 1) - from).cast<float>(), obj.voxelSize, p.colorRGBA8, p.renderMatIdx, obj.objectId, EXTENT_UNIT});
+                GPURenderData& light = out.emplace_back(GPURenderData{(obj.middleOf(cell, 1) - from).cast<float>(), obj.voxelSize, p.colorRGBA8, materials[p.renderMatIdx].chromaticity, obj.objectId, EXTENT_UNIT});
                 light.frame = frame;
             }
 }
@@ -1016,11 +1053,6 @@ static bool samePlaces(const std::vector<GPURenderData>& now, const std::vector<
 
 template<typename T>
 void Octree<T>::rebuildBrickLights() {
-    std::vector<RenderMaterial> materials;
-    {
-        s_lock matLock(renderMaterials_.mutex);
-        materials = renderMaterials_.materials;
-    }
     const std::vector<GPURenderData> before = std::exchange(brickLightPoints_, {});
     const Vec3 shift = (viewCell_ - lightCell_).template cast<float>() * float(WORLD_CELL);
     brickLightIndices_.clear();
@@ -1029,6 +1061,11 @@ void Octree<T>::rebuildBrickLights() {
     for (uint32_t r = 0; r < brickGpu_.regions.size(); ++r) regionOf.emplace(brickGpu_.regions[r].owner, r);
     std::map<int, std::vector<GPURenderData>> byOwner;
     for (const std::pair<const int, BrickObject>& o : brickWorld_.objects) {
+        const std::shared_ptr<GridObject> object = getObject(o.first);
+        if (!object) continue;
+        s_lock lock(object->objMutex);
+        const std::vector<RenderMaterial> materials = object->renderMaterials;
+        lock.unlock();
         if (!canEmit(o.second, materials)) continue;
         const bool turned = o.second.turned;
         const uint32_t frame = turned ? regionOf.at(o.first) : brickGpu_.lightFrame;
@@ -1038,7 +1075,7 @@ void Octree<T>::rebuildBrickLights() {
 
     for (std::pair<const int, std::vector<GPURenderData>>& o : byOwner) {
         std::vector<uint32_t> lights;
-        mergeEmissiveProxies(o.second, materials, lights);
+        mergeEmissiveProxies(o.second, lights);
         for (uint32_t i : lights) brickLightIndices_.push_back(i + uint32_t(brickLightPoints_.size()));
         brickLightPoints_.insert(brickLightPoints_.end(), o.second.begin(), o.second.end());
     }
@@ -1049,13 +1086,8 @@ void Octree<T>::rebuildBrickLights() {
 
 template<typename T>
 void Octree<T>::arrangeBrickLights() {
-    std::vector<RenderMaterial> materials;
-    {
-        s_lock matLock(renderMaterials_.mutex);
-        materials = renderMaterials_.materials;
-    }
-    sortLightsByPower(brickLightPoints_, materials, brickLightIndices_);
-    clusterLights(brickGpu_, brickLightPoints_, materials, brickLightIndices_, brickLightClusters_, brickLightClusterOf_);
+    sortLightsByPower(brickLightPoints_, brickLightIndices_);
+    clusterLights(brickGpu_, brickLightPoints_, brickLightIndices_, brickLightClusters_, brickLightClusterOf_);
     ++lightsVersion_;
 }
 
@@ -1111,16 +1143,15 @@ void Octree<T>::refreshFrames() {
 
 template<typename T>
 void Octree<T>::uploadBrickChanges() {
-    std::vector<RenderMaterial> materials;
     bool lights = false, colors = false;
     const size_t regions = brickGpu_.regions.size();
     for (std::pair<const int, BrickObject>& o : brickWorld_.objects) {
         if (o.second.changed.empty()) continue;
-        if (materials.empty()) {
-            s_lock matLock(renderMaterials_.mutex);
-            materials = renderMaterials_.materials;
+        const std::shared_ptr<GridObject> object = getObject(o.first);
+        if (object && !lights) {
+            s_lock lock(object->objMutex);
+            lights = canEmit(o.second, object->renderMaterials);
         }
-        lights = lights || canEmit(o.second, materials);
         const std::unordered_map<int, BrickPaletteRange>::const_iterator range = brickGpu_.paletteRanges.find(o.first);
         if (range == brickGpu_.paletteRanges.end()) brickPlacePalette(brickGpu_, o.second, true);
         else if (o.second.palette.size() > range->second.room) bricksDirty_ = true;
@@ -1152,7 +1183,7 @@ void Octree<T>::uploadBrickChanges() {
         }
     }
     if (colors) {
-        finishPalette(brickGpu_);
+        if (finishPalette(brickGpu_)) vkCtx.lightingFrame = frameCounter_ + 1;
         vkCtx.uploadBrickPalette(brickGpu_);
     }
     for (uint32_t r : stale)
@@ -1198,20 +1229,6 @@ bool Octree<T>::prepareWavefrontScene(Vec3& boundsMin, Vec3& boundsMax, int& emi
     TreeUse use(gate_);
     ensureBricksUploaded(boundsMin, boundsMax);
     const bool sceneChanged = brickUploadWasFull_ || !brickChanges_.empty();
-
-    // Materials and lights are uploaded only when their version moved (or the buffer is new);
-    // copying and hashing them every frame cost ~10 ms of CPU per frame on a big scene
-    const std::vector<GPUMaterial>* gpuMaterials = nullptr;
-    const std::vector<float>* sellLUT = nullptr;
-    size_t sellRows = 0;
-    uint64_t materialVersion = 0;
-    renderMaterials_.retrieveGPUMaterials(buildGPUMaterialCache, gpuMaterials, sellLUT, sellRows, materialVersion);
-    if (materialVersion != uploadedMaterialVersion_ || !vkCtx.materialBuffer || !vkCtx.sellmeierBuffer) {
-        vkCtx.updateMaterialBuffer(*gpuMaterials);
-        vkCtx.updateSellmeierBuffer(*sellLUT, SELL_LUT_WAVELENGTHS, sellRows);
-        uploadedMaterialVersion_ = materialVersion;
-        vkCtx.lightingFrame = frameCounter_ + 1;
-    }
 
     // the shaders index these buffers unconditionally, so keep one dummy entry when empty
     emissiveCount = (int)brickLightIndices_.size();

@@ -61,7 +61,8 @@ void main() {
 
     remainingMaxDist -= t;
 
-    GPURenderData hitData = brickPoint(hitId);
+    VoxelLook look;
+    GPURenderData hitData = brickPoint(hitId, look);
     vec3 invD = safe_invDir(dir);
     float tExit;
     vec3 normal;
@@ -78,11 +79,14 @@ void main() {
         vec3 exitPoint = hitPoint;
         vec3 exitNormal = normal;
         float walked = 0.0;
+        bool cloudy = (look.flags & PALETTE_FLAG_CLOUDY) != 0u;
+        vec3 depth = vec3(0.0);
         if (entering == 1) {
             float tIn2, tOut2;
             vec3 n2, p2;
             rayCubeIntersect(hitPoint + dir * smallStep(hitPoint, hitData.size), dir, invD, hitData, tIn2, n2, p2, tOut2);
             walked += tIn2;
+            if (cloudy) depth += cloudyDepth(cur, exitPoint, p2);
             exitPoint = p2;
             exitNormal = n2;
         }
@@ -93,22 +97,26 @@ void main() {
             uint nb = cur.brick;
             GPUBrick solid = BRICK(nb);
             if (brickSolidPalette(solid) != 0u) {
+                vec3 from = exitPoint;
                 walked += crossUniformBrick(solid, nb, dir, exitPoint, exitNormal, cur);
+                if (cloudy) depth += cloudyDepth(cur, from, exitPoint);
                 continue;
             }
             float tIn2, tOut2;
             vec3 n2, p2;
-            GPURenderData voxel = brickPoint(cur);
+            GPURenderData voxel = brickBox(cur);
             rayCubeIntersect(exitPoint + dir * smallStep(exitPoint, voxel.size), dir, invD, voxel, tIn2, n2, p2, tOut2);
             walked += tIn2;
+            if (cloudy) depth += cloudyDepth(cur, exitPoint, p2);
             exitPoint = p2;
             exitNormal = n2;
         }
-        mediumPal = int(brickIdPalette(cur));
-        mediumSegment(mediumPal, walked, throughput, radiance);
+        hitData = brickPoint(cur, look);
+        mediumPal = mediumOf(look);
+        if (cloudy) throughput *= exp(-depth);
+        else mediumSegment(mediumPal, walked, throughput, radiance);
         remainingMaxDist -= walked;
         hitId = cur;
-        hitData = brickPoint(cur);
         hitPoint = exitPoint;
         normal = exitNormal;
         entering = 0;
@@ -116,13 +124,10 @@ void main() {
     }
 
     float gap = smallStep(hitPoint, hitData.size);
-    uint surfacePal = brickIdPalette(hitId);
     vec3 localPoint = toLocal(hitData.frame, hitPoint);
-    vec3 surfaceColor = blendedColor(hitId.brick, surfacePal, localPoint);
-    if (bounce == 0 && transp == 0) {
-        float pixel = 2.0 * cam.tanfovy / float(max(cam.guideHeight, cam.height)) * distance(hitPoint, cam.origin);
-        surfaceColor *= colorNoise(hitId.brick, surfacePal, localPoint, pixel);
-    }
+    float pixel = bounce == 0 && transp == 0 ? pixelWidthAt(hitPoint) : NO_DETAIL;
+    vec3 surfaceColor = surfaceColorAt(hitId.brick, look, localPoint, pixel);
+    GPUMaterial surfaceMat = surfaceMaterialAt(hitId.brick, look, localPoint, pixel);
     vec4 albedo = vec4(srgbToLinear(surfaceColor), unpackRGBA8(hitData.color).a);
     if (entering == 1 && BRICK_INFO(hitId.brick).detailOffset != BRICK_NO_DETAIL) {
         ivec3 cell;
@@ -137,16 +142,14 @@ void main() {
     bool continuePath = true;
 
     {
-        GPUMaterial surfaceMat = materials[hitData.materialIdx];
         float opacity = albedo.a;
         float transmission = 1.0 - opacity;
         float roughness, metallic;
-        uint sellRow;
-        unpackMaterial(surfaceMat.materialProps, roughness, metallic, sellRow);
+        unpackMaterial(surfaceMat.materialProps, roughness, metallic);
 
         int hero = GET_HERO(p.i1.w);
-        float lambda = heroLambda(hero == 0 ? 2 : hero);
-        float ior = sampleIor(sellRow, lambda);
+        vec3 iors = refractionAt(hitId.brick, look, localPoint);
+        float ior = heroIor(iors, hero);
         vec3 emittanceRGB = unpackRGB9E5(surfaceMat.chromaticity);
         bool isEmissive = surfaceMat.chromaticity != 0u;
 
@@ -256,7 +259,7 @@ void main() {
             }
         }
 
-        vec3 through = translucentColor(surfaceMat.look, albedo.rgb) * opacity * (1.0 - metallic);
+        vec3 through = translucentColor(surfaceMat.materialProps, albedo.rgb) * opacity * (1.0 - metallic);
         float pBack = dot(through, vec3(0.2126, 0.7152, 0.0722));
         if (pBack > 0.0) pBack /= pBack + dot(albedo.rgb, vec3(0.2126, 0.7152, 0.0722));
         float pfront = pdiff * (1.0 - pBack);
@@ -402,7 +405,6 @@ void main() {
             if (res.W > 0.0 && res.targetPdf > 0.0 && res.lightIdx < uint(points.length())) {
                 uint emissivePtIdx = res.lightIdx;
                 GPURenderData lightPt = points[emissivePtIdx];
-                GPUMaterial lightMat = materials[lightPt.materialIdx];
 
                 vec3 lightPos, lightNrm;
                 float area;
@@ -419,7 +421,7 @@ void main() {
 
                 if (NdotL > 0.0 && cosAtLight > 0.0 && shadowMaxDist > 0.0) {
                     vec4 lightAlbedo = unpackAlbedo(lightPt.color);
-                    vec3 lightEmission = lightAlbedo.rgb * unpackRGB9E5(lightMat.chromaticity);
+                    vec3 lightEmission = lightAlbedo.rgb * unpackRGB9E5(lightPt.chromaticity);
                     vec3 H_nee = normalize(V + L);
                     float NdotH_nee = max(0.0, dot(offsetNorm, H_nee));
                     float VdotH_nee = max(0.0, dot(V, H_nee));
@@ -573,11 +575,8 @@ void main() {
                 p.i1.w = SET_HERO(p.i1.w, curHero);
             }
             
-            {
-                float lh = heroLambda(curHero);
-                float iorH = sampleIor(sellRow, lh);
-                eta = (entering == 1) ? (1.0 / iorH) : iorH;
-            }
+            float iorH = heroIor(iors, curHero);
+            eta = (entering == 1) ? (1.0 / iorH) : iorH;
 
             float NDotH = dot(offsetNorm, H);
             float sinThetaT2 = eta * eta * (1.0 - VdotH * VdotH);
@@ -603,7 +602,7 @@ void main() {
                     }
                     if (entering == 1) {
                         mediumObjId = hitData.objectId;
-                        mediumPal = int(brickIdPalette(hitId));
+                        mediumPal = mediumOf(look);
                     } else {
                         mediumObjId = -1;
                         mediumPal = -1;

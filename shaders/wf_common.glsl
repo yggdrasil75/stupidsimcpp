@@ -11,19 +11,12 @@ const int MEDIUM_WALK_MAX = 256;
 #define DDGI_RAYS 1024
 const float DDGI_HYSTERESIS = 0.80;
 
-struct GPUMaterial {
-    uint chromaticity;
-    uint materialProps;
-    uint absorption;
-    uint look;
-};
-
 ///@brief A voxel or light box, in its frame
 struct GPURenderData {
     vec3 position;
     float size;
     uint color;
-    uint materialIdx;
+    uint chromaticity;
     int  objectId;
     uint extent;
     uint frame;
@@ -137,8 +130,6 @@ layout(binding = 0) uniform CameraData {
     int tileOffsetY;
     int emissiveCount;
     int targetSamples;
-    int sellWidth;
-    int sellSecondary;
     int fogVolumeCount;
     int tileW;
     int tileH;
@@ -182,7 +173,6 @@ layout(binding = 0) uniform CameraData {
 bool adaptiveEnabled() { return cam.dispatchSamples >= cam.targetSamples; }
 
 layout(std430, binding = 1) readonly buffer PointBuffer { GPURenderData points[]; };
-layout(std430, binding = 2) readonly buffer MaterialBuffer { GPUMaterial materials[]; };
 layout(std430, binding = 3) readonly buffer SkyboxBuffer { vec4 skyPixels[]; };
 layout(std430, binding = 4) readonly buffer LightBuffer { uint emissiveIndices[]; };
 
@@ -215,7 +205,6 @@ layout(std430, binding = 11) buffer ShadeQ { uint shadeQueue[]; };
 layout(std430, binding = 12) buffer ShadowQ { ShadowRay shadowQueue[]; };
 layout(std430, binding = 13) buffer CounterBuf{ Counters ctr; };
 layout(std430, binding = 14) buffer PathHitBuffer { PathHit pathsHit[]; };
-layout(std430, binding = 15) readonly buffer SellmeierBuffer { float sellmeierLUT[]; };
 
 layout(std430, binding = 30) readonly buffer GuideBuffer { float guide[]; };
 const int GUIDE_STRIDE = 9;
@@ -395,50 +384,23 @@ vec3 unpackRGB9E5(uint c) {
     return vec3(r, g, b);
 }
 
-const float SELL_LMIN = 0.380; // um
-const float SELL_LMAX = 0.720; // um
-const float HERO_LAMBDA_R = 0.610;
-const float HERO_LAMBDA_G = 0.550;
-const float HERO_LAMBDA_B = 0.465;
 
-float lambdaToU(float lambdaUm) {
-    return clamp((lambdaUm - SELL_LMIN) / (SELL_LMAX - SELL_LMIN), 0.0, 1.0);
-}
-
-float sampleIor(uint row, float lambdaUm) {
-    int w = cam.sellWidth;
-    if (w <= 0) return 1.45;
-    float u = lambdaToU(lambdaUm) * float(w - 1);
-    int i0 = int(floor(u));
-    int i1 = min(i0 + 1, w - 1);
-    float f = u - float(i0);
-    uint base = row * uint(w);
-    float a = sellmeierLUT[base + uint(i0)];
-    float b = sellmeierLUT[base + uint(i1)];
-    return mix(a, b, f);
-}
-
-void unpackMaterial(uint m, out float roughness, out float metallic, out uint sellRow) {
+void unpackMaterial(uint m, out float roughness, out float metallic) {
     roughness = float(m & 0xFF) / 255.0;
     metallic  = float((m >> 8) & 0xFF) / 255.0;
-    sellRow   = ((m >> 16) & 0xFFu) * uint(cam.sellSecondary);
 }
 
-vec3 translucentColor(uint look, vec3 albedo) {
-    float strength = float(look & 0xFFu) / 255.0;
+vec3 translucentColor(uint props, vec3 albedo) {
+    float strength = float(props >> 24u) / 255.0;
     if (strength == 0.0) return vec3(0.0);
     return strength * min(albedo * sqrt(albedo / max(1e-4, max(albedo.r, max(albedo.g, albedo.b)))), vec3(1.0) - albedo);
 }
 
 vec3 sheenAt(uint props, vec3 albedo, float VdotH) {
-    return albedo * (float(props >> 24) / 255.0 * pow(1.0 - min(1.0, VdotH), 5.0) / max(1e-4, max(albedo.r, max(albedo.g, albedo.b))));
+    return albedo * (float((props >> 16) & 0xFFu) / 255.0 * pow(1.0 - min(1.0, VdotH), 5.0) / max(1e-4, max(albedo.r, max(albedo.g, albedo.b))));
 }
 
-float heroLambda(int hero) {
-    if (hero == 1) return HERO_LAMBDA_R;
-    if (hero == 3) return HERO_LAMBDA_B;
-    return HERO_LAMBDA_G;
-}
+float heroIor(vec3 iors, int hero) { return hero == 1 ? iors.r : hero == 3 ? iors.b : iors.g; }
 
 vec3 heroMask(int hero) {
     if (hero == 1) return vec3(1.0, 0.0, 0.0);
@@ -1075,8 +1037,7 @@ float reservoirTargetAt(SurfCtx s, uint lightIdx) {
     if (s.valid == 0.0) return 0.0;
     if (lightIdx >= uint(points.length())) return 0.0;
     GPURenderData lp = points[lightIdx];
-    GPUMaterial  lm  = materials[lp.materialIdx];
-    if (lm.chromaticity == 0u) return 0.0;
+    if (lp.chromaticity == 0u) return 0.0;
 
     vec3 lnrm, lpos;
     float area;
@@ -1095,7 +1056,7 @@ float reservoirTargetAt(SurfCtx s, uint lightIdx) {
     if (G <= 0.0) return 0.0;
 
     vec4 la = unpackAlbedo(lp.color);
-    vec3 Le = la.rgb * unpackRGB9E5(lm.chromaticity);
+    vec3 Le = la.rgb * unpackRGB9E5(lp.chromaticity);
 
     float NdotV = max(1e-4, dot(s.n, s.V));
     vec3 H = normalize(s.V + L);
@@ -1299,9 +1260,10 @@ bool rayCubeIntersect(vec3 origin, vec3 dir, vec3 invD, GPURenderData pt,
     return true;
 }
 
-vec4 averageColor(VoxelId id, vec3 p) {
-    uint pal = brickIdPalette(id);
-    return vec4(srgbToLinear(blendedColor(id.brick, pal, toLocal(BRICK_INFO(id.brick).frame, p))), unpackRGBA8(palette[pal].colorRGBA8).a);
+float pixelWidthAt(vec3 p) { return 2.0 * cam.tanfovy / float(max(cam.guideHeight, cam.height)) * distance(p, cam.origin); }
+
+vec4 averageColor(uint b, VoxelLook v, vec3 p) {
+    return vec4(srgbToLinear(surfaceColorAt(b, v, toLocal(BRICK_INFO(b).frame, p), NO_DETAIL)), opacityOf(v.color));
 }
 
 int voxelTraverse(vec3 ro, vec3 rd, vec3 invD, float maxDist,
@@ -1317,18 +1279,24 @@ int voxelTraverse(vec3 ro, vec3 rd, vec3 invD, float maxDist,
     return 0;
 }
 
-///@param pal Palette entry of the medium, -1 for none
-void mediumSegment(int pal, float dist, inout vec3 throughput, inout vec3 radiance) {
-    if (pal < 0 || dist <= 0.0) return;
-    GPUMaterial mData = materials[palette[pal].renderMatIdx];
-    vec3 sigmaA = unpackRGB9E5(mData.absorption);
+int mediumOf(VoxelLook v) { return int((v.at << 6u) | ((v.pal - v.at) >> 1u)); }
+
+void mediumSegment(int medium, float dist, inout vec3 throughput, inout vec3 radiance) {
+    if (medium < 0 || dist <= 0.0) return;
+    uint at = (uint(medium) >> 8u) << 2u;
+    VoxelLook v = paletteLook(at, at + 2u * (uint(medium) & 0xFFu));
+    vec3 sigmaA = unpackRGB9E5(v.mat.absorption);
     vec3 segTrans = exp(-sigmaA * dist);
-    if (mData.chromaticity != 0u) {
-        vec3 emission = unpackAlbedo(palette[pal].colorRGBA8).rgb * unpackRGB9E5(mData.chromaticity);
+    if (v.mat.chromaticity != 0u) {
+        vec3 emission = unpackAlbedo(v.color).rgb * unpackRGB9E5(v.mat.chromaticity);
         vec3 pathLen = mix(vec3(dist), (vec3(1.0) - segTrans) / max(sigmaA, vec3(1e-5)), greaterThan(sigmaA, vec3(1e-5)));
         radiance += throughput * emission * pathLen;
     }
     throughput *= segTrans;
+}
+
+vec3 cloudyDepth(VoxelId id, vec3 from, vec3 to) {
+    return absorptionAt(id.brick, lookOf(id), toLocal(BRICK_INFO(id.brick).frame, 0.5 * (from + to))) * distance(from, to);
 }
 
 ///@param voxel Size of the voxels across the face
@@ -1344,7 +1312,7 @@ VoxelId getMediumVoxelAt(vec3 hitPoint, vec3 normal, float voxel, int targetObje
         if (brickFarLevel(g) != 0u || int(BRICK_INFO(b).objectId) != targetObjectId) continue;
         ivec3 c = ivec3(floor((rayQueryGetIntersectionObjectRayOriginEXT(rq, false) - brickMin(g)) / g.pitch));
         if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(BRICK_DIM)))) continue;
-        if (!brickOccupied(g, b, c, 0)) continue;
+        if (!brickOccupied(g, c, 0)) continue;
         VoxelId id = brickVoxelId(b, c, 0);
         if (id != ignored) return id;
     }
@@ -1360,7 +1328,7 @@ VoxelId nextMediumVoxel(vec3 exitPoint, vec3 normal, int objId, VoxelId cur) {
     uint frame = BRICK_INFO(b).frame;
     ivec3 c = ivec3(floor((toLocal(frame, exitPoint) + turnToLocal(frame, normal) * (0.5 * g.pitch) - brickMin(g)) / g.pitch));
     if (all(greaterThanEqual(c, ivec3(0))) && all(lessThan(c, ivec3(BRICK_DIM))))
-        return brickOccupied(g, b, c, 0) ? brickVoxelId(b, c, 0) : VoxelId(0u, -1);
+        return brickOccupied(g, c, 0) ? brickVoxelId(b, c, 0) : VoxelId(0u, -1);
     return getMediumVoxelAt(exitPoint, normal, g.pitch, objId, cur);
 }
 
@@ -1418,19 +1386,28 @@ vec3 shadowTransmit(vec3 ro, vec3 rd, float maxDist, int lightPtIdx) {
         if (lightObjId != -1 && int(BRICK_INFO(b).objectId) == lightObjId) continue;
         // a solid occupied box of one stuff: one step for the whole box
         uint solid = brickSolidPalette(g);
+        BrickDDA dda;
+        if (brickBlocks(g)) {
+            if (solid == 0u) {
+                brickDDAStart(g, r.ro, r.rd, r.invD, max(tIn, 0.0), dda);
+                if (!brickDDABlocked(g, dda, min(tOut, tBest))) continue;
+            }
+            blocked = true;
+            rayQueryTerminateEXT(rq);
+            break;
+        }
         if (solid != 0u) {
-            uint up = BRICK_INFO(b).paletteOffset + solid - 1u;
-            GPUMaterial uMat = materials[palette[up].renderMatIdx];
-            if (uMat.chromaticity != 0u) continue;
-            if (1.0 - brickPaletteColor(up).a > 0.01) {
-                transmittance *= exp(-unpackRGB9E5(uMat.absorption) * max(0.0, min(min(tOut, tBest), maxDist) - max(tIn, 0.0)));
+            uint at = BRICK_INFO(b).paletteOffset, up = at + 2u * (solid - 1u);
+            if ((palette[up + 1u] & PALETTE_FLAG_GLOWS) != 0u) continue;
+            if (1.0 - opacityOf(palette[up]) > 0.01) {
+                float from = max(tIn, 0.0), to = min(min(tOut, tBest), maxDist);
+                transmittance *= exp(-absorptionAt(b, paletteLook(at, up), r.ro + r.rd * (0.5 * (from + to))) * max(0.0, to - from));
                 continue;
             }
             blocked = true;
             rayQueryTerminateEXT(rq);
             break;
         }
-        BrickDDA dda;
         brickDDAStart(g, r.ro, r.rd, r.invD, max(tIn, 0.0), dda);
         BrickHit h;
         // runs of voxels of one palette entry (water, glass) absorb as one: one material lookup
@@ -1448,12 +1425,14 @@ vec3 shadowTransmit(vec3 ro, vec3 rd, float maxDist, int lightPtIdx) {
             runPal = 0xFFFFFFFFu;
             runAbs = vec3(0.0);
             runLen = 0.0;
-            GPUMaterial tMat = materials[palette[h.pal].renderMatIdx];
-            if (tMat.chromaticity != 0u) continue;
-            float ptTransmission = 1.0 - brickPaletteColor(h.pal).a;
-            if (ptTransmission > 0.01) {
+            uint flags = palette[h.pal + 1u], at = BRICK_INFO(b).paletteOffset;
+            if ((flags & PALETTE_FLAG_GLOWS) != 0u) continue;
+            float ptTransmission = 1.0 - opacityOf(palette[h.pal]);
+            if (ptTransmission > 0.01 && (flags & PALETTE_FLAG_CLOUDY) != 0u) {
+                transmittance *= exp(-absorptionAt(b, paletteLook(at, h.pal), r.ro + r.rd * (max(0.0, h.t) + 0.5 * thickness)) * thickness);
+            } else if (ptTransmission > 0.01) {
                 runPal = h.pal;
-                runAbs = unpackRGB9E5(tMat.absorption);
+                runAbs = unpackRGB9E5(paletteMaterial(at, flags).absorption);
                 runLen = thickness;
             } else {
                 blocked = true;

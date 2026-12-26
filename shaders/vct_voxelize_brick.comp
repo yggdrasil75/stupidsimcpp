@@ -9,16 +9,15 @@ layout(local_size_x = 64) in;
 #define BRICK_INFO_BINDING 10
 #define FRAME_BINDING 11
 #include "noise.glsl"
+
+vec3 unpackRGB9E5(uint c) {
+    if (c == 0u) return vec3(0.0);
+    int e = int(c >> 27) - 15;
+    float scale = exp2(float(e - 9));
+    return vec3(float(c & 0x1FFu), float((c >> 9) & 0x1FFu), float((c >> 18) & 0x1FFu)) * scale;
+}
+
 #include "brick_decode.glsl"
-
-struct GPUMaterial {
-    uint chromaticity;
-    uint materialProps;
-    uint absorption;
-    uint look;
-};
-
-layout(std430, binding = 4) readonly buffer MaterialBuffer { GPUMaterial materials[]; };
 layout(binding = 5, rgba16f) uniform image3D voxelVolume;
 layout(binding = 6) uniform VoxelParams {
     vec3 volMin;
@@ -65,13 +64,6 @@ vec3 srgbToLinear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
 }
 
-vec3 unpackRGB9E5(uint c) {
-    if (c == 0u) return vec3(0.0);
-    int e = int(c >> 27) - 15;
-    float scale = exp2(float(e - 9));
-    return vec3(float(c & 0x1FFu), float((c >> 9) & 0x1FFu), float((c >> 18) & 0x1FFu)) * scale;
-}
-
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     uint listIdx = pc.first + gid / uint(BRICK_VOXELS);
@@ -79,19 +71,18 @@ void main() {
     uint b = brickList[listIdx];
     int i = int(gid % uint(BRICK_VOXELS));
 
-    uint occ = brickOccWord(b, uint(i >> 5));
-    if (((occ >> uint(i & 31)) & 1u) == 0u) return;
-
     GPUBrick h = BRICK(b);
-    uint pal = brickCellPalette(h, b, 0, i);
-
     ivec3 cell = ivec3(i & 7, (i >> 3) & 7, i >> 6);
+    ivec2 at = brickMaskAt(cell);
+    if (((h.coarse[at.x >> 5] >> uint(at.x & 31)) & 1u) == 0u || !brickVoxelAt(h, at)) return;
+
+    VoxelLook look = paletteLook(BRICK_INFO(b).paletteOffset, brickCellPalette(h, b, 0, i));
+
     const float pitch = h.pitch;
-    vec4 albedo = vec4(srgbToLinear(blendedColor(b, pal, brickMin(h) + (vec3(cell) + 0.5) * pitch)), unpackRGBA8(palette[pal].colorRGBA8).a);
+    vec4 albedo = vec4(srgbToLinear(surfaceColorAt(b, look, brickMin(h) + (vec3(cell) + 0.5) * pitch, NO_DETAIL)), opacityOf(look.color));
     if (albedo.a <= 0.001) return;
 
-    GPUMaterial mat = materials[palette[pal].renderMatIdx];
-    vec3 emit = unpackRGB9E5(mat.chromaticity);
+    vec3 emit = unpackRGB9E5(look.mat.chromaticity);
     vec3 radiance;
     if (dot(emit, emit) > 0.0) {
         radiance = albedo.rgb * emit;

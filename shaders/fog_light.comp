@@ -52,7 +52,7 @@ void main() {
         float lum = dot(La, vec3(0.2126, 0.7152, 0.0722));
         if (lum > FOG_SKY_LUM_CLAMP) La *= FOG_SKY_LUM_CLAMP / lum;
     } else {
-        GPURenderData hp = brickPoint(ai);
+        GPURenderData hp = brickBox(ai);
         float tHit, tExit;
         vec3 nrm, hitPt;
         rayCubeIntersect(x, ad, aInv, hp, tHit, nrm, hitPt, tExit);
@@ -64,7 +64,7 @@ void main() {
             return;
         }
         aEnd = at;
-        vec4 alb = averageColor(ai, hitPt);
+        vec4 alb = averageColor(ai.brick, lookOf(ai), hitPt);
         La = vec3(0.0);
         if (cam.ddgiEnabled != 0.0) La += alb.rgb * ddgiIrradianceAt(hitPt, nrm, ad) * (1.0 / PI);
     }
@@ -100,7 +100,7 @@ void main() {
         float st;
         int hr = voxelTraverse(x, Ld, safe_invDir(Ld), max(dl - lp.size * 0.5, 0.0), si, st);
         float seen = 1.0;
-        if (hr == 1 && materials[brickPoint(si).materialIdx].chromaticity == 0u) seen = 0.0;
+        if (hr == 1 && (lookOf(si).flags & PALETTE_FLAG_GLOWS) == 0u) seen = 0.0;
         float prevVis = uint(pv.y + 0.5) == cl + 1u ? pv.x : seen;
         vis = vec4(0.0, float(cl + 1u), 0.0, 0.0);
         vis.x = prevVis;

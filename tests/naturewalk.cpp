@@ -18,7 +18,7 @@
 #include "../util/grid/grid3edit.cpp"
 #include "../util/timing_decorator.cpp"
 #include "../util/vkwindow.hpp"
-#include "naturescene.hpp"
+#include "../util/sim/naturescene.hpp"
 #include "../util/boxperson.hpp"
 
 enum class RenderMode { FAST_VK, SUPERBLENDED_VK };

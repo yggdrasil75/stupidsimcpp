@@ -228,8 +228,7 @@ void initBrickBuffers() {
     const VkBufferUsageFlags data = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     brickPool.bankUnits = 1ull << brickBankBits;
     brickPool.unitBytes[0] = sizeof(GPUBrick);
-    brickPool.unitBytes[1] = BRICK_OCC_FINE_WORDS * sizeof(uint32_t);
-    brickPool.unitBytes[2] = sizeof(GPUBrickInfo);
+    brickPool.unitBytes[1] = sizeof(GPUBrickInfo);
     brickPool.usage = data;
     brickPool.maxBanks = brickBanksAllowed;
     brickMatPool.bankUnits = 1ull << brickMatBankBits;
@@ -245,7 +244,7 @@ void initBrickBuffers() {
     brickInitialized = true;
 }
 
-///@brief Buffer behind one of the shaders' brick arrays: 0 bricks, 1 palette data, 2 occupancy, 3 infos
+///@brief Buffer behind one of the shaders' brick arrays: 0 bricks, 1 their data, 2 infos
 VkBuffer brickBankBuffer(uint32_t kind, uint32_t bank) const {
     const BrickPool& pool = kind == 1 ? brickMatPool : brickPool;
     return bank < pool.banks.size() ? pool.banks[bank].buffers[kind > 1 ? kind - 1 : 0].buffer : VK_NULL_HANDLE;
@@ -394,7 +393,7 @@ bool reserveBrickSlot(BrickLevel& data, BrickSlot& slot) {
         if (words > 0) slot.mats.push_back(BrickRange{at, words});
         for (uint32_t k = from; k < to; ++k) {
             const uint32_t mine = uint32_t(at) + data.matAt[k] - data.matAt[from];
-            if ((data.bricks[k].coarse[2] >> BRICK_PAL_SHIFT & 7u) != 0u) data.infos[k].matWordOffset = mine;
+            data.bricks[k].data = mine;
             if (data.infos[k].detailOffset != BRICK_NO_DETAIL) data.infos[k].detailOffset += mine;
         }
         from = to;
@@ -407,10 +406,9 @@ bool reserveBrickSlot(BrickLevel& data, BrickSlot& slot) {
 void addBrickCopies(const BrickSlot& slot, const BrickLevel& d, std::vector<BrickCopy>& copies) const {
     const size_t count = d.bricks.size();
     const BrickPool::Bank& bank = brickPool.bankOf(slot.bricks.at);
-    const VkDeviceSize to = slot.bricks.at - bank.base, occBytes = BRICK_OCC_FINE_WORDS * sizeof(uint32_t);
+    const VkDeviceSize to = slot.bricks.at - bank.base;
     copies.push_back({bank.buffers[0].buffer, to * sizeof(GPUBrick), d.bricks.data(), count * sizeof(GPUBrick)});
-    copies.push_back({bank.buffers[1].buffer, to * occBytes, d.occWords.data(), count * occBytes});
-    copies.push_back({bank.buffers[2].buffer, to * sizeof(GPUBrickInfo), d.infos.data(), count * sizeof(GPUBrickInfo)});
+    copies.push_back({bank.buffers[1].buffer, to * sizeof(GPUBrickInfo), d.infos.data(), count * sizeof(GPUBrickInfo)});
     size_t from = 0;
     for (const BrickRange& m : slot.mats) {
         const BrickPool::Bank& mats = brickMatPool.bankOf(m.at);
@@ -736,8 +734,8 @@ void uploadBricksFull(const BrickWorld& world, BrickGPUData& g, uint64_t budgetB
 }
 
 void uploadBrickPalette(const BrickGPUData& g) {
-    ensureBrickBuffer(brickPalette, g.palette.size() * sizeof(GPUPaletteEntry), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
-    uploadBrickRegions({{brickPalette, 0, g.palette.data(), g.palette.size() * sizeof(GPUPaletteEntry)}});
+    ensureBrickBuffer(brickPalette, g.palette.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    uploadBrickRegions({{brickPalette, 0, g.palette.data(), g.palette.size() * sizeof(uint32_t)}});
 }
 
 ///@brief Loads regions again whose bricks changed, as far as they were loaded
@@ -1054,10 +1052,10 @@ void selectBrickRegions(const BrickWorld& world, BrickGPUData& g, const Vec3& ca
 void writeFastDescriptors() {
     writeSet(fastLayout, frameSet(fastLayout), {
         {0, nodeBuffer}, {1, fastPointBuffer}, {2, outBuffer}, {3, uboBuffer}, {4, skyboxBuffer}, {5, lightBuffer},
-        {6, &brickTlas}, {7, adaptiveBuffer}, {8, materialBuffer},
+        {6, &brickTlas}, {7, adaptiveBuffer},
         {9, VkDescriptorImageInfo{vctSampler, vctSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
         {10, vctParamBuf}, {14, brickPalette}, {19, brickFrameBuffer},
         {15, brickParamBuffer}, {16, guideBuffer},
-        {17, fogBuffer ? fogBuffer.buffer : materialBuffer.buffer}   // fog volumes (the guide folds in their transmittance)
+        {17, fogBuffer ? fogBuffer.buffer : brickPalette.buffer}
     });
 }

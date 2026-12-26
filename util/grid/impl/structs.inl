@@ -28,6 +28,8 @@ static constexpr uint8_t VISIBLE_BIT = 1 << 1;
 static constexpr uint8_t COLOR_SHIFT = 2;
 static constexpr uint8_t COLOR_BITS = 31 << COLOR_SHIFT;
 static constexpr uint8_t STATIC_BIT = 1 << 7;
+static constexpr uint8_t MATERIAL_SHIFT = 8;
+static constexpr uint16_t MATERIAL_BITS = 31 << MATERIAL_SHIFT;
 
 static constexpr uint8_t LEAF_BIT = 1 << 0;
 static constexpr uint8_t LOADED_BIT = 1 << 1;
@@ -78,11 +80,6 @@ static constexpr float DDGI_HYSTERESIS = 0.80f;
 static constexpr float DDGI_DEPTH_SHARPNESS = 50.0f;
 static constexpr float DDGI_NORMAL_BIAS = 0.25f;
 
-static constexpr int SELL_LUT_WAVELENGTHS = 32;
-static constexpr int SELL_LUT_SECONDARY   = 8;
-static constexpr size_t SELL_MAX_CURVES   = 256;
-static constexpr float SELL_LMIN = 0.380f; // um
-static constexpr float SELL_LMAX = 0.720f; // um
 
 template<typename> struct is_shared_ptr : std::false_type {};
 template<typename T> struct is_shared_ptr<std::shared_ptr<T>> : std::true_type {};
@@ -111,6 +108,14 @@ constexpr uint8_t packColorBits(ColorRole role, int group) {
 }
 constexpr ColorRole colorRoleOf(uint32_t flags) { return ColorRole((flags >> COLOR_SHIFT) & 3u); }
 constexpr int colorGroupOf(uint32_t flags) { return int((flags >> (COLOR_SHIFT + 2)) & 7u); }
+
+///@brief A role and group for the material alone. Without these bits it follows the color
+constexpr uint16_t packMaterialBits(ColorRole role, int group) {
+    return uint16_t(((uint32_t(role) + 1u) | (uint32_t(group) & 7u) << 2) << MATERIAL_SHIFT);
+}
+constexpr bool materialFollows(uint32_t flags) { return ((flags >> MATERIAL_SHIFT) & 3u) == 0u; }
+constexpr ColorRole materialRoleOf(uint32_t flags) { return materialFollows(flags) ? colorRoleOf(flags) : ColorRole(((flags >> MATERIAL_SHIFT) & 3u) - 1u); }
+constexpr int materialGroupOf(uint32_t flags) { return materialFollows(flags) ? colorGroupOf(flags) : int((flags >> (MATERIAL_SHIFT + 2)) & 7u); }
 
 ///@brief A place in the world in whole steps of 1/256 mm, as exact at its edge as in its middle
 using WorldPoint = Eigen::Vector3i;
@@ -253,11 +258,22 @@ static inline Vec3 unpackExtent(uint32_t e) {
                 static_cast<float>(((e >> 20) & 0x3FFu) + 1u));
 }
 
-static inline uint32_t packMaterialProps(float roughness, float metallic, uint32_t sellmeierCurve, float sheen) {
+static inline uint32_t packMaterialProps(float roughness, float metallic, float sheen, float translucency) {
     uint32_t r8 = static_cast<uint32_t>(std::clamp(roughness, 0.0f, 1.0f) * 255.0f);
     uint32_t m8 = static_cast<uint32_t>(std::clamp(metallic, 0.0f, 1.0f) * 255.0f);
     uint32_t s8 = static_cast<uint32_t>(std::clamp(sheen, 0.0f, 1.0f) * 255.0f);
-    return r8 | (m8 << 8) | ((sellmeierCurve & 0xFFu) << 16) | (s8 << 24);
+    uint32_t t8 = static_cast<uint32_t>(std::clamp(translucency, 0.0f, 1.0f) * 255.0f);
+    return r8 | (m8 << 8) | (s8 << 16) | (t8 << 24);
+}
+
+///@brief Refractive indices for red, green and blue, 1 to 3
+static inline uint32_t packRefraction(const Vec3& n) {
+    const Vec3 v = ((n - Vec3::Ones()) * 0.5f).cwiseMax(0.0f).cwiseMin(1.0f);
+    return uint32_t(std::lround(v.x() * 2047.0f)) | uint32_t(std::lround(v.y() * 2047.0f)) << 11 | uint32_t(std::lround(v.z() * 1023.0f)) << 22;
+}
+
+static inline Vec3 unpackRefraction(uint32_t v) {
+    return Vec3::Ones() + 2.0f * Vec3(float(v & 0x7FFu) / 2047.0f, float((v >> 11) & 0x7FFu) / 2047.0f, float(v >> 22) / 1023.0f);
 }
 
 inline float srgbToLinear(float c) {
@@ -565,11 +581,15 @@ static inline void sellmeierFromConstant(float n, v3half& B, v3half& C) {
     }
 }
 
-struct alignas(16) GPUMaterial {
-    uint32_t chromaticity; //RBG9E5
-    uint32_t materialProps; //8 bits for roughness. 8 for metallicity. 8 for sellmeier curve. 8 for sheen
-    uint32_t absorption; //RBG9E5
-    uint32_t look; //8 bits for translucency. 24 for ???
+struct GPUMaterial {
+    ///@property RGB9E5
+    uint32_t chromaticity;
+    ///@property Bytes of roughness, metallic, sheen and translucency
+    uint32_t materialProps;
+    ///@property RGB9E5
+    uint32_t absorption;
+    ///@property packRefraction
+    uint32_t refraction;
 };
 
 struct RenderMaterial {
@@ -623,70 +643,9 @@ struct RenderMaterial {
     }
 };
 
-///@brief A material's Sellmeier coefficients as a sortable key
-struct SellmeierKey {
-    float v[6];
-    bool operator<(const SellmeierKey& o) const {
-        for (int i = 0; i < 6; ++i) if (v[i] != o.v[i]) return v[i] < o.v[i];
-        return false;
-    }
-};
-
-///@brief Builds the GPU material list and the Sellmeier lookup table.
-static inline void buildGPUMaterialCache(const std::vector<Grid::RenderMaterial>& mats, std::vector<GPUMaterial>& outGpu,
-                                         std::vector<float>& outSellLUT, size_t& outSellRows) {
-    std::map<SellmeierKey, uint32_t> curves;
-    std::vector<uint32_t> curveOf(mats.size(), 0u);
-    std::vector<size_t> firstMaterial;
-    for (size_t mi = 0; mi < mats.size(); ++mi) {
-        const auto& m = mats[mi];
-        SellmeierKey k;
-        for (int j = 0; j < 3; ++j) {
-            k.v[j] = static_cast<float>(m.sellB[j]);
-            k.v[3 + j] = static_cast<float>(m.sellC[j]);
-        }
-        std::map<SellmeierKey, uint32_t>::iterator it = curves.find(k);
-        if (it == curves.end() && firstMaterial.size() == SELL_MAX_CURVES) {
-            uint32_t nearest = 0;
-            for (uint32_t c = 1; c < SELL_MAX_CURVES; ++c)
-                if (std::abs(mats[firstMaterial[c]].iorGreen() - m.iorGreen()) < std::abs(mats[firstMaterial[nearest]].iorGreen() - m.iorGreen())) nearest = c;
-            curveOf[mi] = nearest;
-            continue;
-        }
-        if (it == curves.end()) {
-            it = curves.emplace(k, uint32_t(firstMaterial.size())).first;
-            firstMaterial.push_back(mi);
-        }
-        curveOf[mi] = it->second;
-    }
-
-    outGpu.clear();
-    outGpu.reserve(mats.size() + 1);
-    for (size_t mi = 0; mi < mats.size(); ++mi) {
-        const auto& m = mats[mi];
-        outGpu.push_back({
-            m.chromaticity,
-            packMaterialProps(m.roughness, m.metallic, curveOf[mi], m.sheen),
-            packRGB9E5(m.absorption),
-            static_cast<uint32_t>(std::clamp(m.translucency, 0.0f, 1.0f) * 255.0f)
-        });
-    }
-    outGpu.push_back(GPUMaterial{});
-
-    const size_t rows = std::max<size_t>(1, firstMaterial.size()) * SELL_LUT_SECONDARY;
-    outSellLUT.assign(rows * SELL_LUT_WAVELENGTHS, 1.0f);
-    for (size_t c = 0; c < firstMaterial.size(); ++c) {
-        const auto& m = mats[firstMaterial[c]];
-        for (int s2 = 0; s2 < SELL_LUT_SECONDARY; ++s2) {
-            const size_t row = c * SELL_LUT_SECONDARY + size_t(s2);
-            for (int w = 0; w < SELL_LUT_WAVELENGTHS; ++w) {
-                float f = (SELL_LUT_WAVELENGTHS == 1) ? 0.0f : float(w) / float(SELL_LUT_WAVELENGTHS - 1);
-                float lambda = SELL_LMIN + f * (SELL_LMAX - SELL_LMIN);
-                outSellLUT[row * SELL_LUT_WAVELENGTHS + w] = Grid::sellmeierN(m.sellB, m.sellC, lambda);
-            }
-        }
-    }
-    outSellRows = rows;
+static inline GPUMaterial gpuMaterial(const RenderMaterial& m) {
+    const Vec3 n(sellmeierN(m.sellB, m.sellC, SELL_LAMBDA_R), sellmeierN(m.sellB, m.sellC, SELL_LAMBDA_G), sellmeierN(m.sellB, m.sellC, SELL_LAMBDA_B));
+    return GPUMaterial{m.chromaticity, packMaterialProps(m.roughness, m.metallic, m.sheen, m.translucency), packRGB9E5(m.absorption), packRefraction(n)};
 }
 
 struct RMatHash {
@@ -704,92 +663,6 @@ struct RMatHash {
         h ^= hf(m.sheen) + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= hf(m.translucency) + 0x9e3779b9 + (h << 6) + (h >> 2);
         return h;
-    }
-};
-
-struct RenderMaterialStore {
-    std::vector<RenderMaterial> materials;
-    std::unordered_map<RenderMaterial, uint32_t, RMatHash> matMap;
-    mutable std::shared_mutex mutex;
-    uint64_t version = 1;
-    struct GPUCache {
-        uint64_t builtVersion = 0; // 0 == never built
-        std::vector<GPUMaterial> gpuMaterials;
-        std::vector<float> sellmeierLUT;
-        size_t sellmeierRows = 0;
-    };
-    GPUCache gpuCache;
-    std::mutex gpuCacheMutex;
-
-    uint32_t getOrAdd(const RenderMaterial& renderMat) {
-        {
-            s_lock readLock(mutex);
-            auto a = matMap.find(renderMat);
-            if (a != matMap.end()) return a->second;
-        }
-
-        if (materials.size() < u32M) {
-            u_lock writeLock(mutex);
-            auto a = matMap.find(renderMat);
-            if (a != matMap.end()) return a->second;
-            uint32_t newIndex = static_cast<uint32_t>(materials.size());
-            materials.push_back(renderMat);
-            matMap[renderMat] = newIndex;
-            ++version;
-            return newIndex;
-        } else {
-            s_lock readLock(mutex);
-            uint32_t bestIndex = 0;
-            float dist = std::numeric_limits<float>::max();
-            for (uint32_t i = 0; i < static_cast<uint32_t>(materials.size()); ++i) {
-                float dist2 = materials[i].dist(renderMat);
-                if (dist2 < dist) {
-                    dist = dist2;
-                    bestIndex = i;
-                }
-            }
-            return bestIndex;
-        }
-    }
-
-    RenderMaterial get(uint32_t idx) const {
-        s_lock lock(mutex);
-        if (idx < materials.size()) return materials[idx];
-        return RenderMaterial();
-    }
-
-    size_t size() const {
-        s_lock lock(mutex);
-        return materials.size();
-    }
-
-    template<typename Builder>
-    ///@param outVersion Store version the returned tables were built from; unchanged means the
-    ///       tables are the same as last time
-    void retrieveGPUMaterials(Builder&& builder, const std::vector<GPUMaterial>*& outMaterials,
-                              const std::vector<float>*& outSellLUT, size_t& outSellRows, uint64_t& outVersion) {
-        uint64_t storeVersion;
-        {
-            s_lock readLock(mutex);
-            storeVersion = version;
-        }
-
-        std::lock_guard<std::mutex> cacheLock(gpuCacheMutex);
-        if (gpuCache.builtVersion != storeVersion || gpuCache.gpuMaterials.empty()) {
-            // only copy the materials when the tables have to be rebuilt
-            std::vector<RenderMaterial> snapshot;
-            {
-                s_lock readLock(mutex);
-                storeVersion = version;
-                snapshot = materials;
-            }
-            builder(snapshot, gpuCache.gpuMaterials, gpuCache.sellmeierLUT, gpuCache.sellmeierRows);
-            gpuCache.builtVersion = storeVersion;
-        }
-        outMaterials = &gpuCache.gpuMaterials;
-        outSellLUT = &gpuCache.sellmeierLUT;
-        outSellRows = gpuCache.sellmeierRows;
-        outVersion = gpuCache.builtVersion;
     }
 };
 
@@ -848,6 +721,12 @@ inline uint32_t packNoise(const Vec3& range, float size) {
     return (packRGBA8(Eigen::Vector4f(range.x(), range.y(), range.z(), 0.0f)) & 0xFFFFFFu) | (step << 24);
 }
 
+inline uint32_t packMaterialNoise(const Vec3& range, float size) {
+    uint32_t packed = packNoise(Vec3::Zero(), size);
+    for (int c = 0; c < 3; ++c) packed |= uint32_t(uint8_t(int8_t(std::lround(std::clamp(range[c], -1.0f, 1.0f) * 127.0f)))) << (c * 8);
+    return packed;
+}
+
 ///@brief Full per-voxel material spec used by detailed primitive insertion.
 struct VoxelMat {
     Vec3 albedo{0.7f, 0.7f, 0.7f};
@@ -866,8 +745,11 @@ struct VoxelMat {
     float translucency = 0.0f;
     ColorRole role = ColorRole::SPREADS;
     uint8_t group = 0;
+    bool materialApart = false;
+    ColorRole materialRole = ColorRole::SPREADS;
+    uint8_t materialGroup = 0;
 
-    uint8_t colorBits() const { return packColorBits(role, group); }
+    uint16_t colorBits() const { return packColorBits(role, group) | (materialApart ? packMaterialBits(materialRole, materialGroup) : 0); }
 
     RenderMaterial renderMaterial() const {
         RenderMaterial m(emittance, roughness, metallic, ior, absorption);
@@ -878,6 +760,49 @@ struct VoxelMat {
         m.sheen = sheen;
         m.translucency = translucency;
         return m;
+    }
+
+    bool operator==(const VoxelMat&) const = default;
+};
+
+struct VoxelBatch {
+    struct Look {
+        int objectId;
+        float size;
+        VoxelMat mat;
+        size_t first;
+    };
+    struct Voxel {
+        ExactPosition at;
+        uint32_t look;
+    };
+    std::vector<Look> looks;
+    std::vector<Voxel> voxels;
+
+    void addVoxel(const ExactPosition& pos, int objectId, float voxel, const VoxelMat& m) {
+        voxels.push_back({pos, lookOf(objectId, voxel, m)});
+    }
+
+    std::unordered_map<size_t, uint32_t> known;
+    uint32_t last = 0, before = 0;
+
+    bool matches(uint32_t look, int objectId, float size, const VoxelMat& m) const {
+        return look < looks.size() && looks[look].objectId == objectId && looks[look].size == size && looks[look].mat == m;
+    }
+
+    uint32_t lookOf(int objectId, float size, const VoxelMat& m) {
+        if (matches(last, objectId, size, m)) return last;
+        std::swap(last, before);
+        if (matches(last, objectId, size, m)) return last;
+        size_t h = RMatHash()(m.renderMaterial());
+        for (float v : {m.albedo.x(), m.albedo.y(), m.albedo.z(), m.transmission, size}) h = h * 31 + std::hash<float>()(v);
+        h = (h * 31 + m.colorBits()) * 31 + size_t(objectId);
+        for (;; ++h) {
+            const std::pair<std::unordered_map<size_t, uint32_t>::iterator, bool> at = known.try_emplace(h, uint32_t(looks.size()));
+            if (at.second) looks.push_back({objectId, size, m, voxels.size()});
+            last = at.first->second;
+            if (at.second || matches(last, objectId, size, m)) return last;
+        }
     }
 };
 
@@ -948,19 +873,22 @@ struct GridObject_ {
     Eigen::Quaternionf turn = Eigen::Quaternionf::Identity();
     Vec3 center = Vec3::Zero();
 
+    std::vector<RenderMaterial> renderMaterials;
+    std::unordered_map<RenderMaterial, uint8_t, RMatHash> renderMatMap;
     std::vector<PhysicsMaterial_> physicsMaterials;
     std::unordered_map<PhysicsMaterial_, uint16_t, PMatHash> physicsMatMap;
 
     WorldBox extent;
 
     std::array<uint32_t, COLOR_GROUPS> noise{};
+    std::array<uint32_t, COLOR_GROUPS> materialNoise{};
     std::atomic<bool> placed{false};
 
     mutable std::shared_mutex objMutex;
 
     explicit GridObject_(int id) : id(id), objectFlags(OBJ_ALLOW_PARTIAL_UNLOAD_BIT) {}
     GridObject_(const GridObject_& o) : id(o.id), objectFlags(o.objectFlags), splitPolicy(o.splitPolicy), origin(o.origin), turn(o.turn),
-            center(o.center), physicsMaterials(o.physicsMaterials), physicsMatMap(o.physicsMatMap), extent(o.extent), noise(o.noise),
+            center(o.center), renderMaterials(o.renderMaterials), renderMatMap(o.renderMatMap), physicsMaterials(o.physicsMaterials), physicsMatMap(o.physicsMatMap), extent(o.extent), noise(o.noise), materialNoise(o.materialNoise),
             placed(o.placed.load()), smallestVoxel(o.smallestVoxel.load()), smallestSinceScan(o.smallestSinceScan.load()),
             voxelSizeStale(o.voxelSizeStale.load()) {
         for (const std::pair<const int, SubObject_<T>>& s : o.subObjects) {
@@ -1066,6 +994,30 @@ struct GridObject_ {
         objectFlags = uint8_t((objectFlags & ((1 << OBJ_SMOOTH_SHIFT) - 1)) | (amount << OBJ_SMOOTH_SHIFT));
     }
 
+    uint8_t getOrAddRenderMaterial(const RenderMaterial& mat) {
+        {
+            s_lock readLock(objMutex);
+            const std::unordered_map<RenderMaterial, uint8_t, RMatHash>::const_iterator a = renderMatMap.find(mat);
+            if (a != renderMatMap.end()) return a->second;
+        }
+        u_lock writeLock(objMutex);
+        const std::unordered_map<RenderMaterial, uint8_t, RMatHash>::const_iterator a = renderMatMap.find(mat);
+        if (a != renderMatMap.end()) return a->second;
+        if (renderMaterials.size() < 255) {
+            renderMaterials.push_back(mat);
+            return renderMatMap[mat] = uint8_t(renderMaterials.size() - 1);
+        }
+        size_t best = 0;
+        for (size_t i = 1; i < renderMaterials.size(); ++i)
+            if (renderMaterials[i].dist(mat) < renderMaterials[best].dist(mat)) best = i;
+        return uint8_t(best);
+    }
+
+    RenderMaterial getRenderMaterial(uint8_t idx) const {
+        s_lock lock(objMutex);
+        return idx < renderMaterials.size() ? renderMaterials[idx] : RenderMaterial();
+    }
+
     uint16_t getOrAddPhysicsMaterial(const PhysicsMaterial_& pmat) {
         {
             s_lock readLock(objMutex);
@@ -1144,14 +1096,14 @@ struct NodeData_ {
     int subObjectId = -1;
     float size;
     uint32_t rgba;
-    uint32_t renderMatIdx;
     uint16_t physMatIdx;
-    std::atomic<uint8_t> flags;
+    std::atomic<uint16_t> flags;
+    uint8_t renderMatIdx;
     std::atomic<uint8_t> settledFrames;
     PhysicsSlot_<T> physics;
 
     NodeData_(const T& data, GridObject_<T>* object, const ExactPosition& pos, bool visible, const Eigen::Vector4f& color, float size = 0.01f,
-                bool active = true, uint32_t rIdx = 0, uint16_t pIdx = 0, bool staticbit = 0)
+                bool active = true, uint8_t rIdx = 0, uint16_t pIdx = 0, bool staticbit = 0)
             : data(data), object(object), local(object->toLocal(pos.exact())), size(size),
                 rgba(packRGBA8(color)), renderMatIdx(rIdx), physMatIdx(pIdx), flags(0), settledFrames(0) {
         setActive(active);
@@ -1190,6 +1142,7 @@ struct NodeData_ {
     WorldPoint place() const { return object->toGrid(local); }
 
     void setObject(GridObject_<T>* to) {
+        if (to != object) renderMatIdx = to->getOrAddRenderMaterial(renderMaterial());
         if (to->origin != object->origin || to->turn.coeffs() != object->turn.coeffs()) local = to->toLocal(object->toWorld(local));
         object = to;
     }
@@ -1207,13 +1160,20 @@ struct NodeData_ {
     void setColor(const Eigen::Vector4f& c) { rgba = packRGBA8(c); }
     void setRgb(const Vec3& c) {
         setColor(Eigen::Vector4f(c.x(), c.y(), c.z(), float(rgba >> 24) / 255.0f));
-        if (colorRoleOf(colorBits()) == ColorRole::BLENDED) setColorBits(packColorBits(ColorRole::SPREADS, colorGroupOf(colorBits())));
+        if (colorRoleOf(colorBits()) == ColorRole::BLENDED) setColorBits((colorBits() & MATERIAL_BITS) | packColorBits(ColorRole::SPREADS, colorGroupOf(colorBits())));
     }
     void setOpacity(float a) { rgba = (rgba & 0xFFFFFFu) | (packRGBA8(Eigen::Vector4f(0.0f, 0.0f, 0.0f, a)) & 0xFF000000u); }
 
-    uint8_t colorBits() const { return flags.load(std::memory_order_relaxed) & COLOR_BITS; }
-    void setColorBits(uint8_t bits) {
-        flags.fetch_and(uint8_t(~COLOR_BITS), std::memory_order_relaxed);
+    RenderMaterial renderMaterial() const { return object ? object->getRenderMaterial(renderMatIdx) : RenderMaterial(); }
+
+    void setMaterial(const RenderMaterial& mat) {
+        renderMatIdx = object->getOrAddRenderMaterial(mat);
+        if (materialRoleOf(colorBits()) == ColorRole::BLENDED) setColorBits((colorBits() & COLOR_BITS) | packMaterialBits(ColorRole::SPREADS, materialGroupOf(colorBits())));
+    }
+
+    uint16_t colorBits() const { return flags.load(std::memory_order_relaxed) & (COLOR_BITS | MATERIAL_BITS); }
+    void setColorBits(uint16_t bits) {
+        flags.fetch_and(uint16_t(~(COLOR_BITS | MATERIAL_BITS)), std::memory_order_relaxed);
         flags.fetch_or(bits, std::memory_order_relaxed);
     }
 
@@ -2037,11 +1997,15 @@ struct BrickKeyHash {
 ///@brief One entry of an object's material palette. Voxels store a uint8 index into this.
 constexpr uint16_t PALETTE_FLAG_STATIC = 1u << 0;
 constexpr uint16_t PALETTE_FLAG_REUSE = 1u << 1;
+constexpr uint16_t PALETTE_FLAG_CLOUDY = 1u << 13;
+constexpr uint32_t PALETTE_FLAG_GLOWS = 1u << 14;
+constexpr uint32_t PALETTE_FLAG_NOISE = 1u << 15;
+constexpr uint32_t PALETTE_FLAG_MATERIAL_NOISE = 1u << 16;
 static_assert(((PALETTE_FLAG_STATIC | PALETTE_FLAG_REUSE) & COLOR_BITS) == 0);
 
 struct PaletteEntry {
     uint32_t colorRGBA8 = 0;
-    uint32_t renderMatIdx = 0;
+    uint8_t renderMatIdx = 0;
     uint16_t physMatIdx = 0;
     uint16_t flags = 0;
 
@@ -2376,6 +2340,9 @@ struct BrickObject {
     uint32_t paletteOverflowHits = 0;
     float smoothness = 0.0f;
     std::array<uint32_t, COLOR_GROUPS> noise{};
+    std::array<uint32_t, COLOR_GROUPS> materialNoise{};
+    std::vector<GPUMaterial> materials;
+    std::vector<uint8_t> materialOf;
 
     BrickObject() {
         palette.push_back(PaletteEntry{});
@@ -2396,6 +2363,9 @@ struct BrickObject {
         keyMax = o.keyMax;
         smoothness = o.smoothness;
         noise = o.noise;
+        materialNoise = o.materialNoise;
+        materials = o.materials;
+        materialOf = o.materialOf;
     }
 
     uint8_t exactPaletteIndex(const PaletteEntry& e) {
@@ -2434,7 +2404,7 @@ struct BrickObject {
 
     bool blends() const {
         for (const PaletteEntry& p : palette)
-            if (colorRoleOf(p.flags) == ColorRole::BLENDED) return true;
+            if (colorRoleOf(p.flags) == ColorRole::BLENDED || materialRoleOf(p.flags) == ColorRole::BLENDED) return true;
         return false;
     }
 
@@ -2693,7 +2663,7 @@ struct VoxelSource {
     Vec3 local;
     float size;
     uint32_t colorRGBA8;
-    uint32_t renderMatIdx;
+    uint8_t renderMatIdx;
     uint16_t physMatIdx;
     uint16_t flags = 0;
 };

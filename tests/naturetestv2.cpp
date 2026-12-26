@@ -52,7 +52,7 @@
 #include "../util/noise/pnoise2.hpp"
 #include "../util/timing_decorator.hpp"
 #include "../util/timing_decorator.cpp"
-#include "naturescene.hpp"
+#include "../util/sim/naturescene.hpp"
 // #include "../util/boxhorse.hpp"
 
 namespace cfg {

@@ -91,7 +91,7 @@ namespace site {
     const Vec3 bonsai(-6.0f, -5.5f, 0.0f);
 }
 
-static std::mt19937 rng(20261208);
+static thread_local std::mt19937 rng(20261208);
 static float frand(float a, float b) { return std::uniform_real_distribution<float>(a, b)(rng); }
 static PNoise2 noise(4242);
 
@@ -206,31 +206,43 @@ struct DistanceGrid {
     static constexpr float CELL = 4.0f;
     int n = 0;
     std::vector<float> dist;
+    std::vector<std::pair<uint16_t, uint16_t>> segments;
+
+    size_t cellAt(float x, float y) const {
+        const int i = std::clamp(int((x + cfg::worldHalf) / CELL), 0, n - 1);
+        const int j = std::clamp(int((y + cfg::worldHalf) / CELL), 0, n - 1);
+        return size_t(i) * n + j;
+    }
 
     ///@brief Grid of exact distances from the cell centres to the polyline through pts
     void build(const std::vector<Eigen::Vector2f>& pts) {
         n = int(std::ceil(2.0f * cfg::worldHalf / CELL));
         dist.assign(size_t(n) * n, 1e9f);
+        segments.resize(dist.size());
         #pragma omp parallel for schedule(dynamic, 8)
         for (int i = 0; i < n; ++i)
             for (int j = 0; j < n; ++j) {
                 const Eigen::Vector2f q(-cfg::worldHalf + (i + 0.5f) * CELL, -cfg::worldHalf + (j + 0.5f) * CELL);
-                float best = 1e9f;
-                for (size_t k = 0; k + 1 < pts.size(); ++k) {
+                std::vector<float> to(pts.size() - 1);
+                for (size_t k = 0; k < to.size(); ++k) {
                     const Eigen::Vector2f a = pts[k], d = pts[k + 1] - a;
                     const float len2 = d.squaredNorm();
                     const float t = len2 > 0.0f ? std::clamp((q - a).dot(d) / len2, 0.0f, 1.0f) : 0.0f;
-                    best = std::min(best, (q - (a + d * t)).norm());
+                    to[k] = (q - (a + d * t)).norm();
                 }
-                dist[size_t(i) * n + j] = best;
+                const size_t cell = size_t(i) * n + j;
+                dist[cell] = *std::min_element(to.begin(), to.end());
+                const float reach = dist[cell] + CELL * 1.5f;
+                size_t first = 0, last = to.size() - 1;
+                while (to[first] > reach) ++first;
+                while (to[last] > reach) --last;
+                segments[cell] = {uint16_t(first), uint16_t(last)};
             }
     }
 
     ///@brief A distance from (x, y) to the polyline that is never more than the true one
     float lowerBound(float x, float y) const {
-        const int i = std::clamp(int((x + cfg::worldHalf) / CELL), 0, n - 1);
-        const int j = std::clamp(int((y + cfg::worldHalf) / CELL), 0, n - 1);
-        return dist[size_t(i) * n + j] - CELL * 0.7072f;   // half the cell's diagonal
+        return dist[cellAt(x, y)] - CELL * 0.7072f;
     }
 };
 
@@ -261,12 +273,14 @@ static void streamNearest(const std::vector<StreamPoint>& s, float x, float y, f
     surface = s.front().surface;
     normal = Eigen::Vector2f(0.0f, 1.0f);
     // nothing calls this about points farther than the valleys reach (40 m past the water)
-    const float bound = streamGrid(s).lowerBound(x, y);
+    const DistanceGrid& grid = streamGrid(s);
+    const float bound = grid.lowerBound(x, y);
     if (bound > 45.0f) {
         dist = bound;
         return;
     }
-    for (size_t i = 0; i + 1 < s.size(); ++i) {
+    const std::pair<uint16_t, uint16_t> near = grid.segments[grid.cellAt(x, y)];
+    for (size_t i = near.first; i <= near.second; ++i) {
         const Eigen::Vector2f a = s[i].p, d = s[i + 1].p - a;
         const float len2 = d.squaredNorm();
         if (len2 <= 0.0f) continue;
@@ -316,7 +330,8 @@ static float streamPathDistance(float x, float y) {
     if (bound > 8.0f) return bound;
     const Eigen::Vector2f q(x, y);
     float best = 1e9f;
-    for (size_t i = 0; i + 1 < path.size(); ++i) {
+    const std::pair<uint16_t, uint16_t> near = grid.segments[grid.cellAt(x, y)];
+    for (size_t i = near.first; i <= near.second; ++i) {
         const Eigen::Vector2f a = path[i], d = path[i + 1] - a;
         const float len2 = d.squaredNorm();
         const float t = len2 > 0.0f ? std::clamp((q - a).dot(d) / len2, 0.0f, 1.0f) : 0.0f;
@@ -435,8 +450,11 @@ static float groundSurface(float x, float y) {
     return groundHeight(x, y) + 0.5f * cfg::step;
 }
 
-///@brief Distance from (x, y) to the dirt path, a curve from the south edge to the campfire
+///@brief Distance from (x, y) to the dirt path, a curve from the south edge to the campfire; points far from it get a lower bound
 static float pathDistance(float x, float y) {
+    static const Eigen::AlignedBox2f around(Eigen::Vector2f(-1.0f, -17.0f), Eigen::Vector2f(4.0f, 6.0f));
+    const float bound = around.exteriorDistance(Eigen::Vector2f(x, y));
+    if (bound > 8.0f) return bound;
     float best = 1e9f;
     for (int i = 0; i <= 40; ++i) {
         float t = i / 40.0f;
@@ -517,22 +535,23 @@ static VoxelMat groundMaterial(float x, float y, float h, int& oid) {
     }
     const Eigen::Vector2f m = moundLocal(x, y);
     const float rise = moundRise(x, y);
-    std::vector<std::pair<float, const GroundKind*>> kinds = {
+    std::array<std::pair<float, const GroundKind*>, 8> kinds = {{
         {site::pondRadius * 1.25f - pondD, &ground::sand},
         {2.2f + 0.6f * t - gravelD, &ground::gravel},
         {1.0f + 0.4f * t - streamEdgeDistance(x, y), &ground::pebbles},
         {0.7f + 0.2f * t - std::min(pathDistance(x, y), streamPathDistance(x, y)), &ground::dirt},
         {1.9f + 0.4f * t - (Eigen::Vector2f(x, y) - site::campfire.head<2>()).norm(), &ground::dirt},
         {rise > 0.0f ? -1.0f : std::min(1.8f + 0.4f * t - std::abs(m.y()), std::min(m.x(), 9.5f - m.x())), &ground::dirt},
-    };
+    }};
+    size_t count = 6;
     if (rise > 0.0f) {
         const float e = cfg::step;
         const float slope = std::hypot(moundRise(x + e, y) - moundRise(x - e, y), moundRise(x, y + e) - moundRise(x, y - e)) / (2.0f * e);
-        kinds.push_back({4.0f * (noise.normalizedNoise(Vec3(x * 0.6f, y * 0.6f, 11.0f)) - 0.6f), &ground::moss});
-        kinds.push_back({slope - (0.75f + 0.3f * t), &ground::dirt});
+        kinds[count++] = {4.0f * (noise.normalizedNoise(Vec3(x * 0.6f, y * 0.6f, 11.0f)) - 0.6f), &ground::moss};
+        kinds[count++] = {slope - (0.75f + 0.3f * t), &ground::dirt};
     }
     size_t best = 0;
-    for (size_t i = 0; i < kinds.size() && kinds[best].first <= 0.0f; ++i)
+    for (size_t i = 0; i < count && kinds[best].first <= 0.0f; ++i)
         if (kinds[i].first > kinds[best].first) best = i;
     const GroundKind& kind = kinds[best].first + raggedEdge(x, y) > 0.0f ? *kinds[best].second : ground::meadow;
     oid = kind.oid;
@@ -554,51 +573,39 @@ static size_t buildTerrain(Octree& octree, float half = cfg::groundHalf) {
             const float x = -half + (i - 1) * s, y = -half + (j - 1) * s;
             heights[size_t(i) * w + j] = std::round(rawGroundHeight(x, y) / s) * s;
         }
-    struct Column {
-        int oid = 0;
-        int layers = 0;
-        int depth = 0;
-        float waterTop = 0.0f;
-        VoxelMat top;
-    };
     VoxelMat below = mat::make(Vec3(0.30f, 0.21f, 0.13f), 0.97f);
     below.group = GROUP_SUBSOIL;
     const VoxelMat water = mat::water();
-    constexpr int ROWS = 64;
-    std::vector<Column> columns(size_t(ROWS) * (n + 1));
+    constexpr int ROWS = 128, PART = 8;
     size_t count = 0;
     for (int first = 0; first <= n; first += ROWS) {
         const int last = std::min(first + ROWS, n + 1);
+        std::vector<Grid::VoxelBatch> batches((last - first + PART - 1) / PART);
         #pragma omp parallel for schedule(dynamic, 1)
-        for (int i = first; i < last; ++i)
-            for (int j = 0; j <= n; ++j) {
-                Column& column = columns[size_t(i - first) * (n + 1) + j];
-                column = Column();
-                const float x = -half + i * s, y = -half + j * s;
-                if ((Eigen::Vector2f(x, y) - site::mound.head<2>()).norm() < site::moundRadius) continue;
-                const size_t c = size_t(i + 1) * w + (j + 1);
-                const float h = heights[c];
-                column.top = groundMaterial(x, y, h, column.oid);
-                const float lowest = std::min(std::min(heights[c - w], heights[c + w]), std::min(heights[c - 1], heights[c + 1]));
-                column.layers = std::max(2, int(std::round((h - lowest) / s)) + 1);
-                float level = -1e9f;
-                const bool inPond = (Eigen::Vector2f(x, y) - site::pond.head<2>()).norm() < site::pondRadius * 1.3f;
-                if (inPond) level = cfg::waterLevel;
-                float bed, surface, valley, valleyHeight;
-                if (streamAt(x, y, bed, surface, valley, valleyHeight)) level = std::max(level, surface);
-                if (level <= -1e8f || h >= level - 0.5f * s) continue;
-                column.waterTop = std::round(level / s) * s;
-                column.depth = std::max(1, int(std::round((column.waterTop - h) / s)));
-            }
-        for (int i = first; i < last; ++i)
-            for (int j = 0; j <= n; ++j) {
-                const Column& column = columns[size_t(i - first) * (n + 1) + j];
-                const float x = -half + i * s, y = -half + j * s, h = heights[size_t(i + 1) * w + (j + 1)];
-                for (int layer = 0; layer < column.layers; ++layer)
-                    octree.addVoxel(Vec3(x, y, h - layer * s), layer <= 3 ? column.oid : cfg::OID_SOIL, s, layer <= 3 ? column.top : below);
-                for (int k = 0; k < column.depth; ++k) octree.addVoxel(Vec3(x, y, column.waterTop - k * s), cfg::OID_WATER, s, water);
-                count += column.layers + column.depth;
-            }
+        for (size_t part = 0; part < batches.size(); ++part)
+            for (int i = first + int(part) * PART; i < std::min(first + int(part + 1) * PART, last); ++i)
+                for (int j = 0; j <= n; ++j) {
+                    const float x = -half + i * s, y = -half + j * s;
+                    if ((Eigen::Vector2f(x, y) - site::mound.head<2>()).norm() < site::moundRadius) continue;
+                    const size_t c = size_t(i + 1) * w + (j + 1);
+                    const float h = heights[c];
+                    int oid = 0;
+                    const VoxelMat top = groundMaterial(x, y, h, oid);
+                    const float lowest = std::min(std::min(heights[c - w], heights[c + w]), std::min(heights[c - 1], heights[c + 1]));
+                    const int layers = std::max(2, int(std::round((h - lowest) / s)) + 1);
+                    for (int layer = 0; layer < layers; ++layer)
+                        batches[part].addVoxel(Vec3(x, y, h - layer * s), layer <= 3 ? oid : cfg::OID_SOIL, s, layer <= 3 ? top : below);
+                    float level = -1e9f;
+                    const bool inPond = (Eigen::Vector2f(x, y) - site::pond.head<2>()).norm() < site::pondRadius * 1.3f;
+                    if (inPond) level = cfg::waterLevel;
+                    float bed, surface, valley, valleyHeight;
+                    if (streamAt(x, y, bed, surface, valley, valleyHeight)) level = std::max(level, surface);
+                    if (level <= -1e8f || h >= level - 0.5f * s) continue;
+                    const float waterTop = std::round(level / s) * s;
+                    const int depth = std::max(1, int(std::round((waterTop - h) / s)));
+                    for (int k = 0; k < depth; ++k) batches[part].addVoxel(Vec3(x, y, waterTop - k * s), cfg::OID_WATER, s, water);
+                }
+        count += octree.addVoxels(batches);
     }
     return count;
 }
@@ -714,7 +721,7 @@ static VoxelMat leafMat(const Vec3& albedo) {
     return mat::plant(albedo, 0.85f, 0.8f, 0.15f);
 }
 
-static void leafCluster(Octree& octree, const Vec3& center, float radius, float s = cfg::leafStep, int oid = cfg::OID_LEAF) {
+static void leafCluster(Grid::VoxelBatch& batch, const Vec3& center, float radius, float s = cfg::leafStep, int oid = cfg::OID_LEAF) {
     // one of four shades per cluster, not a colour per leaf
     const Vec3 a(0.13f, 0.40f, 0.08f), b(0.33f, 0.58f, 0.12f);
     const VoxelMat leaf = leafMat(a + (b - a) * (float(int(frand(0.0f, 4.0f))) / 3.0f));
@@ -722,7 +729,7 @@ static void leafCluster(Octree& octree, const Vec3& center, float radius, float 
     for (int i = 0; i < n; ++i) {
         Vec3 d(frand(-1, 1), frand(-1, 1), frand(-1, 1));
         if (d.squaredNorm() > 1.0f) continue;
-        octree.addVoxel(center + d.cwiseProduct(Vec3(radius, radius, radius * 0.8f)), oid, s,
+        batch.addVoxel(center + d.cwiseProduct(Vec3(radius, radius, radius * 0.8f)), oid, s,
                         leaf);
     }
 }
@@ -741,7 +748,7 @@ static const TreeStyle FINE_TREE = {cfg::fineStep, cfg::leafStep, cfg::OID_BARK,
 constexpr float BARK_SHARE = 0.004f;
 constexpr int GROUP_CONIFER = 1;
 
-static void branch(Octree& octree, const Vec3& base, Vec3 dir, float length, float radius, int depth,
+static void branch(Grid::VoxelBatch& batch, const Vec3& base, Vec3 dir, float length, float radius, int depth,
                    const TreeStyle& st = FINE_TREE) {
     dir.normalize();
     const float s = st.barkStep;
@@ -762,33 +769,35 @@ static void branch(Octree& octree, const Vec3& base, Vec3 dir, float length, flo
                 if (r > 3.0f * s && rr < (r - 2.0f * s) * (r - 2.0f * s)) continue;   // hollow
                 Vec3 p = c + t1 * a + t2 * b;
                 scatterColor(bark, Vec3(0.20f, 0.13f, 0.08f), Vec3(0.40f, 0.30f, 0.19f), p, BARK_SHARE);
-                octree.addVoxel(p, st.barkOid, s, bark);
+                batch.addVoxel(p, st.barkOid, s, bark);
             }
     }
-    if (depth >= 4 || radius < 0.05f) { leafCluster(octree, tip + dir * 0.25f, frand(0.6f, 0.95f), st.leafStep, st.leafOid); return; }
-    if (depth >= 2 && frand(0, 1) < 0.4f) leafCluster(octree, tip, frand(0.45f, 0.7f), st.leafStep, st.leafOid);
+    if (depth >= 4 || radius < 0.05f) { leafCluster(batch, tip + dir * 0.25f, frand(0.6f, 0.95f), st.leafStep, st.leafOid); return; }
+    if (depth >= 2 && frand(0, 1) < 0.4f) leafCluster(batch, tip, frand(0.45f, 0.7f), st.leafStep, st.leafOid);
     int children = 2 + int(rng() % 2);
     for (int i = 0; i < children; ++i) {
         Vec3 lateral = (t1 * frand(-1, 1) + t2 * frand(-1, 1)).normalized();
         Vec3 childDir = (dir + lateral * frand(0.35f, 0.75f) + Vec3(0, 0, 0.25f)).normalized();
-        branch(octree, tip, childDir, length * frand(0.6f, 0.75f), radius * frand(0.55f, 0.7f), depth + 1, st);
+        branch(batch, tip, childDir, length * frand(0.6f, 0.75f), radius * frand(0.55f, 0.7f), depth + 1, st);
     }
 }
 
 ///@brief A broadleaf tree standing at (x, y)
 ///@param size Scale of trunk and crown (1: the original tree)
-static void broadleafAt(Octree& octree, float x, float y, float size, const TreeStyle& st) {
+static void broadleafAt(Grid::VoxelBatch& batch, float x, float y, float size, const TreeStyle& st) {
     Vec3 base(x, y, groundHeight(x, y) - 0.3f);
-    branch(octree, base, Vec3(frand(-0.08f, 0.08f), frand(-0.08f, 0.08f), 1.0f), 3.6f * size, 0.42f * size, 0, st);
+    branch(batch, base, Vec3(frand(-0.08f, 0.08f), frand(-0.08f, 0.08f), 1.0f), 3.6f * size, 0.42f * size, 0, st);
 }
 
 static void buildBroadleaf(Octree& octree) {
-    broadleafAt(octree, site::broadleaf.x(), site::broadleaf.y(), 1.0f, FINE_TREE);
+    std::vector<Grid::VoxelBatch> tree(1);
+    broadleafAt(tree[0], site::broadleaf.x(), site::broadleaf.y(), 1.0f, FINE_TREE);
+    octree.addVoxels(tree);
 }
 
 ///@brief A conifer standing at (x, y): a trunk that narrows to its tip, rings of drooping branches, needles along their twigs
 ///@param size Scale of its height and branches (1: 7.5 m tall)
-static void coniferAt(Octree& octree, float x, float y, float size, const TreeStyle& st) {
+static void coniferAt(Grid::VoxelBatch& batch, float x, float y, float size, const TreeStyle& st) {
     const float s = st.barkStep, ls = st.leafStep;
     const Vec3 base(x, y, groundHeight(x, y) - 0.2f);
     const float height = 7.5f * size, trunkR = 0.2f * size;
@@ -801,7 +810,7 @@ static void coniferAt(Octree& octree, float x, float y, float size, const TreeSt
                 if (a * a + b * b <= r * r && a * a + b * b >= hollow * hollow) {
                     const Vec3 p = base + Vec3(a, b, z);
                     scatterColor(bark, Vec3(0.24f, 0.15f, 0.10f), Vec3(0.38f, 0.26f, 0.18f), p, BARK_SHARE, GROUP_CONIFER);
-                    octree.addVoxel(p, st.barkOid, s, bark);
+                    batch.addVoxel(p, st.barkOid, s, bark);
                 }
     }
     const float lowest = 1.1f * size;
@@ -822,7 +831,7 @@ static void coniferAt(Octree& octree, float x, float y, float size, const TreeSt
                     for (float j = -r; j <= r; j += s) {
                         const Vec3 p = at + side * i + Vec3(0.0f, 0.0f, j);
                         scatterColor(bark, Vec3(0.24f, 0.15f, 0.10f), Vec3(0.38f, 0.26f, 0.18f), p, BARK_SHARE, GROUP_CONIFER);
-                        octree.addVoxel(p, st.barkOid, s, bark);
+                        batch.addVoxel(p, st.barkOid, s, bark);
                     }
             }
             for (float d = std::max(0.25f * length, trunkR + ls); d <= length + ls; d += 1.6f * ls) {
@@ -832,16 +841,18 @@ static void coniferAt(Octree& octree, float x, float y, float size, const TreeSt
                     for (float e = 1.2f * ls; e <= twig + ls; e += ls) {
                         const Vec3 p = at + (side * float(hand) + out * 0.6f).normalized() * e + Vec3(0.0f, 0.0f, frand(-0.6f, 0.4f) * ls - 0.35f * e);
                         scatterColor(needles, Vec3(0.07f, 0.20f, 0.09f), Vec3(0.12f, 0.29f, 0.12f), p, 0.03f);
-                        octree.addVoxel(p, st.needleOid, ls, needles);
+                        batch.addVoxel(p, st.needleOid, ls, needles);
                     }
             }
         }
     }
-    for (float z = height - 0.2f * size; z <= height + ls; z += ls) octree.addVoxel(base + Vec3(0.0f, 0.0f, z), st.needleOid, ls, needles);
+    for (float z = height - 0.2f * size; z <= height + ls; z += ls) batch.addVoxel(base + Vec3(0.0f, 0.0f, z), st.needleOid, ls, needles);
 }
 
 static void buildConifer(Octree& octree) {
-    coniferAt(octree, site::conifer.x(), site::conifer.y(), 1.0f, FINE_TREE);
+    std::vector<Grid::VoxelBatch> tree(1);
+    coniferAt(tree[0], site::conifer.x(), site::conifer.y(), 1.0f, FINE_TREE);
+    octree.addVoxels(tree);
 }
 
 ///@brief Whether a plant of the given reach can stand at (x, y): clear of the pond, the streams,
@@ -867,53 +878,76 @@ static bool clearForPlant(float x, float y, float reach) {
 
 ///@brief Trees over the whole world, clear of the water, the paths and the landmarks
 static void scatterTrees(Octree& octree) {
-    int placed = 0;
-    for (int i = 0; i < 900 && placed < 420; ++i) {
+    struct Tree {
+        float x, y, size;
+        bool broadleaf;
+        uint32_t seed;
+    };
+    constexpr size_t ROUND = 64;
+    std::vector<Tree> trees;
+    for (int i = 0; i < 900 && trees.size() < 420; ++i) {
         const float x = frand(-cfg::groundHalf, cfg::groundHalf), y = frand(-cfg::groundHalf, cfg::groundHalf);
-        if (std::sqrt(x * x + y * y) < 14.0f) continue;   // the middle keeps its own trees
+        if (std::sqrt(x * x + y * y) < 14.0f) continue;
         const float size = frand(0.8f, 1.35f);
         if (!clearForPlant(x, y, 2.5f * size)) continue;
-        if (frand(0.0f, 1.0f) < 0.45f) broadleafAt(octree, x, y, size, FINE_TREE);
-        else coniferAt(octree, x, y, size, FINE_TREE);
-        ++placed;
+        const bool broadleaf = frand(0.0f, 1.0f) < 0.45f;
+        trees.push_back({x, y, size, broadleaf, uint32_t(rng())});
     }
-    std::cout << "  trees: " << placed << std::endl;
+    const std::mt19937 before = rng;
+    for (size_t first = 0; first < trees.size(); first += ROUND) {
+        std::vector<Grid::VoxelBatch> batches(std::min(ROUND, trees.size() - first));
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (size_t i = 0; i < batches.size(); ++i) {
+            const Tree& tree = trees[first + i];
+            rng.seed(tree.seed);
+            if (tree.broadleaf) broadleafAt(batches[i], tree.x, tree.y, tree.size, FINE_TREE);
+            else coniferAt(batches[i], tree.x, tree.y, tree.size, FINE_TREE);
+        }
+        octree.addVoxels(batches);
+    }
+    rng = before;
+    std::cout << "  trees: " << trees.size() << std::endl;
 }
 
 ///@brief A berry bush: a leaf cluster with berries on its surface
-static void bushAt(Octree& octree, const Vec3& c) {
+static void bushAt(Grid::VoxelBatch& batch, const Vec3& c) {
     const float s = cfg::fineStep;
-    leafCluster(octree, c, frand(0.45f, 0.65f));
+    leafCluster(batch, c, frand(0.45f, 0.65f));
     for (int b = 0; b < 40; ++b) {
         Vec3 d = Vec3(frand(-1, 1), frand(-1, 1), frand(-0.3f, 1)).normalized();
-        octree.addVoxel(c + d * 0.5f, cfg::OID_BERRY, s, mat::plant(Vec3(0.62f, 0.04f, 0.08f), 0.15f, 0.2f, 0.0f));
+        batch.addVoxel(c + d * 0.5f, cfg::OID_BERRY, s, mat::plant(Vec3(0.62f, 0.04f, 0.08f), 0.15f, 0.2f, 0.0f));
     }
 }
 
 ///@brief Bushes scattered around the meadow and along the streams' banks near the middle
 static void scatterBushes(Octree& octree) {
+    std::vector<Grid::VoxelBatch> bushes(1);
     int placed = 0;
     for (int i = 0; i < 400 && placed < 36; ++i) {
         const float x = frand(-110.0f, 110.0f), y = frand(-110.0f, 110.0f);
         if (std::sqrt(x * x + y * y) < 12.0f || !clearForPlant(x, y, 0.8f)) continue;
-        bushAt(octree, Vec3(x, y, groundHeight(x, y) + 0.35f));
+        bushAt(bushes[0], Vec3(x, y, groundHeight(x, y) + 0.35f));
         ++placed;
     }
+    octree.addVoxels(bushes);
     std::cout << "  scattered bushes: " << placed << std::endl;
 }
 
 ///@brief The berry bushes round the pond's west side
 static void buildBushes(Octree& octree) {
+    std::vector<Grid::VoxelBatch> bushes(1);
     for (int i = 0; i < 6; ++i) {
         float ang = 2.2f + i * 0.35f;
         Vec3 c = site::pond + Vec3(std::cos(ang), std::sin(ang), 0.0f) * (site::pondRadius * 1.45f);
         c.z() = groundHeight(c.x(), c.y()) + 0.35f;
-        bushAt(octree, c);
+        bushAt(bushes[0], c);
     }
+    octree.addVoxels(bushes);
 }
 
 static void buildGrassAndFlowers(Octree& octree) {
     const float s = cfg::fineStep;
+    std::vector<Grid::VoxelBatch> batch(1);
     // the meadow, as dense as the original 36 m meadow's 3000 tufts
     const float half = cfg::meadowHalf;
     const int tufts = int(3000.0f * (half * half) / (18.0f * 18.0f));
@@ -930,7 +964,7 @@ static void buildGrassAndFlowers(Octree& octree) {
             Vec3 lean(frand(-0.15f, 0.15f), frand(-0.15f, 0.15f), 1.0f);
             float len = frand(0.12f, 0.3f);
             for (float t = 0.0f; t < len; t += s)
-                octree.addVoxel(root + lean.normalized() * t, cfg::OID_GRASS, s, mat::plant(col, 0.85f, 0.7f, 0.15f));
+                batch[0].addVoxel(root + lean.normalized() * t, cfg::OID_GRASS, s, mat::plant(col, 0.85f, 0.7f, 0.15f));
         }
         if (i % 9 == 0) {   // a flower: stem plus a petal disc
             const Vec3 petals[3] = {Vec3(0.95f, 0.82f, 0.10f), Vec3(0.55f, 0.25f, 0.75f), Vec3(0.95f, 0.95f, 0.92f)};
@@ -938,17 +972,18 @@ static void buildGrassAndFlowers(Octree& octree) {
             float stem = frand(0.25f, 0.4f);
             Vec3 top(x, y, h + stem);
             for (float t = 0.0f; t < stem; t += s)
-                octree.addVoxel(Vec3(x, y, h + t), cfg::OID_GRASS, s, mat::make(col, 0.7f));
+                batch[0].addVoxel(Vec3(x, y, h + t), cfg::OID_GRASS, s, mat::make(col, 0.7f));
             for (float a = -0.06f; a <= 0.06f; a += s)
                 for (float b = -0.06f; b <= 0.06f; b += s) {
                     if (a * a + b * b > 0.0036f) continue;
                     bool centre = a * a + b * b < 0.0006f;
-                    octree.addVoxel(top + Vec3(a, b, 0.0f), cfg::OID_FLOWER, s,
+                    batch[0].addVoxel(top + Vec3(a, b, 0.0f), cfg::OID_FLOWER, s,
                                     centre ? mat::make(Vec3(0.85f, 0.55f, 0.05f), 0.8f)
                                            : mat::plant(petal, 0.6f, 0.9f, 0.2f));
                 }
         }
     }
+    octree.addVoxels(batch);
 }
 
 static void buildLilyPads(Octree& octree) {

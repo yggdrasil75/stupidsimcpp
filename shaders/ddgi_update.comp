@@ -69,9 +69,9 @@ void main() {
             radiance = sampleSkybox(dir);
         } else {
             dist = t;
-            GPURenderData hp = brickPoint(hitId);
-            vec4 albedo = averageColor(hitId, probePos + dir * t);
-            GPUMaterial hm = materials[hp.materialIdx];
+            VoxelLook look;
+            GPURenderData hp = brickPoint(hitId, look);
+            vec4 albedo = averageColor(hitId.brick, look, probePos + dir * t);
 
             float tHit, tExit;
             vec3 nrm, hitPoint;
@@ -79,9 +79,9 @@ void main() {
             if (dot(dir, nrm) > 0.0) nrm = -nrm;
             float gap = smallStep(hitPoint, hp.size);
 
-            vec3 emit = unpackRGB9E5(hm.chromaticity);
+            vec3 emit = unpackRGB9E5(look.mat.chromaticity);
             radiance = albedo.rgb * emit;
-            vec3 through = translucentColor(hm.look, albedo.rgb);
+            vec3 through = translucentColor(look.mat.materialProps, albedo.rgb);
 
             if (cam.emissiveCount > 0) {
                 int li = int(nextFloat(rng) * float(cam.emissiveCount)) % cam.emissiveCount;
@@ -105,8 +105,7 @@ void main() {
                         int occl = voxelTraverse(hitPoint + nrm * gap, L, sInvD, dL - 2.0 * smallStep(lpos, lp.size), sIdx, sT);
                         if (occl != 1) {
                             vec4 la = unpackAlbedo(lp.color);
-                            GPUMaterial lm = materials[lp.materialIdx];
-                            vec3 Le = la.rgb * unpackRGB9E5(lm.chromaticity);
+                            vec3 Le = la.rgb * unpackRGB9E5(lp.chromaticity);
                             float G = geometryTerm(ndl, cosAtLight, d2);
                             radiance += albedo.rgb * Le * G
                                         * (float(cam.emissiveCount) * larea) / PI;

@@ -92,13 +92,12 @@ void main() {
         vec3 hitPos = ray.origin + ray.dir * hit.t;
         vec4 albedo = surfaceColor(hit, hitPos);
         float alpha = albedo.a;
-        GPUMaterial mat = materials[hitData.materialIdx];
+        GPUMaterial mat = hit.look.mat;
 
         bool isInternalVoxel = (hasPrev && hitData.objectId == prevOid
                                 && touching(prevExit, hit.t, hitPos, hitData.size));
         if (isInternalVoxel && mat.chromaticity == 0u) {
-            float thickness = max(0.0, hit.tExit - hit.t);
-            trans *= exp(-unpackRGB9E5(mat.absorption) * thickness);
+            trans *= throughHit(ray, hit);
             prevExit = hit.tExit;
             more = max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w);
             continue;
@@ -145,7 +144,7 @@ void main() {
         }
         
         accum += trans * surfaceColor * coverage;
-        trans *= (1.0 - coverage) * exp(-unpackRGB9E5(mat.absorption) * max(0.0, hit.tExit - hit.t));
+        trans *= (1.0 - coverage) * throughHit(ray, hit);
         prevOid = hitData.objectId;
         hasPrev = true;
         prevExit = hit.tExit;
