@@ -875,6 +875,8 @@ struct GridObject_ {
 
     std::vector<RenderMaterial> renderMaterials;
     std::unordered_map<RenderMaterial, uint8_t, RMatHash> renderMatMap;
+    std::vector<uint8_t> spareMaterials;
+    std::atomic<uint32_t> freeWait{0};
     std::vector<PhysicsMaterial_> physicsMaterials;
     std::unordered_map<PhysicsMaterial_, uint16_t, PMatHash> physicsMatMap;
 
@@ -888,7 +890,7 @@ struct GridObject_ {
 
     explicit GridObject_(int id) : id(id), objectFlags(OBJ_ALLOW_PARTIAL_UNLOAD_BIT) {}
     GridObject_(const GridObject_& o) : id(o.id), objectFlags(o.objectFlags), splitPolicy(o.splitPolicy), origin(o.origin), turn(o.turn),
-            center(o.center), renderMaterials(o.renderMaterials), renderMatMap(o.renderMatMap), physicsMaterials(o.physicsMaterials), physicsMatMap(o.physicsMatMap), extent(o.extent), noise(o.noise), materialNoise(o.materialNoise),
+            center(o.center), renderMaterials(o.renderMaterials), renderMatMap(o.renderMatMap), spareMaterials(o.spareMaterials), physicsMaterials(o.physicsMaterials), physicsMatMap(o.physicsMatMap), extent(o.extent), noise(o.noise), materialNoise(o.materialNoise),
             placed(o.placed.load()), smallestVoxel(o.smallestVoxel.load()), smallestSinceScan(o.smallestSinceScan.load()),
             voxelSizeStale(o.voxelSizeStale.load()) {
         for (const std::pair<const int, SubObject_<T>>& s : o.subObjects) {
@@ -994,6 +996,24 @@ struct GridObject_ {
         objectFlags = uint8_t((objectFlags & ((1 << OBJ_SMOOTH_SHIFT) - 1)) | (amount << OBJ_SMOOTH_SHIFT));
     }
 
+    bool hasRoomFor(const RenderMaterial& mat) const {
+        s_lock lock(objMutex);
+        return renderMaterials.size() < 255 || !spareMaterials.empty() || renderMatMap.contains(mat);
+    }
+
+    bool freeMaterials(const std::array<bool, 256>& used) {
+        u_lock lock(objMutex);
+        const size_t before = spareMaterials.size();
+        for (size_t i = 1; i < renderMaterials.size(); ++i) {
+            if (used[i] || std::find(spareMaterials.begin(), spareMaterials.end(), uint8_t(i)) != spareMaterials.end()) continue;
+            const auto known = renderMatMap.find(renderMaterials[i]);
+            if (known != renderMatMap.end() && known->second == i) renderMatMap.erase(known);
+            renderMaterials[i] = RenderMaterial();
+            spareMaterials.push_back(uint8_t(i));
+        }
+        return spareMaterials.size() > before;
+    }
+
     uint8_t getOrAddRenderMaterial(const RenderMaterial& mat) {
         {
             s_lock readLock(objMutex);
@@ -1003,6 +1023,12 @@ struct GridObject_ {
         u_lock writeLock(objMutex);
         const std::unordered_map<RenderMaterial, uint8_t, RMatHash>::const_iterator a = renderMatMap.find(mat);
         if (a != renderMatMap.end()) return a->second;
+        if (!spareMaterials.empty()) {
+            const uint8_t at = spareMaterials.back();
+            spareMaterials.pop_back();
+            renderMaterials[at] = mat;
+            return renderMatMap[mat] = at;
+        }
         if (renderMaterials.size() < 255) {
             renderMaterials.push_back(mat);
             return renderMatMap[mat] = uint8_t(renderMaterials.size() - 1);
@@ -1813,10 +1839,12 @@ public:
 
 class TreeUse {
     TreeGate* gate;
+    bool inside = false;
 public:
-    explicit TreeUse(TreeGate& g) : gate(g.isChanging() ? nullptr : &g) { if (gate) gate->enter(); }
+    explicit TreeUse(TreeGate& g) : gate(g.isChanging() ? nullptr : &g) { begin(); }
     ~TreeUse() { end(); }
-    void end() { if (gate) std::exchange(gate, nullptr)->leave(); }
+    void begin() { if (gate && !std::exchange(inside, true)) gate->enter(); }
+    void end() { if (std::exchange(inside, false)) gate->leave(); }
     TreeUse(const TreeUse&) = delete;
     TreeUse& operator=(const TreeUse&) = delete;
 };
@@ -2140,6 +2168,13 @@ struct Brick {
     ///@brief Whether all of its voxels have one palette entry
     bool isPlain() const { return bits == 0; }
 
+    void markColors(uint8_t* used) const {
+        if (bits == 0 && count > 0) used[single] = 1;
+        if (bits == 0) return;
+        for (int w = 0; w < BRICK_OCC_WORDS; ++w)
+            for (uint64_t b = occ[w]; b != 0u; b &= b - 1u) used[matAt(w * 64 + std::countr_zero(b))] = 1;
+    }
+
     ///@brief matAt of every cell. Empty ones get anything
     void unpackMats(uint8_t mats[BRICK_VOXELS]) const {
         if (bits == 0) std::memset(mats, single, BRICK_VOXELS);
@@ -2327,6 +2362,8 @@ struct BrickObject {
     Eigen::Vector3d start = Eigen::Vector3d::Zero();
     std::vector<PaletteEntry> palette;
     std::unordered_map<PaletteEntry, uint8_t, PaletteEntryHash> paletteLookup;
+    std::vector<uint8_t> spareColors;
+    std::vector<uint32_t> storedColors;
     std::deque<Brick> bricks;
     BrickIndex lookup;
     bool onGpu = false;
@@ -2359,6 +2396,7 @@ struct BrickObject {
         origin = o.origin;
         start = o.start;
         palette = o.palette;
+        spareColors = o.spareColors;
         keyMin = o.keyMin;
         keyMax = o.keyMax;
         smoothness = o.smoothness;
@@ -2371,6 +2409,14 @@ struct BrickObject {
     uint8_t exactPaletteIndex(const PaletteEntry& e) {
         auto it = paletteLookup.find(e);
         if (it != paletteLookup.end()) return it->second;
+        if (!spareColors.empty()) {
+            const uint8_t at = spareColors.back();
+            spareColors.pop_back();
+            palette[at] = e;
+            paletteLookup.emplace(e, at);
+            colorsUploaded = 0;
+            return at;
+        }
         if (palette.size() > BRICK_PALETTE_MAX) return BRICK_EMPTY;
         uint8_t idx = static_cast<uint8_t>(palette.size());
         palette.push_back(e);
@@ -2542,33 +2588,30 @@ struct BrickObject {
         return true;
     }
 
-    ///@brief Empties the cells that show voxels in the tree, and forgets the colors only they used
+    bool isStored(size_t color) const { return color < storedColors.size() && storedColors[color] > 0; }
+
+    void noteStored(const uint8_t* used) {
+        storedColors.resize(BRICK_PALETTE_MAX + 1);
+        for (size_t i = 0; i < storedColors.size(); ++i) storedColors[i] += used[i];
+    }
+
+    bool isFull() const { return palette.size() > BRICK_PALETTE_MAX && spareColors.empty(); }
+
+    void freeColors() {
+        uint8_t used[BRICK_PALETTE_MAX + 1] = {};
+        #pragma omp parallel for schedule(static) if (bricks.size() > 4096) reduction(max : used[:BRICK_PALETTE_MAX + 1])
+        for (size_t i = 0; i < bricks.size(); ++i) bricks[i].markColors(used);
+        for (size_t i = 1; i < palette.size(); ++i) {
+            if (used[i] || palette[i] == PaletteEntry{} || isStored(i)) continue;
+            paletteLookup.erase(palette[i]);
+            palette[i] = PaletteEntry{};
+            spareColors.push_back(uint8_t(i));
+        }
+    }
+
     void dropTreeVoxels() {
         for (Brick& b : bricks) voxelCount -= b.dropTreeVoxels();
-        if (palette.size() <= BRICK_PALETTE_MAX / 2) return;
-        std::array<uint8_t, BRICK_PALETTE_MAX + 1> now{};
-        std::vector<PaletteEntry> kept(1);
-        for (Brick& b : bricks) {
-            Brick packed;
-            packed.key = b.key;
-            for (int w = 0; w < BRICK_OCC_WORDS; ++w)
-                for (uint64_t bits = b.occ[w]; bits != 0u; bits &= bits - 1u) {
-                    const int i = w * 64 + std::countr_zero(bits);
-                    uint8_t& pal = now[b.matAt(i)];
-                    if (pal == BRICK_EMPTY) {
-                        pal = uint8_t(kept.size());
-                        kept.push_back(palette[b.matAt(i)]);
-                    }
-                    packed.set(i % BRICK_DIM, i / BRICK_DIM % BRICK_DIM, i / (BRICK_DIM * BRICK_DIM), pal);
-                }
-            packed.place = b.place;
-            packed.dirty = b.dirty;
-            packed.listed = b.listed;
-            b = std::move(packed);
-        }
-        palette.swap(kept);
-        paletteLookup.clear();
-        for (size_t i = 1; i < palette.size(); ++i) paletteLookup.emplace(palette[i], uint8_t(i));
+        if (palette.size() > BRICK_PALETTE_MAX / 2) freeColors();
         paletteOverflowHits = 0;
     }
 

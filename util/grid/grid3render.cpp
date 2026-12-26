@@ -752,6 +752,7 @@ bool Octree<T>::finishPalette(BrickGPUData& g) {
         smoothest.fill(1.0f);
         shiniest.fill(0.0f);
         for (size_t i = 1; i < obj.palette.size(); ++i) {
+            if (obj.palette[i] == PaletteEntry{}) continue;
             const uint32_t props = all[obj.palette[i].renderMatIdx].materialProps;
             const int group = materialGroupOf(obj.palette[i].flags);
             smoothest[group] = std::min(smoothest[group], float(props & 0xFFu) / 255.0f);
@@ -765,6 +766,7 @@ bool Octree<T>::finishPalette(BrickGPUData& g) {
         obj.materialOf.assign(obj.palette.size(), 0u);
         for (size_t i = 1; i < obj.palette.size(); ++i) {
             const PaletteEntry& p = obj.palette[i];
+            if (p == PaletteEntry{}) continue;
             const GPUMaterial m = all[p.renderMatIdx];
             uint32_t flags = p.flags & ~uint32_t(PALETTE_FLAG_REUSE);
             if (m.chromaticity != 0u) flags &= ~uint32_t(COLOR_BITS | MATERIAL_BITS);
@@ -837,7 +839,7 @@ void Octree<T>::brickSetVoxel(int objectId, const ExactPosition& worldPos, uint8
 
 static bool canEmit(const BrickObject& obj, const std::vector<RenderMaterial>& materials) {
     for (const PaletteEntry& p : obj.palette)
-        if (p.renderMatIdx < materials.size() && materials[p.renderMatIdx].chromaticity != 0u) return true;
+        if (!(p == PaletteEntry{}) && p.renderMatIdx < materials.size() && materials[p.renderMatIdx].chromaticity != 0u) return true;
     return false;
 }
 

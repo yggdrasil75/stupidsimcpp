@@ -547,6 +547,7 @@ inline std::array<uint32_t, BLEND_KINDS> brickBlendedGroups(const BrickObject& o
     follows = true;
     for (size_t i = 1; i < obj.materialOf.size(); ++i) {
         const PaletteEntry& p = obj.palette[i];
+        if (p == PaletteEntry{}) continue;
         follows = follows && materialFollows(p.flags);
         if (colorRoleOf(p.flags) == ColorRole::BLENDED) blended[0] |= 1u << colorGroupOf(p.flags);
         if (materialRoleOf(p.flags) == ColorRole::FIXED) continue;

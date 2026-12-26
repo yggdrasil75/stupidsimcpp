@@ -192,7 +192,7 @@ private:
             writeVal(out, pt->flags.load(std::memory_order_relaxed));
             writeVal(out, pt->size);
             writeVec4(out, pt->color());
-            writeVal(out, pt->renderMatIdx);
+            writeVal(out, pt->renderMaterial());
             writeVal(out, pt->physMatIdx);
             writeVec3(out, pt->physics.read().velocity);
             writeVec3(out, pt->physics.read().force);
@@ -237,7 +237,9 @@ private:
             Eigen::Vector4f color;
             readVec4(in, color);
             pt->setColor(color);
-            readVal(in, pt->renderMatIdx);
+            RenderMaterial material;
+            readVal(in, material);
+            pt->renderMatIdx = obj->getOrAddRenderMaterial(material);
             readVal(in, pt->physMatIdx);
             PhysicsState_<T> motion;
             readVec3(in, motion.velocity);
@@ -363,9 +365,17 @@ private:
         appendVal(out, uint32_t(byObject.size()));
         for (std::pair<const int, std::vector<const Brick*>>& o : byObject) {
             const std::vector<PaletteEntry>& palette = brickWorld_.objects.at(o.first).palette;
+            const std::shared_ptr<GridObject> object = getObject(o.first);
+            uint8_t used[BRICK_PALETTE_MAX + 1] = {};
+            for (const Brick* b : o.second) b->markColors(used);
             appendVal(out, o.first);
-            appendVal(out, uint32_t(palette.size()));
-            for (const PaletteEntry& look : palette) appendVal(out, look);
+            appendVal(out, uint32_t(std::count(used, used + palette.size(), uint8_t(1))));
+            for (size_t i = 0; i < palette.size(); ++i) {
+                if (!used[i]) continue;
+                appendVal(out, uint8_t(i));
+                appendVal(out, palette[i]);
+                appendVal(out, object->getRenderMaterial(palette[i].renderMatIdx));
+            }
             appendVal(out, uint32_t(o.second.size()));
             std::sort(o.second.begin(), o.second.end(), earlierBrick);
             for (const Brick* b : o.second) b->write(out);
@@ -373,7 +383,8 @@ private:
         return out;
     }
 
-    void readBricks(std::istringstream& in, bool shown) {
+    bool readBricks(std::istringstream& in, bool shown, bool offloaded) {
+        bool same = true;
         uint32_t objects = 0;
         readVal(in, objects);
         for (uint32_t o = 0; o < objects && in; ++o) {
@@ -385,9 +396,20 @@ private:
             BrickObject& obj = brickWorld_.object(id);
             std::array<uint8_t, 256> pal{};
             for (uint32_t i = 0; i < colors; ++i) {
+                uint8_t was = 0;
                 PaletteEntry look;
+                RenderMaterial material;
+                readVal(in, was);
                 readVal(in, look);
-                if (i > 0) pal[i] = i < obj.palette.size() && obj.palette[i] == look ? uint8_t(i) : obj.paletteIndex(look);
+                readVal(in, material);
+                if (offloaded && obj.isStored(was) && obj.palette[was].colorRGBA8 == look.colorRGBA8 && obj.palette[was].flags == look.flags) {
+                    pal[was] = was;
+                    --obj.storedColors[was];
+                    continue;
+                }
+                look.renderMatIdx = object->getOrAddRenderMaterial(material);
+                pal[was] = obj.paletteIndex(look);
+                same = same && pal[was] == was;
             }
             readVal(in, bricks);
             for (uint32_t i = 0; i < bricks; ++i) {
@@ -400,6 +422,7 @@ private:
                 if (shown && !obj.bricks[at].listed) brickAddToRegion(brickGpu_.regions[brickRegionFor(brickGpu_, obj, obj.bricks[at].key)], obj, at);
             }
         }
+        return same;
     }
 
     bool saveRegion(uint32_t idx) {
@@ -437,7 +460,7 @@ private:
         n->setLoaded(true);
         const bool shown = bricksUploaded_ && !bricksDirty_;
         std::istringstream bricks(std::move(data));
-        readBricks(bricks, shown);
+        const bool same = readBricks(bricks, shown, storedRegions_.contains(storedPlace(*n)));
         for (const std::shared_ptr<NodeData>& pt : points) insertRecursive(root_, pt);
         n = nodeAt(idx);
         if (const auto stored = storedRegions_.extract(storedPlace(*n))) {
@@ -446,7 +469,7 @@ private:
                 for (uint32_t r : regionsOf(stored.mapped()))
                     if (--brickGpu_.regions[r].away == 0) brickRegionWhole(brickWorld_, brickGpu_.regions[r]);
         }
-        n->setDirty(false);
+        n->setDirty(!same);
         return true;
     }
 
@@ -486,7 +509,7 @@ private:
             if (brickPlaces_[p].bricks == last) continue;
             last = brickPlaces_[p].bricks;
             for (const PaletteEntry& look : last->palette)
-                if (brickPlaces_[p].object->getRenderMaterial(look.renderMatIdx).chromaticity != 0u) return true;
+                if (!(look == PaletteEntry{}) && brickPlaces_[p].object->getRenderMaterial(look.renderMatIdx).chromaticity != 0u) return true;
         }
         return false;
     }
@@ -509,6 +532,9 @@ private:
             if (parts.insert({obj.objectId, {cell.x(), cell.y(), cell.z()}}).second) stored.push_back({obj.objectId, obj.bricks[brick].key});
             obj.bricks[brick].count = 0;
         }
+        std::unordered_map<BrickObject*, std::array<uint8_t, BRICK_PALETTE_MAX + 1>> colors;
+        for (uint32_t p : places) brickPlaces_[p].get()->markColors(colors[brickPlaces_[p].bricks].data());
+        for (const auto& [obj, used] : colors) obj->noteStored(used.data());
         ++offloadedNodes_;
         if (shown)
             for (uint32_t r : regionsOf(stored)) {
@@ -2088,6 +2114,10 @@ private:
             object->smallestVoxel.store(size);
             object->smallestSinceScan.store(size);
         }
+        if (!object->hasRoomFor(material)) {
+            fullObject_.store(objectId, std::memory_order_relaxed);
+            return false;
+        }
         writer_.objectId = objectId;
         writer_.object = object.get();
         writer_.bricks = &bricks;
@@ -2106,6 +2136,10 @@ private:
         BrickObject& obj = *writer_.bricks;
         if (std::abs(size - obj.voxelSize) > obj.voxelSize * 0.001f) return BRICK_EMPTY;
         if (!(writer_.material == material)) {
+            if (!writer_.object->hasRoomFor(material)) {
+                fullObject_.store(objectId, std::memory_order_relaxed);
+                return BRICK_EMPTY;
+            }
             writer_.materialIdx = writer_.object->getOrAddRenderMaterial(material);
             writer_.material = material;
         }
@@ -2114,7 +2148,69 @@ private:
             writer_.body = body;
         }
         if (!obj.originSet) obj.setOriginFrom(writer_.object->toLocal(pos.exact()), size);
-        return obj.exactPaletteIndex(PaletteEntry{rgba, writer_.materialIdx, writer_.bodyIdx, uint16_t(PALETTE_FLAG_STATIC | colorBits)});
+        const uint8_t pal = obj.exactPaletteIndex(PaletteEntry{rgba, writer_.materialIdx, writer_.bodyIdx, uint16_t(PALETTE_FLAG_STATIC | colorBits)});
+        if (pal == BRICK_EMPTY) fullObject_.store(objectId, std::memory_order_relaxed);
+        return pal;
+    }
+
+    static constexpr int NO_OBJECT = INT32_MIN;
+    std::atomic<int> fullObject_{NO_OBJECT};
+
+    void findMaterials(uint32_t idx, const GridObject& object, const WorldBox& bounds, std::array<bool, 256>& used) const {
+        const OctreeNode* node = nodeAt(idx);
+        if (!node->bounds().intersects(bounds)) return;
+        for (const std::shared_ptr<NodeData>& pt : pointsView(idx))
+            if (pt && pt->object == &object) used[pt->renderMatIdx] = true;
+        if (node->isLeaf()) return;
+        for (int i = 0; i < 8; ++i)
+            if (node->hasChild(i)) findMaterials(node->firstChild + i, object, bounds, used);
+    }
+
+    bool freeUnused(GridObject& object) {
+        const uint32_t wait = object.freeWait.load(std::memory_order_relaxed);
+        if (wait > 0) {
+            object.freeWait.store(wait - 1, std::memory_order_relaxed);
+            return false;
+        }
+        TreeChange change(gate_);
+        std::array<bool, 256> used{};
+        bool freed = false;
+        size_t bricks = 0;
+        const std::unordered_map<int, BrickObject>::iterator of = brickWorld_.objects.find(object.id);
+        if (of != brickWorld_.objects.end()) {
+            const size_t spare = of->second.spareColors.size();
+            if (!bricksUploaded_ || bricksDirty_) of->second.dropTreeVoxels();
+            of->second.freeColors();
+            freed = of->second.spareColors.size() > spare;
+            bricks = of->second.bricks.size();
+            for (const PaletteEntry& look : of->second.palette) used[look.renderMatIdx] = true;
+        }
+        if (root_ != INVALID_IDX) findMaterials(root_, object, object.extent, used);
+        if (object.freeMaterials(used)) freed = true;
+        writer_ = BrickWriter();
+        if (!freed) object.freeWait.store(uint32_t(bricks) + 1024u, std::memory_order_relaxed);
+        return freed;
+    }
+
+    bool freeFullObject(TreeUse& use, int objectId) {
+        if (fullObject_.load(std::memory_order_relaxed) != objectId) return false;
+        fullObject_.store(NO_OBJECT, std::memory_order_relaxed);
+        use.end();
+        const bool freed = freeUnused(*getOrCreateObject(objectId));
+        use.begin();
+        return freed;
+    }
+
+    void freeFullObjects() {
+        for (std::pair<const int, BrickObject>& o : brickWorld_.objects)
+            if (o.second.isFull()) freeUnused(*getOrCreateObject(o.first));
+    }
+
+    void makeRoomFor(TreeUse& use, GridObject& object, const RenderMaterial& material) {
+        if (object.hasRoomFor(material)) return;
+        use.end();
+        freeUnused(object);
+        use.begin();
     }
 
     bool writeToBrick(const ExactPosition& pos, int objectId, float size, uint32_t rgba, const RenderMaterial& material, const PhysicsMaterial_& body, uint16_t colorBits) {
@@ -2423,6 +2519,7 @@ private:
     void compactVoxels(bool all, Pass pass) {
         measureVoxelSizes(true);
         const std::vector<std::shared_ptr<GridObject>> objects = allObjects();
+        freeFullObjects();
         if (bricksUploaded_ && !bricksDirty_) pass = Pass::BACKGROUND;
         else for (const std::shared_ptr<GridObject>& object : objects) prepareBricks(*object);
         insertedSinceCompacting_ = 0;
@@ -2461,6 +2558,7 @@ private:
         {
             TreeChange change(gate_);
             if (root_ == INVALID_IDX) return;
+            freeFullObjects();
             places.push_back({nodeAt(root_)->center, nodeAt(root_)->level, false});
         }
         while (!places.empty() && !stopWorker_) {
@@ -3062,13 +3160,16 @@ public:
         TreeUse use(gate_);
         const PhysicsMaterial_ pmat{bType, mass, stiffness, breakForce, damping};
         const uint32_t rgba = packRGBA8(Eigen::Vector4f(color.x(), color.y(), color.z(), std::clamp(1.0f - transmission, 0.0f, 1.0f)));
-        if (visible && active && bType == BodyType::STATIC && isBlank(data) && writeToBrick(pos, objectId, size, rgba, rmat, pmat, colorBits)) {
+        const bool fits = visible && active && bType == BodyType::STATIC && isBlank(data);
+        if (fits && (writeToBrick(pos, objectId, size, rgba, rmat, pmat, colorBits)
+                     || (freeFullObject(use, objectId) && writeToBrick(pos, objectId, size, rgba, rmat, pmat, colorBits)))) {
             use.end();
             if (memoryLimit_ > 0) makeRoom();
             return true;
         }
         auto obj = getOrCreateObject(objectId);
         obj->placeNear(pos);
+        makeRoomFor(use, *obj, rmat);
         const uint8_t rIdx = obj->getOrAddRenderMaterial(rmat);
         
         uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
@@ -3430,6 +3531,7 @@ public:
             readVal(in, rmat);
             readVal(in, pmat);
 
+            makeRoomFor(use, *obj, rmat);
             const uint8_t rIdx = obj->getOrAddRenderMaterial(rmat);
             uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
             const ExactPosition worldPos = placeAt + relPos;
@@ -3794,6 +3896,7 @@ public:
         {
             u_lock lock(obj->objMutex);
             if (index >= obj->renderMaterials.size()) return false;
+            if (std::find(obj->spareMaterials.begin(), obj->spareMaterials.end(), index) != obj->spareMaterials.end()) return false;
             obj->renderMatMap.erase(obj->renderMaterials[index]);
             obj->renderMaterials[index] = mat;
             obj->renderMatMap[mat] = uint8_t(index);
@@ -3931,6 +4034,7 @@ public:
             auto obj = getOrCreateObject(objectId);
             obj->placeNear(pos);
             RenderMaterial mat(emittance, roughness, metallic, ior, absorp);
+            if (!obj->hasRoomFor(mat)) freeUnused(*obj);
             const uint8_t rIdx = obj->getOrAddRenderMaterial(mat);
             
             PhysicsMaterial_ pmat{bType, mass};
@@ -4245,6 +4349,7 @@ public:
         if (newTransmission >= 0) pointData->setOpacity(1.0f - newTransmission);
         if (newIor >= 0) sellmeierFromConstant(newIor, mat.sellB, mat.sellC);
         
+        makeRoomFor(use, *sizeRecord, mat);
         pointData->renderMatIdx = sizeRecord->getOrAddRenderMaterial(mat);
         
         bool res = insertRecursive(root_, pointData);
@@ -4397,6 +4502,7 @@ public:
         if (!pointData) return false;
         RenderMaterial mat = pointData->renderMaterial();
         mat.chromaticity = packRGB9E5(chromaticity);
+        makeRoomFor(use, *pointData->object, mat);
         pointData->setMaterial(mat);
         brickRefreshVoxel(pointData);
         return true;
@@ -4408,6 +4514,7 @@ public:
         if (!pointData) return false;
         RenderMaterial mat = pointData->renderMaterial();
         sellmeierFromConstant(ior, mat.sellB, mat.sellC);
+        makeRoomFor(use, *pointData->object, mat);
         pointData->setMaterial(mat);
         brickRefreshVoxel(pointData);
         return true;
@@ -4420,6 +4527,7 @@ public:
         RenderMaterial mat = pointData->renderMaterial();
         mat.sellB = B;
         mat.sellC = C;
+        makeRoomFor(use, *pointData->object, mat);
         pointData->setMaterial(mat);
         brickRefreshVoxel(pointData);
         return true;
@@ -4431,6 +4539,7 @@ public:
         if (!pointData) return false;
         RenderMaterial mat = pointData->renderMaterial();
         mat.roughness = roughness;
+        makeRoomFor(use, *pointData->object, mat);
         pointData->setMaterial(mat);
         brickRefreshVoxel(pointData);
         return true;
@@ -4442,6 +4551,7 @@ public:
         if (!pointData) return false;
         RenderMaterial mat = pointData->renderMaterial();
         mat.metallic = metallic;
+        makeRoomFor(use, *pointData->object, mat);
         pointData->setMaterial(mat);
         brickRefreshVoxel(pointData);
         return true;
@@ -4499,6 +4609,7 @@ public:
             mat.chromaticity = packRGB9E5(Vec3::Constant(emittance));
             mat.roughness = roughness;
             mat.metallic = metallic;
+            makeRoomFor(use, *n->object, mat);
             n->renderMatIdx = n->object->getOrAddRenderMaterial(mat);
             invalidateLODForPoint(n);
         }
