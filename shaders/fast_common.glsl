@@ -202,13 +202,6 @@ vec4 surfaceColor(inout HitData hit, vec3 p) {
     return vec4(srgbToLinear(color), unpackRGBA8(hit.pt.color).a);
 }
 
-bool nearestVoxel(Ray ray, out HitData hit) {
-    BrickHit h;
-    if (!brickTrace(ray.origin, ray.dir, cam.maxDist, -1, h)) return false;
-    hit = hitFromBrick(h, ray.dir);
-    return true;
-}
-
 struct LayerWalk {
     HitData hit;
     int index;
@@ -216,23 +209,24 @@ struct LayerWalk {
     int bricks;
 };
 
-bool firstLayer(Ray ray, out LayerWalk w) {
+void startLayers(out LayerWalk w) {
     w.index = 0;
     w.budget = 1;
-    w.bricks = 0;
-    if (!nearestVoxel(ray, w.hit)) return false;
-    w.budget = budgetFromAlpha(unpackRGBA8(w.hit.pt.color).a);
-    return true;
+    w.bricks = -1;
 }
 
+///@brief Finds the next surface a ray looks through, or its first
 bool nextLayer(Ray ray, inout LayerWalk w) {
     if (++w.bricks >= MAX_LAYERS) return false;
+    bool first = w.bricks == 0;
     vec3 exitPoint = ray.origin + ray.dir * w.hit.tExit;
-    float after = max(w.hit.t, w.hit.tExit - smallStep(exitPoint, w.hit.pt.size));
+    float step = smallStep(exitPoint, w.hit.pt.size);
+    float after = first ? -1.0 : max(w.hit.t, w.hit.tExit - step);
     BrickHit h;
-    if (!brickTraceAfter(ray.origin, ray.dir, after, cam.maxDist, -1, h)) return false;
-    bool same = int(BRICK_INFO(h.brick).objectId) == w.hit.pt.objectId && touching(w.hit.tExit, h.t, exitPoint, w.hit.pt.size);
+    if (!brickTraceAfter(ray.origin, ray.dir, after, cam.maxDist, first ? -1 : w.hit.pt.objectId, 3.0 * step, h)) return false;
+    bool same = first || (int(BRICK_INFO(h.brick).objectId) == w.hit.pt.objectId && touching(w.hit.tExit, h.t, exitPoint, w.hit.pt.size));
     if (!same && ++w.index >= w.budget) return false;
     w.hit = hitFromBrick(h, ray.dir);
+    if (first) w.budget = budgetFromAlpha(unpackRGBA8(w.hit.pt.color).a);
     return true;
 }

@@ -84,8 +84,8 @@ void main() {
     float prevExit = 0.0;
 
     LayerWalk w;
-    bool more = firstLayer(ray, w);
-    while (more) {
+    startLayers(w);
+    while (max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w)) {
         HitData hit = w.hit;
         GPURenderData hitData = hit.pt;
         
@@ -99,7 +99,6 @@ void main() {
         if (isInternalVoxel && mat.chromaticity == 0u) {
             trans *= throughHit(ray, hit);
             prevExit = hit.tExit;
-            more = max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w);
             continue;
         }
 
@@ -153,7 +152,6 @@ void main() {
             depthOut = hit.t;
             objIdOut = float(hitData.objectId);
         }
-        more = max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w);
     }
     
     vec3 finalRGB = accum + trans * (sampleSkybox(rayDir) + starlight(rayDir, pixelAngle()));

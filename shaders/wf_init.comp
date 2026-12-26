@@ -81,7 +81,7 @@ void main() {
     p.u0 = uvec4(pixelIndex, rng, grng, PC_PACK(0, 0, 0));
     p.i1 = ivec4(-1, -1, -1, SET_HERO(FLAG_SPECULAR | FLAG_ALIVE, hero));
     pathsHot[gid] = p;
-    for (uint k = 0u; k < SHADOW_KINDS; ++k) shadowLight[gid * SHADOW_KINDS + k] = vec4(0.0);
+    shadowLight[gid] = vec4(0.0);
 
     pathsHit[gid].t = 0.0;
     pathsHit[gid].hitIndex = 0u;

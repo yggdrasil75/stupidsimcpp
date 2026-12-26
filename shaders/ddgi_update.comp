@@ -4,11 +4,20 @@
 #extension GL_GOOGLE_include_directive : require
 #include "wf_common.glsl"
 
-shared vec3 sRadiance[DDGI_RAYS];
-shared vec3 sDir[DDGI_RAYS];
-shared float sDist[DDGI_RAYS];
+struct ProbeRay {
+    uvec2 light;
+    uint dir;
+};
+shared ProbeRay sRays[DDGI_RAYS];
 shared bool sFresh;
 shared vec4 sBodies[MAX_SKY_LIGHTS][gl_WorkGroupSize.x];
+uint packRayDir(vec3 d) {
+    ivec3 v = ivec3(round(d * 511.0)) & 0x3FF;
+    return uint(v.x | v.y << 10 | v.z << 20);
+}
+
+vec3 unpackRayDir(uint v) { return vec3(ivec3(v << 22, v << 12, v << 2) >> 22) / 511.0; }
+
 mat3 probeRotation(uint seed) {
     float u1 = float(pcg_hash(seed) >> 8u) / 16777216.0;
     float u2 = float(pcg_hash(seed + 1u) >> 8u) / 16777216.0;
@@ -140,9 +149,9 @@ void main() {
             if (through != vec3(0.0)) radiance += through * ddgiIrradianceAt(hitPoint - nrm * hp.size, -nrm, dir) / PI;
         }
 
-        sRadiance[rayIdx] = radiance;
-        sDir[rayIdx] = dir;
-        sDist[rayIdx] = dist;
+        radiance = min(radiance, vec3(65000.0));
+        sRays[rayIdx].light = uvec2(packHalf2x16(radiance.rg), packHalf2x16(vec2(radiance.b, min(dist, 65000.0))));
+        sRays[rayIdx].dir = packRayDir(dir);
     }
     for (int i = 0; i < MAX_SKY_LIGHTS; ++i) sBodies[i][lane] = bodies[i];
     barrier();
@@ -163,9 +172,9 @@ void main() {
         vec3 sum = vec3(0.0);
         float wSum = 0.0;
         for (int r = 0; r < DDGI_RAYS; ++r) {
-            float w = max(0.0, dot(texelDir, sDir[r]));
+            float w = max(0.0, dot(texelDir, unpackRayDir(sRays[r].dir)));
             if (w <= 0.0) continue;
-            sum += sRadiance[r] * w;
+            sum += vec3(unpackHalf2x16(sRays[r].light.x), unpackHalf2x16(sRays[r].light.y).x) * w;
             wSum += w;
         }
         vec3 result = (wSum > 0.0) ? (sum * PI / wSum) : vec3(0.0);
@@ -185,10 +194,10 @@ void main() {
         vec2 sum = vec2(0.0);
         float wSum = 0.0;
         for (int r = 0; r < DDGI_RAYS; ++r) {
-            float w = max(0.0, dot(texelDir, sDir[r]));
+            float w = max(0.0, dot(texelDir, unpackRayDir(sRays[r].dir)));
             w = pow(w, cam.ddgiDepthSharpness);
             if (w <= 1e-6) continue;
-            float d = min(sDist[r], cam.maxDist);
+            float d = min(unpackHalf2x16(sRays[r].light.y).y, cam.maxDist);
             sum += vec2(d, d * d) * w;
             wSum += w;
         }

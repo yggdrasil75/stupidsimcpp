@@ -78,13 +78,8 @@ struct ShadowRay {
     vec3 contrib;
     uint lightIdx;
     vec3 thp;
-    uint kind;
+    uint pad;
 };
-
-const uint SHADOW_KIND_LIGHT = 0u;
-const uint SHADOW_KIND_SKY = 1u;
-const uint SHADOW_KIND_FOG = 2u;
-const uint SHADOW_KINDS = 3u;
 
 struct Counters {
     uint extendCount;

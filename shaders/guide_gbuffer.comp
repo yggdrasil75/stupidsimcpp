@@ -47,10 +47,9 @@ vec3 guideColour(vec3 rayDir, out bool hit, out HitData first) {
     float prevExit = 0.0;
 
     LayerWalk w;
-    hit = firstLayer(ray, w);
-    first = w.hit;
-    bool more = hit;
-    while (more) {
+    startLayers(w);
+    while (max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w)) {
+        if (!hasPrev) first = w.hit;
         GPURenderData hp = w.hit.pt;
         vec3 hitPos = ray.origin + ray.dir * w.hit.t;
         vec4 albedo = surfaceColor(w.hit, hitPos);
@@ -78,8 +77,8 @@ vec3 guideColour(vec3 rayDir, out bool hit, out HitData first) {
             hasPrev = true;
         }
         prevExit = w.hit.tExit;
-        more = max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w);
     }
+    hit = hasPrev;
     return clamp(accum + trans * (hit ? sampleSkybox(rayDir) : skyBehindBodies(rayDir)), 0.0, cam.skyEast.w);
 }
 
@@ -88,20 +87,20 @@ void main() {
     if (coord.x >= cam.width || coord.y >= cam.height) return;
 
     vec3 rayDir = pixelRay(vec2(coord) + 0.5);
-    bool hitSomething;
+    bool hitSomething = false;
     HitData first;
-    vec3 accum = guideColour(rayDir, hitSomething, first);
-    if (hitSomething) {
-        float footprint = first.t * 2.0 * cam.tanfovy / float(cam.height);
-        if (first.pt.size < gpush.ssVoxelPixels * footprint) {
-            for (int k = 0; k < SS_EXTRA; ++k) {
-                bool h;
-                HitData f;
-                accum += guideColour(pixelRay(vec2(coord) + 0.5 + SS_OFFSETS[k]), h, f);
-            }
-            accum /= float(SS_EXTRA + 1);
-        }
+    vec3 accum = vec3(0.0);
+    int rays = 1;
+    for (int k = 0; k < rays; ++k) {
+        bool h;
+        HitData f;
+        accum += guideColour(k == 0 ? rayDir : pixelRay(vec2(coord) + 0.5 + SS_OFFSETS[k - 1]), h, f);
+        if (k > 0) continue;
+        hitSomething = h;
+        first = f;
+        if (h && f.pt.size < gpush.ssVoxelPixels * f.t * 2.0 * cam.tanfovy / float(cam.height)) rays += SS_EXTRA;
     }
+    accum /= float(rays);
     vec3 points = hitSomething ? vec3(0.0) : bodyDiscs(rayDir) + starlight(rayDir, pixelAngle());
     if (cam.fogVolumeCount > 0) {
         vec3 invD = vec3(abs(rayDir.x) > 1e-8 ? 1.0 / rayDir.x : 1e8, abs(rayDir.y) > 1e-8 ? 1.0 / rayDir.y : 1e8,

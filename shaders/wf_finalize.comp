@@ -46,8 +46,7 @@ void main() {
     }
 
     PathHot p = pathsHot[gid];
-    vec3 rad = p.rad.xyz;
-    for (uint k = 0u; k < SHADOW_KINDS; ++k) rad += shadowLight[gid * SHADOW_KINDS + k].xyz;
+    vec3 rad = p.rad.xyz + shadowLight[gid].xyz;
     if (isInvalid(rad)) rad = vec3(0.0);
     float depth = p.rad.w;
     float complexity = p.thp.w;

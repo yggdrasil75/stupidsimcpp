@@ -62,7 +62,7 @@ namespace cfg {
     constexpr int   videoScale   = 2;
     constexpr int   bounces      = 4;
     constexpr int   refSamples   = 32;
-    constexpr int   superSamples = 2;
+    constexpr int   superSamples = 1;
     constexpr float superScale   = 0.5f;
     constexpr int   settleFrames = 60;     // superblended frames before a sunset or night still is saved
     // videos

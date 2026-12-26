@@ -45,6 +45,14 @@ layout(binding = 7) uniform CameraData {
     int   height;
 } cam;
 
+#define WC_BINDING 8
+#define WC_TOUCHED_BINDING 9
+#define WC_PARAMS_BINDING 10
+#include "world_cache.glsl"
+
+const float WC_SEED_FRAMES = 2.0;
+const float WC_FADE_FRAMES = 3600.0;
+
 vec3 prevOrigin() { return vec3(pc.prevOx, pc.prevOy, pc.prevOz); }
 vec3 prevInvDir()   { return vec3(pc.prevIDx, pc.prevIDy, pc.prevIDz); }
 vec3 prevInvRight() { return vec3(pc.prevIRx, pc.prevIRy, pc.prevIRz); }
@@ -204,6 +212,21 @@ void main() {
                 histLen   *= inv;
                 found = !svgfInvalid(histColor);
             }
+        }
+    }
+
+    if (!found && !sky && !glossy) {
+        float ndcX = (2.0 * (float(x) + 0.5) / float(pc.width)  - 1.0) * cam.tanfovx;
+        float ndcY = (1.0 - 2.0 * (float(y) + 0.5) / float(pc.height)) * cam.tanfovy;
+        vec3 world = cam.origin + normalize(cam.dir + cam.right * ndcX + cam.up * ndcY) * curDepth;
+        vec3 cached;
+        float frames, age;
+        if (wcLookup(world, curNrm, int(gbuf[idx * GBUF_STRIDE + 7]), cached, frames, age) && !svgfInvalid(cached)) {
+            histLen = min(WC_SEED_FRAMES, frames) * clamp(1.0 - age / WC_FADE_FRAMES, 0.0, 1.0);
+            found = histLen > 0.0;
+            histColor = cached;
+            histM1 = svgfLum(cached);
+            histM2 = histM1 * histM1;
         }
     }
 

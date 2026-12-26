@@ -24,10 +24,10 @@
 #include <algorithm>
 #include <iostream>
 
-#include "../eigen/Eigen/Dense"
-#include "../util/grid/grid3eigen.hpp"
-#include "../util/noise/pnoise2.hpp"
-#include "../util/bonsai.hpp"
+#include "../../eigen/Eigen/Dense"
+#include "../grid/grid3eigen.hpp"
+#include "../noise/pnoise2.hpp"
+#include "../bonsai.hpp"
 
 using Vec3 = Eigen::Vector3f;
 using Octree = Grid::Octree<int>;

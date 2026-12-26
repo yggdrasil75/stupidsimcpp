@@ -29,5 +29,5 @@ void main() {
     vec3 add = thp * directLight;
     if (isInvalid(add)) return;
 
-    shadowLight[pathSlot * SHADOW_KINDS + min(sr.kind, SHADOW_KINDS - 1u)].xyz += add;
+    shadowLight[pathSlot].xyz += add;
 }

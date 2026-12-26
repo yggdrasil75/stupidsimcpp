@@ -2950,7 +2950,7 @@ struct GpuContext {
         detailSelectLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 5);
         detailAccumLayout = makeComputeLayout(5, SSBO, {}, sizeof(float) * 32);
         // SVGF reproject: 7 storage buffers and the current camera at binding 7
-        svgfReprojectLayout = makeComputeLayout(8, SSBO, {{7, UBO}}, sizeof(float) * 16 + sizeof(int) * 5);
+        svgfReprojectLayout = makeComputeLayout(11, SSBO, {{7, UBO}}, sizeof(float) * 16 + sizeof(int) * 5);
         svgfMomentsLayout = makeComputeLayout(6, SSBO, {}, sizeof(int) * 2 + sizeof(float) * 3);
 
         makeComputePipelines({
@@ -3535,9 +3535,11 @@ struct GpuContext {
 
         // Reproject reads outBuffer and writes the scratch; it samples neighbours
         // so it cannot write outBuffer in place.
+        writeWorldCacheParams(camData);
         writeSet(svgfReprojectLayout, frameSet(svgfReprojectLayout), {
             {0, outBuffer}, {1, gbuf}, {2, histIn}, {3, histOut}, {4, smoothScratchBuffer},
-            {5, adaptiveBuffer}, {6, svgfVarBuffer[1]}, {7, ptCameraBuffer, sizeof(GPUCameraData)}});
+            {5, adaptiveBuffer}, {6, svgfVarBuffer[1]}, {7, ptCameraBuffer, sizeof(GPUCameraData)},
+            {8, worldCacheBuffer ? worldCacheBuffer.buffer : histIn}, {9, wcTouchedBuffer}, {10, wcParamsBuffer[frameSlot]}});
 
         struct {
             float prevOx, prevOy, prevOz;
@@ -3593,6 +3595,22 @@ struct GpuContext {
         return true;
     }
 
+    ///@brief Tells this frame's passes how to look things up in the world cache
+    void writeWorldCacheParams(const GPUCameraData& camData) {
+        const VkDeviceSize pixels = VkDeviceSize(camData.guideWidth) * camData.guideHeight;
+        ensureZeroedBuffer(wcTouchedBuffer, (pixels + 1) * sizeof(uint32_t));
+        GPUWorldCacheParams wcp{};
+        for (int i = 0; i < 3; ++i) wcp.viewCell[i] = int(std::lround(camData.viewOrigin[i] / WORLD_CELL));
+        wcp.capacity = worldCacheBuffer ? uint32_t(worldCacheBuffer.capacity / sizeof(GPUWorldCacheEntry)) : 0u;
+        wcp.frame = camData.wcFrame;
+        wcp.enabled = (camData.wcEnabled != 0 && worldCacheBuffer) ? 1u : 0u;
+        wcp.maxAge = uint32_t(WC_MAX_AGE);
+        wcp.touchedCapacity = uint32_t(pixels);
+        wcp.lightingFrame = lightingFrame;
+        ensureBuffer(wcParamsBuffer[frameSlot], 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, GpuMemory::Host);
+        std::memcpy(wcParamsBuffer[frameSlot].mapped, &wcp, sizeof(wcp));
+    }
+
     ///@brief Guided-filter blend of the PT and guide buffers into finalOutBuffer.
     ///@param deferWait Return before the pass completes; collect with awaitPostPass
     ///@param camData This frame's camera (its basis and field of view), for the full-resolution history
@@ -3619,18 +3637,7 @@ struct GpuContext {
             outputHistHeight = uint32_t(height);
         }
         const uint32_t histIn = outputHistSlot, histOut = 1u - outputHistSlot;
-        // world cache: every pixel can list at most one cell a frame
-        ensureZeroedBuffer(wcTouchedBuffer, (pixels + 1) * sizeof(uint32_t));
-        GPUWorldCacheParams wcp{};
-        for (int i = 0; i < 3; ++i) wcp.viewCell[i] = int(std::lround(camData.viewOrigin[i] / WORLD_CELL));
-        wcp.capacity = worldCacheBuffer ? uint32_t(worldCacheBuffer.capacity / sizeof(GPUWorldCacheEntry)) : 0u;
-        wcp.frame = camData.wcFrame;
-        wcp.enabled = (camData.wcEnabled != 0 && worldCacheBuffer) ? 1u : 0u;
-        wcp.maxAge = uint32_t(WC_MAX_AGE);
-        wcp.touchedCapacity = uint32_t(pixels);
-        wcp.lightingFrame = lightingFrame;
-        ensureBuffer(wcParamsBuffer[postSlot], 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, GpuMemory::Host);
-        std::memcpy(wcParamsBuffer[postSlot].mapped, &wcp, sizeof(wcp));
+        writeWorldCacheParams(camData);
         VkBuffer wcCache = worldCacheBuffer ? worldCacheBuffer.buffer : outputHistBuffer[histOut].buffer;
         writeSet(outputTemporalLayout, frameSet(outputTemporalLayout), {
             {0, guideBuffer}, {1, finalOutBuffer[postSlot]}, {2, blendFoundBuffer},
@@ -3729,7 +3736,6 @@ struct GpuContext {
 ///@brief Extra extend/shade rounds per sample for refraction and internal reflection
 static constexpr int WF_TRANSPARENT_ROUNDS = 12;
 static constexpr float OUTPUT_HISTORY_FRAMES = 8.0f;
-static constexpr VkDeviceSize WF_SHADOW_KINDS = 3;
 
 ///@brief Path tracer stages timed by the stage timers (dispatchWavefront)
 enum WfStage : uint32_t { WF_ST_INIT, WF_ST_EXTEND_PRIMARY, WF_ST_EXTEND_BOUNCE, WF_ST_SHADE, WF_ST_SHADOW,
@@ -3913,8 +3919,8 @@ void ensureWavefrontBuffers(uint32_t maxPaths) {
     created |= ensureBuffer(wfExtendABuf, n * sizeof(uint32_t), store);
     created |= ensureBuffer(wfExtendBBuf, n * sizeof(uint32_t), store);
     created |= ensureBuffer(wfShadeBuf, n * sizeof(uint32_t), store);
-    created |= ensureBuffer(wfShadowBuf, 2 * n * WF_SHADOW_STRIDE, store);   // a surface queues emissive and sky (body or sky dome) rays
-    created |= ensureBuffer(wfShadowLightBuf, n * WF_SHADOW_KINDS * 4 * sizeof(float), store);
+    created |= ensureBuffer(wfShadowBuf, n * WF_SHADOW_STRIDE, store);
+    created |= ensureBuffer(wfShadowLightBuf, n * 4 * sizeof(float), store);
     created |= ensureBuffer(wfCounterBuf, WF_COUNTER_SIZE, store | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
     wfDescStale |= created;
 }

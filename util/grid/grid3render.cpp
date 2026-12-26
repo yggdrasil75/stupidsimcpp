@@ -504,10 +504,9 @@ frame Octree<T>::endFastRenderFrameVulkan(InFlightFrame& pending) {
     TIME_FUNCTION;
     if (!pending.pending) return frame();
 
-    vkCtx.awaitSlot(pending.slot);
-    vkCtx.collectGpuTimers();
     pending.pending = false;
-
+    if (!vkCtx.displayDirect) vkCtx.awaitSlot(pending.slot);
+    vkCtx.collectGpuTimers();
     if (vkCtx.displayDirect) return frame();
     return frameFromPresented(vkCtx.readbackSlot(pending.slot), pending.width, pending.height, pending.colorformat);
 }

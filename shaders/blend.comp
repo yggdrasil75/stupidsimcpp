@@ -1,14 +1,6 @@
 #version 450
 layout(local_size_x = 16, local_size_y = 16) in;
 
-#define BMFR_ORDER 1
-
-#if BMFR_ORDER == 2
-  #define BMFR_K 10
-#else
-  #define BMFR_K 7
-#endif
-
 const int COEFF_STRIDE = 24;
 const int GUIDE_STRIDE = 9;
 
@@ -86,23 +78,13 @@ vec3 tapIrradiance(int lx, int ly, int pIdx, float invSamples) {
     return max(p, vec3(0.0)) / albedoFloor(g);
 }
 
-void buildFeatures(vec3 g, vec3 n, out float phi[BMFR_K]) {
-    phi[0] = 1.0;
-    phi[1] = g.r;
-    phi[2] = g.g;
-    phi[3] = g.b;
-#if BMFR_ORDER == 2
-    phi[4] = g.r * g.r;
-    phi[5] = g.g * g.g;
-    phi[6] = g.b * g.b;
-    phi[7] = n.x;
-    phi[8] = n.y;
-    phi[9] = n.z;
-#else
-    phi[4] = n.x;
-    phi[5] = n.y;
-    phi[6] = n.z;
-#endif
+///@brief A low-resolution pixel's fit at a full-resolution color and normal
+vec3 fitAt(int cell, vec3 g, vec3 n) {
+    int c = cell * COEFF_STRIDE;
+    vec3 v = vec3(coeff[c], coeff[c + 1], coeff[c + 2]);
+    v += g.r * vec3(coeff[c + 3], coeff[c + 4], coeff[c + 5]) + g.g * vec3(coeff[c + 6], coeff[c + 7], coeff[c + 8]) + g.b * vec3(coeff[c + 9], coeff[c + 10], coeff[c + 11]);
+    v += n.x * vec3(coeff[c + 12], coeff[c + 13], coeff[c + 14]) + n.y * vec3(coeff[c + 15], coeff[c + 16], coeff[c + 17]) + n.z * vec3(coeff[c + 18], coeff[c + 19], coeff[c + 20]);
+    return v;
 }
 
 void main() {
@@ -142,12 +124,7 @@ void main() {
     vec3 irrMax = vec3(0.0);
 
     float sumW = 0.0;
-    float sumT[BMFR_K][3];
-    for (int k = 0; k < BMFR_K; ++k) {
-        sumT[k][0] = 0.0;
-        sumT[k][1] = 0.0;
-        sumT[k][2] = 0.0;
-    }
+    vec3 fit = vec3(0.0);
 
     for (int j = 0; j <= 1; ++j)
     for (int i = 0; i <= 1; ++i) {
@@ -167,12 +144,7 @@ void main() {
         irrMin = min(irrMin, irr);
         irrMax = max(irrMax, irr);
 
-        int ci = (ny * pc.lowW + nx) * COEFF_STRIDE;
-        for (int k = 0; k < BMFR_K; ++k) {
-            sumT[k][0] += coeff[ci + k * 3 + 0] * w;
-            sumT[k][1] += coeff[ci + k * 3 + 1] * w;
-            sumT[k][2] += coeff[ci + k * 3 + 2] * w;
-        }
+        fit += w * fitAt(ny * pc.lowW + nx, guideC, fastN);
         sumW += w;
     }
 
@@ -191,12 +163,7 @@ void main() {
             vec3 irr = tapIrradiance(nx, ny, pIdx, invSamples);
             irrMin = min(irrMin, irr);
             irrMax = max(irrMax, irr);
-            int ci = (ny * pc.lowW + nx) * COEFF_STRIDE;
-            for (int k = 0; k < BMFR_K; ++k) {
-                sumT[k][0] += coeff[ci + k * 3 + 0] * w;
-                sumT[k][1] += coeff[ci + k * 3 + 1] * w;
-                sumT[k][2] += coeff[ci + k * 3 + 2] * w;
-            }
+            fit += w * fitAt(ny * pc.lowW + nx, guideC, fastN);
             sumW += w;
         }
     }
@@ -204,17 +171,8 @@ void main() {
     int outIdx = (y * pc.width + x) * 3;
     vec3 result;
     if (sumW > 0.0) {
-        float invW = 1.0 / sumW;
-        float phi[BMFR_K];
-        buildFeatures(guideC, fastN, phi);
-        result = vec3(0.0);
-        for (int k = 0; k < BMFR_K; ++k) {
-            result.r += sumT[k][0] * invW * phi[k];
-            result.g += sumT[k][1] * invW * phi[k];
-            result.b += sumT[k][2] * invW * phi[k];
-        }
         vec3 a = albedoFloor(guideC);
-        vec3 irr = clamp(result / a, irrMin * 0.9, irrMax * 1.1);
+        vec3 irr = clamp(fit / sumW / a, irrMin * 0.9, irrMax * 1.1);
         vec3 detailIrr;
         float wD = detailWeight(x, y, fastObj, detailIrr);
         result = mix(irr, detailIrr, wD) * a;

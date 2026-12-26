@@ -313,10 +313,10 @@ bool brickTrace(vec3 ro, vec3 rd, float tMax, int skipObjectId, out BrickHit bes
     return found;
 }
 
-///@brief Nearest occupied voxel strictly beyond tAfter
-bool brickTraceAfter(vec3 ro, vec3 rd, float tAfter, float tMax, int skipObjectId, out BrickHit best) {
+///@brief Nearest occupied voxel beyond tAfter
+bool brickTraceAfter(vec3 ro, vec3 rd, float tAfter, float tMax, int leaving, float step, out BrickHit best) {
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ro, tAfter, rd, tMax);
+    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ro, max(tAfter, 0.0), rd, tMax);
     LocalRay r;
     r.frame = NO_FRAME;
     float tBest = tMax;
@@ -329,12 +329,14 @@ bool brickTraceAfter(vec3 ro, vec3 rd, float tAfter, float tMax, int skipObjectI
         float tIn, tOut;
         if (!brickBounds(g, r.ro, r.invD, tIn, tOut)) continue;
         if (tIn >= tBest || tOut <= tAfter) continue;
-        if (skipObjectId != -1 && int(BRICK_INFO(b).objectId) == skipObjectId) continue;
         BrickDDA dda;
         brickDDAStart(g, r.ro, r.rd, r.invD, max(tIn, 0.0), dda);
         BrickHit h;
         while (brickDDANext(g, b, dda, min(tOut, tBest), h)) {
-            if (h.t <= tAfter) continue;
+            if (h.t <= tAfter) {
+                if (h.tExit <= tAfter + step || int(BRICK_INFO(b).objectId) != leaving) continue;
+                h.t = tAfter;
+            }
             if (h.t < tBest) {
                 tBest = h.t;
                 best = h;

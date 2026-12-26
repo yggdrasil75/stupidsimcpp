@@ -20,6 +20,22 @@ bool keepShadowRay(vec3 contrib, inout vec3 thp, inout uint rng) {
     return true;
 }
 
+void pickShadowRay(inout ShadowRay kept, ShadowRay other, inout uint rng) {
+    float a = dot(kept.contrib * kept.thp, vec3(0.2126, 0.7152, 0.0722)), b = dot(other.contrib * other.thp, vec3(0.2126, 0.7152, 0.0722));
+    if (b <= 0.0) return;
+    if (a <= 0.0) {
+        kept = other;
+        return;
+    }
+    float chance = clamp(a / (a + b), SHADOW_MIN_CHANCE, 1.0 - SHADOW_MIN_CHANCE);
+    if (nextFloat(rng) < chance) {
+        kept.thp /= chance;
+        return;
+    }
+    kept = other;
+    kept.thp /= 1.0 - chance;
+}
+
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     if (gid >= ctr.shadeCount) return;
@@ -183,7 +199,7 @@ void main() {
                 gbuf[gi + 4u] = offsetNorm.y;
                 gbuf[gi + 5u] = offsetNorm.z;
                 gbuf[gi + 6u] = roughness;
-                gbuf[gi + 7u] = 0.0;
+                gbuf[gi + 7u] = float(lightCellPower(hitData.size));
             }
         }
 
@@ -282,6 +298,10 @@ void main() {
         uvec2 lightCell = lightCellAt(hitPoint);
         bool neeDone = (lightCell.y > 0u && entering == 1 && !isEmissive && (pspec + pdiff) > 0.001)
                        && !probeVertex;
+
+        ShadowRay shadowRay;
+        shadowRay.contrib = vec3(0.0);
+        shadowRay.thp = throughput;
 
         if (neeDone) {
             vec3 shadowOrigin = hitPoint + offsetNorm * gap;
@@ -443,18 +463,11 @@ void main() {
                     float lightLum = dot(unweighted * throughput, vec3(0.2126, 0.7152, 0.0722));
                     if (cacheOn) vaUpdateLight(rslot, lightLum * lightLum);
 
-                    ShadowRay sr;
-                    sr.o_tmax   = vec4(shadowOrigin, shadowMaxDist);
-                    sr.dir      = L;
-                    sr.slot     = slot;
-                    sr.contrib  = contrib;
-                    sr.lightIdx = emissivePtIdx;
-                    sr.thp      = throughput;
-                    sr.kind     = SHADOW_KIND_LIGHT;
-                    if (keepShadowRay(sr.contrib, sr.thp, grng)) {
-                        uint si = atomicAdd(ctr.shadowCount, 1u);
-                        shadowQueue[si] = sr;
-                    }
+                    shadowRay.o_tmax   = vec4(shadowOrigin, shadowMaxDist);
+                    shadowRay.dir      = L;
+                    shadowRay.slot     = slot;
+                    shadowRay.contrib  = contrib;
+                    shadowRay.lightIdx = emissivePtIdx;
                 }
             }
         }
@@ -506,12 +519,12 @@ void main() {
                 }
                 sr.lightIdx = 0xFFFFFFFFu;   // the sky: no light voxel to skip, no distance fog
                 sr.thp      = throughput;
-                sr.kind     = SHADOW_KIND_SKY;
-                if (keepShadowRay(sr.contrib, sr.thp, grng)) {
-                    uint si = atomicAdd(ctr.shadowCount, 1u);
-                    shadowQueue[si] = sr;
-                }
+                pickShadowRay(shadowRay, sr, grng);
             }
+        }
+        if (max(max(shadowRay.contrib.x, shadowRay.contrib.y), shadowRay.contrib.z) > 0.0 && keepShadowRay(shadowRay.contrib, shadowRay.thp, grng)) {
+            uint si = atomicAdd(ctr.shadowCount, 1u);
+            shadowQueue[si] = shadowRay;
         }
 
         float r1 = nextFloat(rng);
