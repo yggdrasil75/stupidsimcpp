@@ -366,7 +366,7 @@ struct PlantDNA {
         return child;
     }
     
-    void serialize(std::ofstream& out) const {
+    void serialize(std::ostream& out) const {
         out.write(reinterpret_cast<const char*>(&generation), sizeof(generation));
         out.write(reinterpret_cast<const char*>(&isSterile), sizeof(isSterile));
         size_t mSize = genomeMarker.size();
@@ -389,7 +389,7 @@ struct PlantDNA {
         out.write(reinterpret_cast<const char*>(&growthCostWater), sizeof(growthCostWater));
     }
 
-    void deserialize(std::ifstream& in) {
+    void deserialize(std::istream& in) {
         in.read(reinterpret_cast<char*>(&generation), sizeof(generation));
         in.read(reinterpret_cast<char*>(&isSterile), sizeof(isSterile));
         size_t mSize;
@@ -426,7 +426,7 @@ struct PlantsimParticle {
     }
     virtual ~PlantsimParticle() = default;
     
-    virtual void serialize(std::ofstream& out) const {
+    virtual void serialize(std::ostream& out) const {
         out.write(reinterpret_cast<const char*>(&pt), sizeof(pt));
         out.write(reinterpret_cast<const char*>(&energy), sizeof(energy));
         out.write(reinterpret_cast<const char*>(&velocity.x()), sizeof(float) * 3);
@@ -447,7 +447,7 @@ struct PlantsimParticle {
         in.read(reinterpret_cast<char*>(&strength), sizeof(strength));
     }
 
-    static std::shared_ptr<PlantsimParticle> deserialize(std::ifstream& in);
+    static std::shared_ptr<PlantsimParticle> deserialize(std::istream& in);
 };
 
 struct AirParticle : public PlantsimParticle {
@@ -622,7 +622,7 @@ struct SnowParticle : public PlantsimParticle {
     }
 };
 
-inline std::shared_ptr<PlantsimParticle> PlantsimParticle::deserialize(std::ifstream& in) {
+inline std::shared_ptr<PlantsimParticle> PlantsimParticle::deserialize(std::istream& in) {
     ParticleType type;
     in.read(reinterpret_cast<char*>(&type), sizeof(type));
 

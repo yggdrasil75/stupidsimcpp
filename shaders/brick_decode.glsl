@@ -105,7 +105,6 @@ const uint PALETTE_FLAG_CLOUDY = 1u << 13;
 const uint PALETTE_FLAG_GLOWS = 1u << 14;
 const uint PALETTE_FLAG_NOISE = 1u << 15;
 const uint PALETTE_FLAG_MATERIAL_NOISE = 1u << 16;
-const int BLEND_FAR_CELLS = 4;
 const float NO_DETAIL = 1e30;
 
 struct VoxelLook {
@@ -136,7 +135,12 @@ uvec2 materialRole(uint flags) {
 
 vec3 unpackRefraction(uint v) { return 1.0 + 2.0 * vec3(float(v & 0x7FFu) / 2047.0, float((v >> 11u) & 0x7FFu) / 2047.0, float(v >> 22u) / 1023.0); }
 
-uint brickBlendWords(GPUBrick h) { return brickFarLevel(h) > 0u ? 125u : 8u; }
+int brickBlendCells(GPUBrick h) { return min(1 << brickFarLevel(h), 4); }
+
+uint brickBlendWords(GPUBrick h) {
+    int side = brickBlendCells(h) + 1;
+    return uint(side * side * side);
+}
 
 uint brickBlendKinds(inout uint at) {
     uint header = brickMatWord(at), kinds = (header >> 8u) & 0xFFFFu;
@@ -163,7 +167,7 @@ vec4 brickBlend(uint b, uint kind, vec3 p, vec4 own) {
     uint kinds = brickBlendKinds(at), bit = 1u << kind;
     if ((kinds & bit) == 0u) return own;
     GPUBrick h = BRICK(b);
-    int cells = brickFarLevel(h) > 0u ? BLEND_FAR_CELLS : 1;
+    int cells = brickBlendCells(h);
     at += uint(bitCount(kinds & (bit - 1u))) * brickBlendWords(h);
     vec3 q = clamp((p - brickMin(h)) / (h.pitch * float(BRICK_DIM)), 0.0, 1.0) * float(cells);
     ivec3 c = min(ivec3(q), ivec3(cells - 1));

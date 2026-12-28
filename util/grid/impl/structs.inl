@@ -285,7 +285,7 @@ inline Eigen::Vector3f srgbToLinear(const Eigen::Vector3f& c) {
 }
 
 template<typename V>
-static void writeVal(std::ofstream& out, const V& val) {
+static void writeVal(std::ostream& out, const V& val) {
     out.write(reinterpret_cast<const char*>(&val), sizeof(V));
 }
 
@@ -299,13 +299,13 @@ static void readVal(std::istream& in, V& val) {
     in.read(reinterpret_cast<char*>(&val), sizeof(V));
 }
 
-static inline void writeVec3(std::ofstream& out, const Vec3& vec) {
+static inline void writeVec3(std::ostream& out, const Vec3& vec) {
     writeVal(out, vec.x());
     writeVal(out, vec.y());
     writeVal(out, vec.z());
 }
 
-static inline void readVec3(std::ifstream& in, Vec3& vec) {
+static inline void readVec3(std::istream& in, Vec3& vec) {
     float x, y, z;
     readVal(in, x);
     readVal(in, y);
@@ -313,14 +313,14 @@ static inline void readVec3(std::ifstream& in, Vec3& vec) {
     vec = Vec3(x, y, z);
 }
 
-static inline void writeVec4(std::ofstream& out, const Eigen::Vector4f& vec) {
+static inline void writeVec4(std::ostream& out, const Eigen::Vector4f& vec) {
     writeVal(out, vec.x());
     writeVal(out, vec.y());
     writeVal(out, vec.z());
     writeVal(out, vec.w());
 }
 
-static inline void readVec4(std::ifstream& in, Eigen::Vector4f& vec) {
+static inline void readVec4(std::istream& in, Eigen::Vector4f& vec) {
     float x, y, z, w;
     readVal(in, x);
     readVal(in, y);
@@ -775,12 +775,26 @@ struct VoxelBatch {
     struct Voxel {
         ExactPosition at;
         uint32_t look;
+        uint32_t count = 1;
     };
     std::vector<Look> looks;
     std::vector<Voxel> voxels;
 
     void addVoxel(const ExactPosition& pos, int objectId, float voxel, const VoxelMat& m) {
         voxels.push_back({pos, lookOf(objectId, voxel, m)});
+    }
+
+    void addColumn(const ExactPosition& top, uint32_t count, int objectId, float voxel, const VoxelMat& m) {
+        voxels.push_back({top, lookOf(objectId, voxel, m), count});
+    }
+
+    void splitColumns() {
+        std::vector<Voxel> all;
+        for (const Voxel& v : voxels)
+            for (uint32_t k = 0; k < v.count; ++k)
+                all.push_back({ExactPosition(v.at.exact() - Eigen::Vector3d(0.0, 0.0, double(k) * looks[v.look].size)), v.look});
+        for (size_t i = all.size(); i-- > 0;) looks[all[i].look].first = i;
+        voxels = std::move(all);
     }
 
     std::unordered_map<size_t, uint32_t> known;
@@ -877,6 +891,7 @@ struct GridObject_ {
     std::unordered_map<RenderMaterial, uint8_t, RMatHash> renderMatMap;
     std::vector<uint8_t> spareMaterials;
     std::atomic<uint32_t> freeWait{0};
+    std::chrono::steady_clock::time_point turnedAt{};
     std::vector<PhysicsMaterial_> physicsMaterials;
     std::unordered_map<PhysicsMaterial_, uint16_t, PMatHash> physicsMatMap;
 
@@ -1373,7 +1388,7 @@ struct OctreeNode_ {
         return p.string();
     }
 
-    static void serializeData(std::ofstream& out, const T& data) {
+    static void serializeData(std::ostream& out, const T& data) {
         if constexpr (is_shared_ptr<T>::value) {
             bool hasData = (data != nullptr);
             writeVal(out, hasData);
@@ -1389,7 +1404,7 @@ struct OctreeNode_ {
         }
     }
 
-    static void deserializeData(std::ifstream& in, T& data) {
+    static void deserializeData(std::istream& in, T& data) {
         if constexpr (is_shared_ptr<T>::value) {
             bool hasData;
             readVal(in, hasData);
@@ -1829,7 +1844,7 @@ public:
         return true;
     }
     void close() {
-        while (!tryClose()) std::this_thread::sleep_for(std::chrono::microseconds(20));
+        for (int wait = 20; !tryClose(); wait = std::min(wait * 2, 1000)) std::this_thread::sleep_for(std::chrono::microseconds(wait));
     }
     void open() {
         changer.store(std::thread::id(), std::memory_order_relaxed);
@@ -1893,7 +1908,16 @@ struct OctreeNodeStore {
         return static_cast<uint32_t>(NodeList.size() - 1);
     }
 
-    uint32_t allocChildren() {
+    ///@brief Makes nodes up front, so that allocChildren(false) leaves the others where they are
+    void reserveChildren(size_t blocks) {
+        u_lock lock(mutex);
+        while (freeBlocks.size() < blocks && NodeList.size() + 8 < u32M) {
+            freeBlocks.push_back(static_cast<uint32_t>(NodeList.size()));
+            for (int i = 0; i < 8; ++i) NodeList.emplace_back();
+        }
+    }
+
+    uint32_t allocChildren(bool mayGrow = true) {
         u_lock lock(mutex);
         if (!freeBlocks.empty()) {
             uint32_t idx = freeBlocks.back();
@@ -1901,7 +1925,7 @@ struct OctreeNodeStore {
             for (int i = 0; i < 8; ++i) NodeList[idx + i] = OctreeNode_<T>();
             return idx;
         }
-        if (NodeList.size() + 8 >= u32M) return INVALID_IDX;
+        if (!mayGrow || NodeList.size() + 8 >= u32M) return INVALID_IDX;
         uint32_t first = static_cast<uint32_t>(NodeList.size());
         for (int i = 0; i < 8; ++i) NodeList.emplace_back();
         return first;
@@ -2116,36 +2140,46 @@ struct Brick {
     }
     Brick& operator=(const Brick& o) { return *this = Brick(o); }
 
-    size_t memory() const { return sizeof(Brick) + cellBytes(bits) + (treeCells ? sizeof(occ) : 0); }
+    ///@brief What a block of memory takes up with what malloc adds to it
+    static size_t blockBytes(size_t bytes) { return (bytes + 23) / 16 * 16; }
+    size_t memory() const { return sizeof(Brick) + (cells ? blockBytes(cellBytes(bits)) : 0) + (treeCells ? blockBytes(sizeof(occ)) : 0); }
 
     bool showsTree() const { return treeCells && *treeCells != std::array<uint64_t, BRICK_OCC_WORDS>{}; }
 
-    void write(std::string& out) const {
-        appendVal(out, key);
-        appendVal(out, uint16_t(compactedCount()));
-        appendVal(out, bits);
-        appendVal(out, colors);
-        appendVal(out, single);
-        for (int w = 0; w < BRICK_OCC_WORDS; ++w) appendVal(out, compacted(w));
-        out.append(reinterpret_cast<const char*>(cells.get()), cellBytes(bits));
-    }
-
-    ///@param pal What each palette entry of the time it was written is now
-    void read(std::istringstream& in, const std::array<uint8_t, 256>& pal) {
-        readVal(in, key);
-        readVal(in, count);
-        readVal(in, bits);
-        readVal(in, colors);
-        readVal(in, single);
-        readVal(in, occ);
-        if (bits == 0) {
-            single = pal[single];
+    ///@brief Fills an empty brick
+    ///@param mats A palette entry for each voxel
+    ///@param plain Whether the first of them stands for all
+    void fill(const std::array<uint64_t, BRICK_OCC_WORDS>& shape, const uint8_t* mats, bool plain) {
+        occ = shape;
+        for (uint64_t word : occ) count += uint16_t(std::popcount(word));
+        if (plain) {
+            single = mats[0];
             return;
         }
+        int16_t known[256];
+        uint8_t list[256];
+        std::memset(known, -1, sizeof(known));
+        int n = 0;
+        for (int w = 0; w < BRICK_OCC_WORDS; ++w)
+            for (uint64_t left = occ[w]; left != 0u; left &= left - 1u) {
+                const uint8_t m = mats[w * 64 + std::countr_zero(left)];
+                if (known[m] >= 0) continue;
+                known[m] = int16_t(n);
+                list[n++] = m;
+            }
+        if (n == 1) {
+            single = list[0];
+            return;
+        }
+        bits = n <= 2 ? 1 : n <= 4 ? 2 : n <= 16 ? 4 : 8;
         cells = std::make_unique<uint8_t[]>(cellBytes(bits));
-        in.read(reinterpret_cast<char*>(cells.get()), cellBytes(bits));
-        const size_t names = bits < 8 ? colors : BRICK_VOXELS;
-        for (size_t i = 0; i < names; ++i) cells[i] = pal[cells[i]];
+        colors = uint8_t(bits < 8 ? n : 0);
+        std::memcpy(cells.get(), list, colors);
+        for (int w = 0; w < BRICK_OCC_WORDS; ++w)
+            for (uint64_t left = occ[w]; left != 0u; left &= left - 1u) {
+                const int i = w * 64 + std::countr_zero(left);
+                write(i, bits < 8 ? uint8_t(known[mats[i]]) : mats[i]);
+            }
     }
 
     static constexpr int idx(int lx, int ly, int lz) {
@@ -2686,17 +2720,17 @@ template<typename T>
 struct BrickPlace_ {
     GridObject_<T>* object = nullptr;
     BrickObject* bricks = nullptr;
-    BrickKey key;
     uint32_t brick = INVALID_IDX;
     uint32_t next = INVALID_IDX;
 
     const Brick* get() const { return brick == INVALID_IDX ? nullptr : &bricks->bricks[brick]; }
 
+    const BrickKey& key() const { return bricks->bricks[brick].key; }
     float edge() const { return bricks->voxelSize * BRICK_DIM; }
     float halfWidth() const { return edge() * (object->turned() ? 0.8661f : 0.5f); }
 
     WorldPoint middle() const {
-        const Eigen::Vector3d at = bricks->brickMiddle(key);
+        const Eigen::Vector3d at = bricks->brickMiddle(key());
         return bricks->turned ? object->toGrid(at.cast<float>()) : worldPoint(at);
     }
 };

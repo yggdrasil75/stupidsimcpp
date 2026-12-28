@@ -67,7 +67,7 @@ GLSLC := glslc --target-env=vulkan1.3
 SHADER_SRCS := $(SHADER_DIR)/fast_raytrace_hw.comp $(SHADER_DIR)/guide_gbuffer.comp $(SHADER_DIR)/smooth.comp $(SHADER_DIR)/blend.comp $(SHADER_DIR)/output_temporal.comp $(SHADER_DIR)/present.comp $(SHADER_DIR)/detail_importance.comp $(SHADER_DIR)/detail_select.comp $(SHADER_DIR)/detail_accum.comp
 SHADER_SRCS += $(SHADER_DIR)/wf_init.comp $(SHADER_DIR)/wf_args.comp $(SHADER_DIR)/wf_extend.comp $(SHADER_DIR)/wf_shade.comp $(SHADER_DIR)/wf_shadow.comp $(SHADER_DIR)/wf_finalize.comp
 SHADER_SRCS += $(SHADER_DIR)/vct_mip.comp $(SHADER_DIR)/guided_coeff.comp $(SHADER_DIR)/aabb_build.comp
-SHADER_SRCS += $(SHADER_DIR)/ddgi_update.comp $(SHADER_DIR)/sample_plan.comp $(SHADER_DIR)/fog_light.comp
+SHADER_SRCS += $(SHADER_DIR)/ddgi_update.comp $(SHADER_DIR)/sample_plan.comp $(SHADER_DIR)/fog_light.comp $(SHADER_DIR)/far_view.comp $(SHADER_DIR)/far_view_fast.comp
 SHADER_SRCS += $(SHADER_DIR)/pack.comp $(SHADER_DIR)/present_image.comp $(SHADER_DIR)/wc_resolve.comp
 SHADER_SRCS += $(SHADER_DIR)/vct_voxelize_brick.comp $(SHADER_DIR)/vct_resolve_region.comp
 SHADER_SRCS += $(SHADER_DIR)/svgf_reproject.comp $(SHADER_DIR)/svgf_moments.comp

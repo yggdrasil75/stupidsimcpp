@@ -36,8 +36,9 @@ using Grid::ColorRole;
 
 namespace cfg {
     // world
-    constexpr float worldHalf   = 512.0f;
-    constexpr float groundHalf  = 500.0f;
+    constexpr float worldHalf   = 5120.0f;
+    constexpr float groundHalf  = 5000.0f;
+    constexpr float forestHalf  = 500.0f;
     constexpr float step        = 0.1f;    // terrain, water and stone
     constexpr float meadowHalf  = 48.0f;   // grass and flowers grow within this of the centre
     // sizes divide 0.1 evenly: the renderer's lattice pitch is the smallest voxel, and a pitch
@@ -53,6 +54,7 @@ namespace cfg {
     constexpr int OID_MUD      = 4;
     constexpr int OID_GRAVEL   = 5;
     constexpr int OID_WATER    = 6;
+    constexpr int OID_ROCK     = 7;
     constexpr int OID_MOSS     = 8;
     constexpr int OID_QUARTZ   = 9;
     constexpr int OID_GOLD     = 10;
@@ -70,6 +72,8 @@ namespace cfg {
     constexpr int OID_STONE    = 22;   // campfire ring
     constexpr int OID_EMBER    = 23;
     constexpr int OID_BONSAI   = 24;
+    constexpr int OID_SNOW     = 100;
+    constexpr int OID_GLOW     = 101;
     constexpr int OID_BONSAI_ROCK = 29;
     constexpr int OID_DROP     = 30;   // falling water drops: OID_DROP + n
 
@@ -89,6 +93,13 @@ namespace site {
     const Vec3 obsidian(-9.0f, -1.5f, 0.0f);
     const Vec3 gravelBed(10.5f, 5.0f, 0.0f);
     const Vec3 bonsai(-6.0f, -5.5f, 0.0f);
+    ///@property The lake in the east, and the swamp's pools. Its water fills whole bricks, so it looks the same far away
+    constexpr float lakeLevel = -6.4f;
+    constexpr float lakeDepth = 0.8f;
+    constexpr float lakeShore = 1250.0f;
+    ///@property The deep part of the lake: its middle, half widths and depth
+    const Vec3 deep(1660.0f, 40.0f, 0.0f);
+    const Vec3 deepReach(330.0f, 420.0f, 15.2f);
 }
 
 static thread_local std::mt19937 rng(20261208);
@@ -181,62 +192,92 @@ static std::vector<StreamPoint> makeStream(const std::vector<Eigen::Vector2f>& w
     return out;
 }
 
-///@brief The stream into the pond: from the north-east edge down to the pond's east shore
-static const std::vector<StreamPoint>& inletStream() {
-    static const std::vector<StreamPoint> s = makeStream(
+///@brief The stream into the pond: from its spring in the northern forest down to the pond's east shore
+static std::vector<StreamPoint> makeInlet() {
+    std::vector<StreamPoint> all = makeStream(
+        {Eigen::Vector2f(-250.0f, 2050.0f), Eigen::Vector2f(100.0f, 1500.0f), Eigen::Vector2f(650.0f, 1050.0f),
+         Eigen::Vector2f(760.0f, 640.0f), Eigen::Vector2f(495.0f, 330.0f)},
+        0.5f, 1.0f, 16.0f, 9.0f, 776u);
+    const std::vector<StreamPoint> lower = makeStream(
         {Eigen::Vector2f(495.0f, 330.0f), Eigen::Vector2f(300.0f, 240.0f), Eigen::Vector2f(170.0f, 90.0f),
          Eigen::Vector2f(70.0f, 25.0f), Eigen::Vector2f(30.0f, 2.0f), Eigen::Vector2f(site::pond.x() + site::pondRadius * 0.9f, -2.5f)},
         1.0f, 2.0f, 9.0f, cfg::waterLevel + 0.05f, 777u);
+    all.insert(all.end(), lower.begin() + 1, lower.end());
+    return all;
+}
+
+static const std::vector<StreamPoint>& inletStream() {
+    static const std::vector<StreamPoint> s = makeInlet();
     return s;
 }
 
-///@brief The stream out of the pond: from its south shore down to the south-east edge
+///@brief The stream out of the pond: from its south shore down to the lake
 static const std::vector<StreamPoint>& outletStream() {
     static const std::vector<StreamPoint> s = makeStream(
         {Eigen::Vector2f(site::pond.x() + 1.0f, site::pond.y() - site::pondRadius * 0.9f), Eigen::Vector2f(15.0f, -40.0f),
          Eigen::Vector2f(60.0f, -110.0f), Eigen::Vector2f(170.0f, -230.0f), Eigen::Vector2f(300.0f, -420.0f),
-         Eigen::Vector2f(360.0f, -495.0f)},
-        2.0f, 3.5f, cfg::waterLevel - 0.05f, -7.0f, 778u);
+         Eigen::Vector2f(360.0f, -495.0f), Eigen::Vector2f(620.0f, -640.0f), Eigen::Vector2f(1000.0f, -760.0f),
+         Eigen::Vector2f(1560.0f, -800.0f)},
+        2.0f, 5.0f, cfg::waterLevel - 0.05f, site::lakeLevel, 778u);
     return s;
 }
 
-///@brief Distance from points to a polyline, precomputed on a coarse grid over the world: a cheap
+///@brief Distance from points to a polyline, precomputed on a coarse grid over the middle of the world: a cheap
 ///       lower bound that lets far points skip the exact search over every segment
 struct DistanceGrid {
-    static constexpr float CELL = 4.0f;
+    static constexpr float CELL = 4.0f, HALF = 2200.0f, FAR = 60.0f;
     int n = 0;
     std::vector<float> dist;
     std::vector<std::pair<uint16_t, uint16_t>> segments;
 
     size_t cellAt(float x, float y) const {
-        const int i = std::clamp(int((x + cfg::worldHalf) / CELL), 0, n - 1);
-        const int j = std::clamp(int((y + cfg::worldHalf) / CELL), 0, n - 1);
+        const int i = std::clamp(int((x + HALF) / CELL), 0, n - 1);
+        const int j = std::clamp(int((y + HALF) / CELL), 0, n - 1);
         return size_t(i) * n + j;
     }
 
-    ///@brief Grid of exact distances from the cell centres to the polyline through pts
+    static float toSegment(const std::vector<Eigen::Vector2f>& pts, size_t k, const Eigen::Vector2f& q) {
+        const Eigen::Vector2f a = pts[k], d = pts[k + 1] - a;
+        const float len2 = d.squaredNorm();
+        const float t = len2 > 0.0f ? std::clamp((q - a).dot(d) / len2, 0.0f, 1.0f) : 0.0f;
+        return (q - (a + d * t)).norm();
+    }
+
+    ///@brief The next segment that can be nearer to a point than one is by more than `closer`
+    ///@param along Length of the polyline up to each of its points
+    static size_t nextSegment(const std::vector<float>& along, size_t k, float closer) {
+        return std::max<size_t>(k + 1, std::lower_bound(along.begin() + k + 1, along.end(), along[k] + closer - 0.01f) - along.begin() - 1);
+    }
+
+    ///@brief Grid of distances from the cell centres to the polyline through pts, exact up to FAR
     void build(const std::vector<Eigen::Vector2f>& pts) {
-        n = int(std::ceil(2.0f * cfg::worldHalf / CELL));
-        dist.assign(size_t(n) * n, 1e9f);
+        n = int(std::ceil(2.0f * HALF / CELL));
+        dist.assign(size_t(n) * n, FAR);
         segments.resize(dist.size());
+        const size_t count = pts.size() - 1;
+        const std::vector<Eigen::Vector2f> back(pts.rbegin(), pts.rend());
+        std::vector<float> along(pts.size(), 0.0f), alongBack(pts.size(), 0.0f);
+        for (size_t k = 0; k < count; ++k) {
+            along[k + 1] = along[k] + (pts[k + 1] - pts[k]).norm();
+            alongBack[k + 1] = alongBack[k] + (back[k + 1] - back[k]).norm();
+        }
         #pragma omp parallel for schedule(dynamic, 8)
         for (int i = 0; i < n; ++i)
             for (int j = 0; j < n; ++j) {
-                const Eigen::Vector2f q(-cfg::worldHalf + (i + 0.5f) * CELL, -cfg::worldHalf + (j + 0.5f) * CELL);
-                std::vector<float> to(pts.size() - 1);
-                for (size_t k = 0; k < to.size(); ++k) {
-                    const Eigen::Vector2f a = pts[k], d = pts[k + 1] - a;
-                    const float len2 = d.squaredNorm();
-                    const float t = len2 > 0.0f ? std::clamp((q - a).dot(d) / len2, 0.0f, 1.0f) : 0.0f;
-                    to[k] = (q - (a + d * t)).norm();
-                }
+                const Eigen::Vector2f q(-HALF + (i + 0.5f) * CELL, -HALF + (j + 0.5f) * CELL);
                 const size_t cell = size_t(i) * n + j;
-                dist[cell] = *std::min_element(to.begin(), to.end());
-                const float reach = dist[cell] + CELL * 1.5f;
-                size_t first = 0, last = to.size() - 1;
-                while (to[first] > reach) ++first;
-                while (to[last] > reach) --last;
-                segments[cell] = {uint16_t(first), uint16_t(last)};
+                float& best = dist[cell];
+                for (size_t k = 0; k < count;) {
+                    const float to = toSegment(pts, k, q);
+                    best = std::min(best, to);
+                    k = nextSegment(along, k, to - best);
+                }
+                if (best >= FAR) continue;
+                const float reach = best + CELL * 1.5f;
+                size_t first = 0, last = 0;
+                for (float to; (to = toSegment(pts, first, q)) > reach;) first = nextSegment(along, first, to - reach);
+                for (float to; (to = toSegment(back, last, q)) > reach;) last = nextSegment(alongBack, last, to - reach);
+                segments[cell] = {uint16_t(first), uint16_t(count - 1 - last)};
             }
     }
 
@@ -412,9 +453,53 @@ static float moundRise(float x, float y) {
     return cave > 0.0f && cave + 0.35f >= rise ? 0.0f : rise;
 }
 
+///@brief 0 below from, 1 above to, smooth between
+static float smoothRise(float v, float from, float to) {
+    const float t = std::clamp((v - from) / (to - from), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+///@brief How far (x, y) is into the lake that makes up the east, negative on land
+static float lakeReach(float x, float y) {
+    if (x > site::lakeShore + 500.0f || x < site::lakeShore - 900.0f) return x - site::lakeShore;
+    return x - site::lakeShore - 260.0f * noise.fractalNoise(Eigen::Vector2f(5.3f, y * 0.0012f), 2, 0.5f, 2.0f)
+        - 60.0f * noise.fractalNoise(Eigen::Vector2f(x * 0.007f, y * 0.007f + 31.0f), 2, 0.5f, 2.0f);
+}
+
+///@brief How much deeper than the shallows the lake is at (x, y)
+static float lakeDeepening(float x, float y) {
+    const float d = std::hypot((x - site::deep.x()) / site::deepReach.x(), (y - site::deep.y()) / site::deepReach.y());
+    if (d >= 1.0f) return 0.0f;
+    const float share = smoothRise(1.0f - d, 0.0f, 0.7f) * smoothRise(lakeReach(x, y), 15.0f, 90.0f);
+    return share * (site::deepReach.z() - site::lakeDepth + 1.4f * noise.fractalNoise(Eigen::Vector2f(x * 0.05f, y * 0.05f), 3, 0.5f, 2.0f));
+}
+
+///@brief How much (x, y) belongs to the swamp in the south
+static float swampShare(float x, float y) {
+    if (y > -440.0f || x < -1500.0f) return 0.0f;
+    return smoothRise(120.0f * noise.fractalNoise(Eigen::Vector2f(x * 0.004f, 17.0f), 2, 0.5f, 2.0f) - y, 560.0f, 900.0f) * smoothRise(x, -1500.0f, -800.0f);
+}
+
+///@brief How high the mountains in the west rise above the hills
+static float mountainRise(float x, float y) {
+    if (x > -450.0f) return 0.0f;
+    const float share = smoothRise(260.0f * noise.fractalNoise(Eigen::Vector2f(9.1f, y * 0.0015f), 2, 0.5f, 2.0f) - x, 700.0f, 3000.0f);
+    if (share <= 0.0f) return 0.0f;
+    float ridges = 0.0f, height = 1.0f, pitch = 0.0009f;
+    for (int octave = 0; octave < 7; ++octave) {
+        const float n = noise.fractalNoise(Eigen::Vector2f(x * pitch + 3.7f, y * pitch + 1.9f), 1, 0.5f, 2.0f);
+        ridges += height * (0.62f - 2.0f * std::sqrt(n * n + 0.002f));
+        height *= 0.44f;
+        pitch *= 2.0f;
+    }
+    const float full = 270.0f + 560.0f * ridges;
+    return share * std::max(full, 25.0f + 0.1f * full);
+}
+
 ///@brief Unsnapped ground height at (x, y), z-up: a rolling meadow with a bowl carved for the pond,
 ///       hills that grow away from the middle, and the streams' valleys and channels
 static float groundUnderMound(float x, float y) {
+    if (x > site::lakeShore + 500.0f) return site::lakeLevel - site::lakeDepth - lakeDeepening(x, y);
     // the meadow sits above the water level everywhere; only the pond bowl dips below it
     float h = 0.45f + noise.fractalNoise(Eigen::Vector2f(x * 0.06f, y * 0.06f), 4, 0.5f, 2.0f) * 0.6f;
     h += noise.fractalNoise(Eigen::Vector2f(x * 0.5f + 70.0f, y * 0.5f), 2, 0.5f, 2.0f) * 0.06f;
@@ -424,6 +509,17 @@ static float groundUnderMound(float x, float y) {
     if (hills > 0.0f) {
         const float hn = noise.fractalNoise(Eigen::Vector2f(x * 0.004f + 13.0f, y * 0.004f - 7.0f), 4, 0.5f, 2.0f);
         h += hills * hills * (3.0f - 2.0f * hills) * (6.0f + 14.0f * hn);
+    }
+    if (r > 440.0f) {
+        const float swamp = swampShare(x, y), lake = lakeReach(x, y);
+        h += mountainRise(x, y);
+        if (swamp > 0.0f) {
+            const float pools = site::lakeLevel + 0.1f + 0.5f * noise.fractalNoise(Eigen::Vector2f(x * 0.05f, y * 0.05f + 40.0f), 3, 0.5f, 2.0f);
+            h += (std::max(pools, site::lakeLevel - site::lakeDepth) - h) * swamp;
+        }
+        h += (site::lakeLevel + 0.35f - h) * smoothRise(lake, -420.0f, -20.0f);
+        if (lake > -20.0f) h = std::max(h - 0.02f * (lake + 20.0f), site::lakeLevel - site::lakeDepth);
+        if (lake > 15.0f) h -= lakeDeepening(x, y);
     }
     float d = (Eigen::Vector2f(x, y) - site::pond.head<2>()).norm() / site::pondRadius;
     if (d < 1.4f) {
@@ -511,6 +607,9 @@ namespace ground {
     const GroundKind mud{cfg::OID_MUD, Vec3(0.23f, 0.18f, 0.12f), Vec3(0.15f, 0.12f, 0.08f), 0.8f, 0.6f};
     const GroundKind gravel{cfg::OID_GRAVEL, Vec3(0.60f, 0.58f, 0.55f), Vec3(0.34f, 0.33f, 0.31f), 0.8f, 0.75f};
     const GroundKind pebbles{cfg::OID_SAND, Vec3(0.47f, 0.40f, 0.29f), Vec3(0.40f, 0.39f, 0.37f), 0.8f, 0.55f};
+    const GroundKind silt{cfg::OID_MUD, Vec3(0.07f, 0.10f, 0.08f), Vec3(0.04f, 0.07f, 0.07f), 0.8f, 0.8f};
+    const GroundKind rock{cfg::OID_ROCK, Vec3(0.42f, 0.40f, 0.38f), Vec3(0.24f, 0.23f, 0.23f), 1.2f, 0.9f};
+    const GroundKind snow{cfg::OID_SNOW, Vec3(0.92f, 0.94f, 0.97f), Vec3(0.84f, 0.88f, 0.94f), 1.5f, 0.6f};
     const GroundKind moss{cfg::OID_MOSS, Vec3(0.10f, 0.23f, 0.06f), Vec3(0.21f, 0.36f, 0.10f), 0.8f, 0.98f, 0.3f};
 }
 
@@ -519,8 +618,28 @@ static float raggedEdge(float x, float y) {
     return 0.9f * (noise.normalizedNoise(Vec3(x * 2.1f, y * 2.1f, 21.0f)) - 0.5f) + 0.5f * (placeChance(Vec3(x, y, 0.0f), 3u) - 0.5f);
 }
 
+///@brief What the ground beyond the middle is made of
+///@return Nothing where it is ordinary ground
+static const GroundKind* wildGround(float x, float y, float h, float slope) {
+    if (std::max(std::abs(x), std::abs(y)) < cfg::forestHalf) return nullptr;
+    if (h < site::lakeLevel - site::lakeDepth - 0.5f) return &ground::sand;
+    if (h < site::lakeLevel - 0.5f * cfg::step) return &ground::silt;
+    const float edge = raggedEdge(x, y);
+    if (x < -450.0f) {
+        if (h > 330.0f + 60.0f * edge && slope < 1.7f + 0.4f * edge) return &ground::snow;
+        return slope > 0.8f + 0.4f * edge || h > 240.0f + 80.0f * edge ? &ground::rock : nullptr;
+    }
+    if (h > site::lakeLevel + 1.2f + 0.5f * edge) return nullptr;
+    if (lakeReach(x, y) > -90.0f) return &ground::sand;
+    return edge > 0.0f ? &ground::moss : &ground::mud;
+}
+
 ///@brief Surface material of the ground column at (x, y) with height h
-static VoxelMat groundMaterial(float x, float y, float h, int& oid) {
+static VoxelMat groundMaterial(float x, float y, float h, int& oid, float slope = 0.0f) {
+    if (const GroundKind* wild = wildGround(x, y, h, slope)) {
+        oid = wild->oid;
+        return wild->material(x, y);
+    }
     const float t = noise.normalizedNoise(Vec3(x * 1.3f, y * 1.3f, 3.0f));
     const float pondD = (Eigen::Vector2f(x, y) - site::pond.head<2>()).norm();
     const float gravelD = (Eigen::Vector2f(x, y) - site::gravelBed.head<2>()).norm();
@@ -558,54 +677,261 @@ static VoxelMat groundMaterial(float x, float y, float h, int& oid) {
     return kind.material(x, y);
 }
 
+namespace caverns {
+    ///@brief A stretch of the caverns: ellipsoids from a to b with a flat floor
+    struct Stretch { Vec3 a, b; float ra, rb; };
+
+    static std::vector<Stretch> makeStretches() {
+        const Vec3 m = site::mound, back = (site::mound - site::campfire).normalized();
+        const Vec3 in = m + 1.6f * back, down = m + 8.5f * back;
+        const std::vector<std::pair<Vec3, float>> way = {
+            {Vec3(in.x(), in.y(), groundUnderMound(in.x(), in.y()) + 1.0f), 1.5f}, {Vec3(down.x(), down.y(), -4.0f), 2.0f},
+            {Vec3(-45, 2, -16), 4.0f}, {Vec3(-110, -8, -34), 7.0f}, {Vec3(-180, -14, -50), 16.0f}, {Vec3(-270, -18, -56), 34.0f},
+            {Vec3(-370, -18, -56), 16.0f}, {Vec3(-510, -11, -58), 13.0f}, {Vec3(-710, -3, -62), 15.0f}, {Vec3(-830, -3, -64), 38.0f},
+            {Vec3(-950, -8, -64), 42.0f}, {Vec3(-1070, -13, -64), 18.0f}, {Vec3(-1260, -23, -66), 13.0f}, {Vec3(-1460, -18, -68), 16.0f},
+            {Vec3(-1590, -13, -70), 45.0f}, {Vec3(-1710, -13, -70), 20.0f}};
+        std::vector<Stretch> all;
+        for (size_t i = 0; i + 1 < way.size(); ++i) all.push_back({way[i].first, way[i + 1].first, way[i].second, way[i + 1].second});
+        return all;
+    }
+    static const std::vector<Stretch>& stretches() {
+        static const std::vector<Stretch> all = makeStretches();
+        return all;
+    }
+
+    ///@brief How far p is into the rock hanging from a hall's roof or standing on its floor
+    ///@param wall Distance to the roof, floor or wall
+    ///@param grown How thick it gets, 0 to 1
+    static float dripstone(const Vec3& p, float wall, float grown) {
+        constexpr float CELL = 5.0f, LONGEST = 11.0f;
+        if (wall > LONGEST) return -1e9f;
+        float deep = -1e9f;
+        const int cx = int(std::floor(p.x() / CELL)), cy = int(std::floor(p.y() / CELL));
+        for (int i = cx - 1; i <= cx + 1; ++i)
+            for (int j = cy - 1; j <= cy + 1; ++j) {
+                const Vec3 cell(float(i), float(j), 0.0f);
+                if (placeChance(cell, 41u) < 0.75f) continue;
+                const float x = (i + 0.2f + 0.6f * placeChance(cell, 42u)) * CELL, y = (j + 0.2f + 0.6f * placeChance(cell, 43u)) * CELL;
+                const float thick = grown * (0.4f + 0.9f * placeChance(cell, 44u)), length = LONGEST * (0.2f + 0.8f * placeChance(cell, 45u));
+                deep = std::max(deep, thick * (1.0f - wall / length) - std::hypot(p.x() - x, p.y() - y));
+            }
+        return deep;
+    }
+
+    ///@brief Below 0 in the open air of the caverns, which start at the back of the mound's cave, else about the distance to it
+    static float openness(const Vec3& p) {
+        float nearest = 1e9f, radius = 0.0f;
+        const float n = noise.fractalNoise(Vec3(p * 0.09f), 3, 0.4f, 2.0f);
+        for (const Stretch& s : stretches()) {
+            const float reach = 1.3f * std::max(s.ra, s.rb) + 6.0f;
+            if (p.x() < s.b.x() - reach || p.x() > s.a.x() + reach) continue;
+            const Vec3 d = s.b - s.a;
+            const float t = std::clamp((p - s.a).dot(d) / d.squaredNorm(), 0.0f, 1.0f), r = s.ra + (s.rb - s.ra) * t;
+            const Vec3 to = p - s.a - d * t;
+            const float floor = -0.55f * r + 0.02f * r * n - to.z();
+            const float f = std::max(Vec3(to.x(), to.y(), to.z() * 1.3f).norm() - r - 0.16f * std::min(r, 18.0f) * n, floor);
+            if (f < nearest) {
+                nearest = f;
+                radius = r;
+            }
+        }
+        return nearest < 0.0f && radius > 9.0f ? std::max(nearest, dripstone(p, -nearest, std::min(1.0f, (radius - 9.0f) / 4.0f))) : nearest;
+    }
+
+    ///@brief Clusters of glowing crystals along the walls
+    static void buildCrystals(Octree& octree) {
+        constexpr float SPACING = 34.0f, STEP = 0.2f;
+        const Vec3 hues[] = {Vec3(0.05f, 0.55f, 1.0f), Vec3(0.10f, 1.0f, 0.65f), Vec3(0.75f, 0.15f, 1.0f), Vec3(1.0f, 0.45f, 0.08f)};
+        std::vector<Grid::VoxelBatch> batch(1);
+        int side = 1, count = 0;
+        for (size_t i = 1; i < stretches().size(); ++i) {
+            const Stretch& s = stretches()[i];
+            const float length = (s.b - s.a).norm();
+            for (float along = 0.5f * SPACING; along < length; along += SPACING) {
+                const float t = along / length, r = s.ra + (s.rb - s.ra) * t;
+                Vec3 at = s.a + (s.b - s.a) * t + Vec3(0.0f, (side = -side) * 0.62f * r, -0.2f * r);
+                while (openness(at) < 0.0f) at.z() -= STEP;
+                const float size = std::min(1.0f, r / 9.0f);
+                VoxelMat glow = mat::make(hues[++count % 4], 0.3f);
+                glow.emittance = 40.0f;
+                for (int c = 0; c < 9; ++c) {
+                    const Vec3 lean = Vec3(frand(-0.6f, 0.6f), frand(-0.6f, 0.6f), 1.0f).normalized(), foot = at + Vec3(size * frand(-1.3f, 1.3f), size * frand(-1.3f, 1.3f), -0.4f);
+                    const float tall = 0.4f + size * frand(1.0f, 3.6f), thick = frand(0.25f, 0.6f);
+                    for (float z = 0.0f; z < tall; z += STEP)
+                        for (float a = -thick; a <= thick; a += STEP)
+                            for (float b = -thick; b <= thick; b += STEP)
+                                if (std::abs(a) + std::abs(b) <= thick * (1.0f - z / tall)) batch[0].addVoxel(foot + lean * z + Vec3(a, b, 0.0f), cfg::OID_GLOW, STEP, glow);
+                }
+            }
+        }
+        octree.addVoxels(batch);
+        std::cout << "  crystal clusters: " << count << std::endl;
+    }
+
+    ///@brief Whether the voxel at p, in the rock, has a side in the air
+    static bool facesAir(const Vec3& p) {
+        for (int n = 0; n < 6; ++n)
+            if (openness(p + Vec3::Unit(n / 2) * (n % 2 ? cfg::step : -cfg::step)) < 0.0f) return true;
+        return false;
+    }
+
+    ///@brief The voxels of the caverns' walls in a cube of side voxels from low on
+    static void fillWall(Grid::VoxelBatch& batch, const Vec3& low, int side) {
+        const float s = cfg::step;
+        for (int i = 0; i < side; ++i)
+            for (int j = 0; j < side; ++j) {
+                const float x = low.x() + i * s, y = low.y() + j * s;
+                const bool shallow = low.z() > -12.0f;
+                const float top = shallow ? groundHeight(x, y) - 1.5f * s : 0.0f;
+                const float cave = shallow ? caveHeight(x, y) : 0.0f, bottom = cave > 0.0f ? std::round(groundUnderMound(x, y) / s) * s : top;
+                for (int k = 0; k < side; ++k) {
+                    const Vec3 at(x, y, low.z() + k * s);
+                    if (at.z() > top) break;
+                    if (at.z() > bottom + 0.5f * s && at.z() < bottom + cave) continue;
+                    const float f = openness(at);
+                    if (f >= 0.0f && f < 3.0f * s && facesAir(at)) batch.addVoxel(at, cfg::OID_ROCK, s, ground::rock.material(x + 0.37f * at.z(), y));
+                }
+            }
+    }
+
+    ///@brief The rock around the caverns' air
+    static void buildWalls(Octree& octree) {
+        constexpr int SIDE = 16, SMALL = 4, ROUND = 65536, PART = 256;
+        const float s = cfg::step, block = SIDE * s;
+        std::set<std::array<int, 3>> near;
+        for (const Stretch& t : stretches()) {
+            const Vec3 reach = Vec3::Constant(1.3f * std::max(t.ra, t.rb) + 2.0f);
+            const Eigen::Vector3i lo = ((t.a.cwiseMin(t.b) - reach) / block).array().floor().matrix().cast<int>();
+            const Eigen::Vector3i hi = ((t.a.cwiseMax(t.b) + reach) / block).array().floor().matrix().cast<int>();
+            for (int x = lo.x(); x <= hi.x(); ++x)
+                for (int y = lo.y(); y <= hi.y(); ++y)
+                    for (int z = lo.z(); z <= hi.z(); ++z) near.insert({x, y, z});
+        }
+        const std::vector<std::array<int, 3>> blocks(near.begin(), near.end());
+        size_t count = 0;
+        for (size_t first = 0; first < blocks.size(); first += ROUND) {
+            const size_t last = std::min(first + ROUND, blocks.size());
+            std::vector<Grid::VoxelBatch> batches((last - first + PART - 1) / PART);
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (size_t part = 0; part < batches.size(); ++part)
+                for (size_t b = first + part * PART; b < std::min(first + (part + 1) * PART, last); ++b) {
+                    const Vec3 corner = Vec3(float(blocks[b][0]), float(blocks[b][1]), float(blocks[b][2])) * block;
+                    if (std::abs(openness(corner + Vec3::Constant(0.5f * block))) > 2.0f * block) continue;
+                    for (int n = 0; n < SIDE * SIDE * SIDE / (SMALL * SMALL * SMALL); ++n) {
+                        constexpr int EACH = SIDE / SMALL;
+                        const Vec3 low = corner + Vec3(float(n % EACH), float(n / EACH % EACH), float(n / (EACH * EACH))) * (SMALL * s);
+                        if (std::abs(openness(low + Vec3::Constant(0.5f * SMALL * s))) <= 2.0f * SMALL * s) fillWall(batches[part], low, SMALL);
+                    }
+                }
+            count += octree.addVoxels(batches);
+        }
+        std::cout << "  cavern voxels: " << count << std::endl;
+    }
+}
+
 ///@brief The ground and its water: columns of cfg::step voxels whose centres lie within half of the
 ///       origin on both axes. Each ground material is its own object (an object's palette holds
 ///       256 colours)
 ///@return Voxels added
-static size_t buildTerrain(Octree& octree, float half = cfg::groundHalf) {
-    const float s = cfg::step;
-    const int n = int(std::round(2.0f * half / s));
-    const int w = n + 3;   // heights with a margin of one column, for the neighbours
-    std::vector<float> heights(size_t(w) * w);
-    #pragma omp parallel for schedule(dynamic, 16)
-    for (int i = 0; i < w; ++i)
-        for (int j = 0; j < w; ++j) {
-            const float x = -half + (i - 1) * s, y = -half + (j - 1) * s;
-            heights[size_t(i) * w + j] = std::round(rawGroundHeight(x, y) / s) * s;
-        }
+///@brief Logs how far the terrain is, and what the world and the whole program take in RAM
+static void sayProgress(const Octree& octree, int percent) {
+    const auto [world, packed] = octree.getMemoryUse();
+    std::ifstream status("/proc/self/statm");
+    size_t pages = 0, resident = 0;
+    status >> pages >> resident;
+    std::cout << "  " << percent << "%:" << std::endl;
+    octree.printStats();
+}
+
+struct GroundColumns {
+    static constexpr int EDGE = 4, COARSE = 4;
+    float half;
+    int n;
     VoxelMat below = mat::make(Vec3(0.30f, 0.21f, 0.13f), 0.97f);
-    below.group = GROUP_SUBSOIL;
-    const VoxelMat water = mat::water();
-    constexpr int ROWS = 128, PART = 8;
-    size_t count = 0;
-    for (int first = 0; first <= n; first += ROWS) {
-        const int last = std::min(first + ROWS, n + 1);
-        std::vector<Grid::VoxelBatch> batches((last - first + PART - 1) / PART);
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (size_t part = 0; part < batches.size(); ++part)
-            for (int i = first + int(part) * PART; i < std::min(first + int(part + 1) * PART, last); ++i)
-                for (int j = 0; j <= n; ++j) {
-                    const float x = -half + i * s, y = -half + j * s;
-                    if ((Eigen::Vector2f(x, y) - site::mound.head<2>()).norm() < site::moundRadius) continue;
-                    const size_t c = size_t(i + 1) * w + (j + 1);
-                    const float h = heights[c];
-                    int oid = 0;
-                    const VoxelMat top = groundMaterial(x, y, h, oid);
-                    const float lowest = std::min(std::min(heights[c - w], heights[c + w]), std::min(heights[c - 1], heights[c + 1]));
-                    const int layers = std::max(2, int(std::round((h - lowest) / s)) + 1);
-                    for (int layer = 0; layer < layers; ++layer)
-                        batches[part].addVoxel(Vec3(x, y, h - layer * s), layer <= 3 ? oid : cfg::OID_SOIL, s, layer <= 3 ? top : below);
-                    float level = -1e9f;
-                    const bool inPond = (Eigen::Vector2f(x, y) - site::pond.head<2>()).norm() < site::pondRadius * 1.3f;
-                    if (inPond) level = cfg::waterLevel;
-                    float bed, surface, valley, valleyHeight;
-                    if (streamAt(x, y, bed, surface, valley, valleyHeight)) level = std::max(level, surface);
-                    if (level <= -1e8f || h >= level - 0.5f * s) continue;
-                    const float waterTop = std::round(level / s) * s;
-                    const int depth = std::max(1, int(std::round((waterTop - h) / s)));
-                    for (int k = 0; k < depth; ++k) batches[part].addVoxel(Vec3(x, y, waterTop - k * s), cfg::OID_WATER, s, water);
+    VoxelMat water = mat::water();
+
+    explicit GroundColumns(float half) : half(half), n(int(std::round(2.0f * half / cfg::step))) { below.group = GROUP_SUBSOIL; }
+
+    static float voxelSize() { return cfg::step; }
+    float at(int i) const { return -half + i * cfg::step; }
+
+    std::vector<float> heights(int firstI, int firstJ, int wide, int deep) const {
+        constexpr float ROUGH = 0.06f, SURE = 0.003f, SHARE = 0.15f, s = cfg::step;
+        const int cw = wide / COARSE + 4, cd = deep / COARSE + 4;
+        std::vector<float> coarse(size_t(cw) * cd), all(size_t(wide) * deep);
+        for (int i = 0; i < cw; ++i)
+            for (int j = 0; j < cd; ++j) coarse[size_t(i) * cd + j] = rawGroundHeight(at(firstI + (i - 1) * COARSE), at(firstJ + (j - 1) * COARSE));
+        std::array<std::array<float, 4>, COARSE> weight;
+        for (int k = 0; k < COARSE; ++k) {
+            const float t = float(k) / COARSE;
+            weight[k] = {-t * (t - 1.0f) * (t - 2.0f) / 6.0f, (t + 1.0f) * (t - 1.0f) * (t - 2.0f) / 2.0f, -(t + 1.0f) * t * (t - 2.0f) / 2.0f, (t + 1.0f) * t * (t - 1.0f) / 6.0f};
+        }
+        for (int bi = 0; bi * COARSE < wide; ++bi)
+            for (int bj = 0; bj * COARSE < deep; ++bj) {
+                const float* c = &coarse[size_t(bi) * cd + bj];
+                float bend = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    const float* row = c + size_t(k) * cd;
+                    bend = std::max(bend, std::abs(row[0] - 3.0f * row[1] + 3.0f * row[2] - row[3]));
+                    bend = std::max(bend, std::abs(c[k] - 3.0f * c[cd + k] + 3.0f * c[2 * cd + k] - c[3 * cd + k]));
                 }
-        count += octree.addVoxels(batches);
+                for (int i = bi * COARSE; i < std::min((bi + 1) * COARSE, wide); ++i)
+                    for (int j = bj * COARSE; j < std::min((bj + 1) * COARSE, deep); ++j) {
+                        float h = 0.0f;
+                        for (int k = 0; k < 4; ++k) {
+                            const float* row = c + size_t(k) * cd;
+                            const std::array<float, 4>& w = weight[j - bj * COARSE];
+                            h += weight[i - bi * COARSE][k] * (w[0] * row[0] + w[1] * row[1] + w[2] * row[2] + w[3] * row[3]);
+                        }
+                        const float steps = h / s, off = (0.5f - std::abs(steps - std::round(steps))) * s;
+                        if (bend > ROUGH || off < SURE + SHARE * bend) h = rawGroundHeight(at(firstI + i), at(firstJ + j));
+                        all[size_t(i) * deep + j] = std::round(h / s) * s;
+                    }
+            }
+        return all;
+    }
+
+    void fill(Grid::VoxelBatch& batch, const Eigen::Array2d& low, const Eigen::Array2d& high) const {
+        const float s = cfg::step;
+        const Eigen::Array2i first = ((low + double(half)) / double(s)).ceil().cast<int>().max(0), last = (((high + double(half)) / double(s)).ceil().cast<int>() - 1).min(n);
+        if ((first > last).any()) return;
+        const int w = last.y() - first.y() + 1 + 2 * EDGE;
+        const std::vector<float> heights = this->heights(first.x() - EDGE, first.y() - EDGE, last.x() - first.x() + 1 + 2 * EDGE, w);
+        for (int i = first.x(); i <= last.x(); ++i)
+            for (int j = first.y(); j <= last.y(); ++j) {
+                const float x = at(i), y = at(j);
+                if ((Eigen::Vector2f(x, y) - site::mound.head<2>()).norm() < site::moundRadius) continue;
+                const size_t c = size_t(i - first.x() + EDGE) * w + (j - first.y() + EDGE);
+                const float h = heights[c];
+                int oid = 0;
+                const float slope = std::hypot(heights[c + EDGE * w] - heights[c - EDGE * w], heights[c + EDGE] - heights[c - EDGE]) / (2 * EDGE * s);
+                const VoxelMat top = groundMaterial(x, y, h, oid, slope);
+                const bool solid = oid == cfg::OID_ROCK || oid == cfg::OID_SNOW;
+                const float lowest = std::min(std::min(heights[c - w], heights[c + w]), std::min(heights[c - 1], heights[c + 1]));
+                const int layers = std::max(2, int(std::round((h - lowest) / s)) + 1);
+                batch.addColumn(Vec3(x, y, h), std::min(layers, 4), oid, s, top);
+                if (layers > 4) batch.addColumn(Vec3(x, y, h - 4 * s), layers - 4, solid ? cfg::OID_ROCK : cfg::OID_SOIL, s, solid ? ground::rock.material(x, y) : below);
+                float level = -1e9f;
+                const bool inPond = (Eigen::Vector2f(x, y) - site::pond.head<2>()).norm() < site::pondRadius * 1.3f;
+                if (inPond) level = cfg::waterLevel;
+                if (std::max(std::abs(x), std::abs(y)) >= cfg::forestHalf) level = site::lakeLevel;
+                float bed, surface, valley, valleyHeight;
+                if (streamAt(x, y, bed, surface, valley, valleyHeight)) level = std::max(level, surface);
+                if (level <= -1e8f || h >= level - 0.5f * s) continue;
+                const float waterTop = std::round(level / s) * s;
+                batch.addColumn(Vec3(x, y, waterTop), std::max(1, int(std::round((waterTop - h) / s))), cfg::OID_WATER, s, water);
+            }
+    }
+};
+
+static size_t buildTerrain(Octree& octree, float half = cfg::groundHalf) {
+    constexpr int PARTS = 20;
+    const GroundColumns ground(half);
+    const Eigen::AlignedBox2d area(Eigen::Vector2d::Constant(-half), Eigen::Vector2d::Constant(half));
+    size_t count = 0;
+    for (int part = 0; part < PARTS; ++part) {
+        count += octree.addGround(ground, area, part, PARTS);
+        sayProgress(octree, 100 * (part + 1) / PARTS);
     }
     return count;
 }
@@ -646,6 +972,7 @@ static void buildMound(Octree& octree) {
                 }
                 if (!shows) continue;
                 const Vec3 at(x, y, k * s);
+                if (caverns::openness(at) < 0.0f) continue;
                 const bool vein = k > c.floor && p.y() < -0.8f && p.x() > 1.0f && p.x() < 4.6f && std::abs((k - c.floor) * s - veinHeight) < 0.13f;
                 if (k > c.top - 2) octree.addVoxel(at, outsideOid, s, outside);
                 else if (vein) octree.addVoxel(at, cfg::OID_GOLD, s, mat::make(Vec3(1.0f, 0.77f, 0.33f), 0.5f, 1.0f));
@@ -748,30 +1075,49 @@ static const TreeStyle FINE_TREE = {cfg::fineStep, cfg::leafStep, cfg::OID_BARK,
 constexpr float BARK_SHARE = 0.004f;
 constexpr int GROUP_CONIFER = 1;
 
+struct BarkLook {
+    VoxelMat mat;
+    Vec3 dark, light;
+    int group;
+};
+static const BarkLook BROADLEAF_BARK = {mat::make(Vec3(0.20f, 0.13f, 0.08f), 0.94f), Vec3(0.20f, 0.13f, 0.08f), Vec3(0.40f, 0.30f, 0.19f), 0};
+static const BarkLook CONIFER_BARK = {mat::make(Vec3(0.24f, 0.15f, 0.10f), 0.94f), Vec3(0.24f, 0.15f, 0.10f), Vec3(0.38f, 0.26f, 0.18f), GROUP_CONIFER};
+
+static void limb(Grid::VoxelBatch& batch, const Vec3& base, const Vec3& tip, float from, float to, float s, int oid, const BarkLook& look) {
+    constexpr float THINNEST = 0.75f;
+    const float length = (tip - base).norm(), most = std::max(std::max(from, to), THINNEST * s);
+    if (length <= 0.0f) return;
+    const Vec3 dir = (tip - base) / length;
+    int along;
+    dir.cwiseAbs().maxCoeff(&along);
+    const int u = (along + 1) % 3, v = (along + 2) % 3;
+    const Vec3 reach = Vec3::Constant(most) + (most / std::abs(dir[along])) * dir.cwiseAbs();
+    const float low = std::min(base[along], tip[along]) - most, high = std::max(base[along], tip[along]) + most;
+    VoxelMat bark = look.mat;
+    for (int i = int(std::floor(low / s)); i <= int(std::floor(high / s)); ++i) {
+        const Vec3 middle = base + dir * (((float(i) + 0.5f) * s - base[along]) / dir[along]);
+        for (int j = int(std::floor((middle[u] - reach[u]) / s)); j <= int(std::floor((middle[u] + reach[u]) / s)); ++j)
+            for (int k = int(std::floor((middle[v] - reach[v]) / s)); k <= int(std::floor((middle[v] + reach[v]) / s)); ++k) {
+                Vec3 p;
+                p[along] = (float(i) + 0.5f) * s;
+                p[u] = (float(j) + 0.5f) * s;
+                p[v] = (float(k) + 0.5f) * s;
+                const float at = (p - base).dot(dir), r = std::max(from + (to - from) * at / length, THINNEST * s), across = (p - base).squaredNorm() - at * at;
+                if (at < 0.0f || at > length || across > r * r) continue;
+                if (r > 3.0f * s && across < (r - 2.0f * s) * (r - 2.0f * s)) continue;
+                scatterColor(bark, look.dark, look.light, p, BARK_SHARE, look.group);
+                batch.addVoxel(p, oid, s, bark);
+            }
+    }
+}
+
 static void branch(Grid::VoxelBatch& batch, const Vec3& base, Vec3 dir, float length, float radius, int depth,
                    const TreeStyle& st = FINE_TREE) {
     dir.normalize();
-    const float s = st.barkStep;
     Vec3 up = std::abs(dir.z()) < 0.9f ? Vec3(0, 0, 1) : Vec3(1, 0, 0);
     Vec3 t1 = dir.cross(up).normalized(), t2 = dir.cross(t1).normalized();
-    VoxelMat bark = mat::make(Vec3(0.20f, 0.13f, 0.08f), 0.94f);
-    int steps = std::max(1, int(length / s));
-    Vec3 tip = base;
-    for (int i = 0; i <= steps; ++i) {
-        float f = float(i) / steps;
-        Vec3 c = base + dir * (f * length);
-        tip = c;
-        float r = radius * (1.0f - 0.35f * f);
-        for (float a = -r; a <= r; a += s)
-            for (float b = -r; b <= r; b += s) {
-                float rr = a * a + b * b;
-                if (rr > r * r) continue;
-                if (r > 3.0f * s && rr < (r - 2.0f * s) * (r - 2.0f * s)) continue;   // hollow
-                Vec3 p = c + t1 * a + t2 * b;
-                scatterColor(bark, Vec3(0.20f, 0.13f, 0.08f), Vec3(0.40f, 0.30f, 0.19f), p, BARK_SHARE);
-                batch.addVoxel(p, st.barkOid, s, bark);
-            }
-    }
+    const Vec3 tip = base + dir * length;
+    limb(batch, base, tip, radius, 0.65f * radius, st.barkStep, st.barkOid, BROADLEAF_BARK);
     if (depth >= 4 || radius < 0.05f) { leafCluster(batch, tip + dir * 0.25f, frand(0.6f, 0.95f), st.leafStep, st.leafOid); return; }
     if (depth >= 2 && frand(0, 1) < 0.4f) leafCluster(batch, tip, frand(0.45f, 0.7f), st.leafStep, st.leafOid);
     int children = 2 + int(rng() % 2);
@@ -798,21 +1144,12 @@ static void buildBroadleaf(Octree& octree) {
 ///@brief A conifer standing at (x, y): a trunk that narrows to its tip, rings of drooping branches, needles along their twigs
 ///@param size Scale of its height and branches (1: 7.5 m tall)
 static void coniferAt(Grid::VoxelBatch& batch, float x, float y, float size, const TreeStyle& st) {
+    constexpr int BENDS = 4;
     const float s = st.barkStep, ls = st.leafStep;
     const Vec3 base(x, y, groundHeight(x, y) - 0.2f);
     const float height = 7.5f * size, trunkR = 0.2f * size;
-    VoxelMat bark = mat::make(Vec3(0.24f, 0.15f, 0.10f), 0.94f);
     VoxelMat needles = mat::plant(Vec3(0.07f, 0.20f, 0.09f), 0.85f, 0.4f, 0.1f);
-    for (float z = 0.0f; z <= height; z += s) {
-        const float r = std::max(trunkR * (1.0f - z / height), 0.6f * s), hollow = std::max(0.0f, r - 2.0f * s);
-        for (float a = -r; a <= r; a += s)
-            for (float b = -r; b <= r; b += s)
-                if (a * a + b * b <= r * r && a * a + b * b >= hollow * hollow) {
-                    const Vec3 p = base + Vec3(a, b, z);
-                    scatterColor(bark, Vec3(0.24f, 0.15f, 0.10f), Vec3(0.38f, 0.26f, 0.18f), p, BARK_SHARE, GROUP_CONIFER);
-                    batch.addVoxel(p, st.barkOid, s, bark);
-                }
-    }
+    limb(batch, base, base + Vec3(0.0f, 0.0f, height), trunkR, 0.0f, s, st.barkOid, CONIFER_BARK);
     const float lowest = 1.1f * size;
     float turn = frand(0.0f, 6.2832f);
     for (float z = lowest; z < height - 0.15f * size; z += (0.42f - 0.2f * z / height) * size) {
@@ -824,15 +1161,12 @@ static void coniferAt(Grid::VoxelBatch& batch, float x, float y, float size, con
             const Vec3 out(std::cos(angle), std::sin(angle), 0.0f), side(-out.y(), out.x(), 0.0f);
             const float start = trunkR * (1.0f - z / height) - s, thick = std::max(s, 0.035f * size * (1.0f - up));
             const float droop = 0.4f * (1.0f - up) - 0.25f * up + frand(-0.08f, 0.08f), from = z + frand(-0.14f, 0.14f) * size;
-            for (float d = start; d < length; d += s) {
-                const float f = d / length, r = thick * (1.0f - 0.8f * f);
-                const Vec3 at = base + out * d + Vec3(0.0f, 0.0f, from - droop * d + 0.12f * d * f);
-                for (float i = -r; i <= r; i += s)
-                    for (float j = -r; j <= r; j += s) {
-                        const Vec3 p = at + side * i + Vec3(0.0f, 0.0f, j);
-                        scatterColor(bark, Vec3(0.24f, 0.15f, 0.10f), Vec3(0.38f, 0.26f, 0.18f), p, BARK_SHARE, GROUP_CONIFER);
-                        batch.addVoxel(p, st.barkOid, s, bark);
-                    }
+            Vec3 last = base + out * start + Vec3(0.0f, 0.0f, from - droop * start + 0.12f * start * start / length);
+            for (int part = 1; part <= BENDS; ++part) {
+                const float before = start + (length - start) * (part - 1) / BENDS, d = start + (length - start) * part / BENDS;
+                const Vec3 at = base + out * d + Vec3(0.0f, 0.0f, from - droop * d + 0.12f * d * d / length);
+                limb(batch, last, at, thick * (1.0f - 0.8f * before / length), thick * (1.0f - 0.8f * d / length), s, st.barkOid, CONIFER_BARK);
+                last = at;
             }
             for (float d = std::max(0.25f * length, trunkR + ls); d <= length + ls; d += 1.6f * ls) {
                 const float f = d / length, twig = (0.10f + 0.36f * (1.0f - f)) * std::min(1.0f, reach);
@@ -876,7 +1210,22 @@ static bool clearForPlant(float x, float y, float reach) {
     return true;
 }
 
-///@brief Trees over the whole world, clear of the water, the paths and the landmarks
+///@brief How far apart trees stand around (x, y) beyond the middle
+static float treeSpacing(float x, float y) {
+    constexpr float LONE = 160.0f;
+    if (y > 500.0f && std::abs(x) < 900.0f && y < 1400.0f) return 11.0f;
+    if (y > 500.0f && std::abs(x) < 2000.0f && y < 3000.0f) return 26.0f;
+    if (y < -560.0f && std::abs(x) < 900.0f && y > -2000.0f) return 30.0f;
+    return LONE;
+}
+
+///@brief Whether trees grow at (x, y): not in the lake and not on the high mountains
+static bool treesGrow(float x, float y) {
+    const float h = groundHeight(x, y);
+    return h < 170.0f && h > site::lakeLevel - 0.3f && lakeReach(x, y) < -15.0f;
+}
+
+///@brief Woods in the middle and the north, swamp trees in the south and lone trees elsewhere, clear of the water, the paths and the landmarks
 static void scatterTrees(Octree& octree) {
     struct Tree {
         float x, y, size;
@@ -884,9 +1233,10 @@ static void scatterTrees(Octree& octree) {
         uint32_t seed;
     };
     constexpr size_t ROUND = 64;
+    constexpr float PART = 160.0f;
     std::vector<Tree> trees;
     for (int i = 0; i < 900 && trees.size() < 420; ++i) {
-        const float x = frand(-cfg::groundHalf, cfg::groundHalf), y = frand(-cfg::groundHalf, cfg::groundHalf);
+        const float x = frand(-cfg::forestHalf, cfg::forestHalf), y = frand(-cfg::forestHalf, cfg::forestHalf);
         if (std::sqrt(x * x + y * y) < 14.0f) continue;
         const float size = frand(0.8f, 1.35f);
         if (!clearForPlant(x, y, 2.5f * size)) continue;
@@ -894,6 +1244,17 @@ static void scatterTrees(Octree& octree) {
         trees.push_back({x, y, size, broadleaf, uint32_t(rng())});
     }
     const std::mt19937 before = rng;
+    for (float x0 = -cfg::groundHalf; x0 < cfg::groundHalf; x0 += PART)
+        for (float y0 = -cfg::groundHalf; y0 < cfg::groundHalf; y0 += PART) {
+            const float spacing = treeSpacing(x0 + 0.5f * PART, y0 + 0.5f * PART);
+            const int side = int(std::round(PART / spacing));
+            for (int i = 0; i < side * side; ++i) {
+                const float x = x0 + (i / side + frand(0.1f, 0.9f)) * PART / side, y = y0 + (i % side + frand(0.1f, 0.9f)) * PART / side, size = frand(0.8f, 1.35f);
+                const bool broadleaf = frand(0.0f, 1.0f) < (y > 500.0f ? 0.2f : 0.6f);
+                const uint32_t seed = uint32_t(rng());
+                if (std::max(std::abs(x), std::abs(y)) > cfg::forestHalf && treesGrow(x, y) && clearForPlant(x, y, 2.5f * size)) trees.push_back({x, y, size, broadleaf, seed});
+            }
+        }
     for (size_t first = 0; first < trees.size(); first += ROUND) {
         std::vector<Grid::VoxelBatch> batches(std::min(ROUND, trees.size() - first));
         #pragma omp parallel for schedule(dynamic, 1)
@@ -981,6 +1342,25 @@ static void buildGrassAndFlowers(Octree& octree) {
                                     centre ? mat::make(Vec3(0.85f, 0.55f, 0.05f), 0.8f)
                                            : mat::plant(petal, 0.6f, 0.9f, 0.2f));
                 }
+        }
+    }
+    octree.addVoxels(batch);
+}
+
+///@brief Tufts of reeds on the swamp's banks, near where it begins
+static void buildReeds(Octree& octree) {
+    constexpr int TUFTS = 30000;
+    const float s = cfg::fineStep;
+    std::vector<Grid::VoxelBatch> batch(1);
+    for (int i = 0; i < TUFTS; ++i) {
+        const float x = frand(-170.0f, 170.0f), y = frand(-1400.0f, -1040.0f), h = groundHeight(x, y);
+        if (std::abs(h - site::lakeLevel) > 0.35f) continue;
+        const VoxelMat reed = mat::plant(Vec3(0.42f, 0.40f, 0.16f) * (0.7f + 0.15f * float(rng() % 3)), 0.85f, 0.6f, 0.1f);
+        for (int b = 0; b < 4; ++b) {
+            const Vec3 root(x + frand(-0.12f, 0.12f), y + frand(-0.12f, 0.12f), h + 0.5f * (cfg::step + s));
+            const Vec3 lean = Vec3(frand(-0.12f, 0.12f), frand(-0.12f, 0.12f), 1.0f).normalized();
+            const float tall = frand(0.6f, 1.5f);
+            for (float t = 0.0f; t < tall; t += s) batch[0].addVoxel(root + lean * t, cfg::OID_GRASS, s, reed);
         }
     }
     octree.addVoxels(batch);
@@ -1166,6 +1546,25 @@ static Vec3 aboveGround(float x, float y, float height) {
     return Vec3(x, y, groundSurface(x, y) + height);
 }
 
+///@brief A place that shows a part of the world, seen from one point toward another
+struct Sight {
+    std::string name;
+    Vec3 from, to;
+};
+
+static std::vector<Sight> sights() {
+    const Vec3 hall = caverns::stretches()[4].b, end = caverns::stretches()[14].a;
+    float shore = site::lakeShore - 400.0f;
+    while (lakeReach(shore, 60.0f) < -40.0f) shore += 5.0f;
+    return {
+        {"mountains", aboveGround(-380.0f, 120.0f, 14.0f), Vec3(-3000.0f, 300.0f, 190.0f)},
+        {"lake", aboveGround(shore, 60.0f, 5.0f), Vec3(shore + 600.0f, 260.0f, site::lakeLevel)},
+        {"forest", aboveGround(60.0f, 470.0f, 26.0f), Vec3(-60.0f, 1500.0f, 5.0f)},
+        {"swamp", aboveGround(10.0f, -1070.0f, 2.4f), Vec3(-40.0f, -1300.0f, site::lakeLevel)},
+        {"caverns", hall + Vec3(24.0f, 0.0f, -4.0f), end + Vec3(0.0f, 0.0f, 4.0f)},
+    };
+}
+
 ///@brief The day, sunset and night lighting passes
 static std::vector<LightingPass> lightingPasses() {
 return {
@@ -1187,7 +1586,7 @@ static void setupWorldPhysics(Octree& octree) {
 
 ///@brief Builds the whole world into octree, printing what it is building
 static void smoothSurfaces(Octree& octree) {
-    const int ground[] = {cfg::OID_SOIL, cfg::OID_PATH, cfg::OID_SAND, cfg::OID_MUD, cfg::OID_GRAVEL, cfg::OID_MOSS};
+    const int ground[] = {cfg::OID_SOIL, cfg::OID_PATH, cfg::OID_SAND, cfg::OID_MUD, cfg::OID_GRAVEL, cfg::OID_MOSS, cfg::OID_ROCK, cfg::OID_SNOW};
     for (int id : ground) octree.setObjectSmoothness(id, 1.0f);
     octree.setObjectSmoothness(cfg::OID_BARK, 1.0f);
     octree.setObjectSmoothness(cfg::OID_LOG, 1.0f);
@@ -1200,6 +1599,7 @@ static void varyColors(Octree& octree) {
     octree.setObjectNoise(cfg::OID_SAND, Vec3(0.08f, 0.09f, 0.11f), 0.15f);
     octree.setObjectNoise(cfg::OID_MUD, Vec3(0.15f, 0.15f, 0.15f), 0.3f);
     octree.setObjectNoise(cfg::OID_GRAVEL, Vec3(0.35f, 0.35f, 0.35f), 0.15f);
+    octree.setObjectNoise(cfg::OID_ROCK, Vec3(0.25f, 0.25f, 0.25f), 0.5f);
     octree.setObjectNoise(cfg::OID_MOSS, Vec3(0.30f, 0.20f, 0.30f), 0.15f);
     octree.setObjectNoise(cfg::OID_BARK, Vec3(0.30f, 0.32f, 0.34f), 0.12f);
     octree.setObjectNoise(cfg::OID_LOG, Vec3(0.30f, 0.32f, 0.34f), 0.12f);
@@ -1210,6 +1610,9 @@ static void buildWorld(Octree& octree) {
     std::cout << "Terrain and pond..." << std::endl;
     size_t terrain = buildTerrain(octree);
     std::cout << "  ground and water voxels: " << terrain << std::endl;
+    std::cout << "Caverns..." << std::endl;
+    caverns::buildWalls(octree);
+    caverns::buildCrystals(octree);
     std::cout << "Stone..." << std::endl;
     buildMound(octree);
     buildQuartzCluster(octree);
@@ -1222,6 +1625,7 @@ static void buildWorld(Octree& octree) {
     scatterTrees(octree);
     buildGrassAndFlowers(octree);
     buildLilyPads(octree);
+    buildReeds(octree);
     std::cout << "Bonsai..." << std::endl;
     buildBonsaiRock(octree);
     Bonsai(octree, bonsaiSpot(), cfg::OID_BONSAI).build();

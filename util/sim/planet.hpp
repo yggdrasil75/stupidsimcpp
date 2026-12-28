@@ -183,7 +183,7 @@ struct Particle {
     Particle(Particle&&) noexcept = default;
     Particle& operator=(Particle&&) noexcept = default;
 
-    void serialize(std::ofstream& out) const {
+    void serialize(std::ostream& out) const {
         writeBin(out, noiseDisplacement);
         
         bool hasAltPos = (altPos != nullptr);
@@ -225,7 +225,7 @@ struct Particle {
         }
     }
 
-    static Particle deserialize(std::ifstream& in) {
+    static Particle deserialize(std::istream& in) {
         Particle p;
         readBin(in, p.noiseDisplacement);
         

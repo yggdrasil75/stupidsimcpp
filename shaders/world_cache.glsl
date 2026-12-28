@@ -18,6 +18,7 @@ layout(std430, binding = WC_PARAMS_BINDING) readonly buffer WorldCacheParams {
     ivec4 wcViewCell;
     uvec4 wcInfo;           // capacity (power of two), frame, enabled, frames unseen before a slot can be taken
     uvec4 wcInfo2;          // touched list capacity, last frame the lights changed, -, -
+    vec4 wcFog;
 };
 
 const uint WC_EMPTY_KEY = 0u;

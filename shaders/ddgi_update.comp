@@ -84,7 +84,7 @@ void main() {
 
             float tHit, tExit;
             vec3 nrm, hitPoint;
-            rayCubeIntersect(probePos, dir, invD, hp, tHit, nrm, hitPoint, tExit);
+            rayCubeIntersect(probePos, dir, invD, hitId.brick, hp, tHit, nrm, hitPoint, tExit);
             if (dot(dir, nrm) > 0.0) nrm = -nrm;
             float gap = smallStep(hitPoint, hp.size);
 
@@ -92,36 +92,7 @@ void main() {
             radiance = albedo.rgb * emit;
             vec3 through = translucentColor(look.mat.materialProps, albedo.rgb);
 
-            if (cam.emissiveCount > 0) {
-                int li = int(nextFloat(rng) * float(cam.emissiveCount)) % cam.emissiveCount;
-                uint lightIdx = emissiveIndices[li];
-                if (lightIdx < uint(points.length())) {
-                    GPURenderData lp = points[lightIdx];
-                    vec3 lpos, lnrm;
-                    float larea;
-                    lightSampleFace(lp, hitPoint, nextFloat(rng), nextFloat(rng),
-                                    lpos, lnrm, larea);
-                    vec3 toL = lpos - hitPoint;
-                    float d2 = max(dot(toL, toL), 1e-8);
-                    float dL = sqrt(d2);
-                    vec3 L = toL / dL;
-                    float ndl = max(0.0, dot(nrm, L));
-                    float cosAtLight = max(0.0, dot(lnrm, -L));
-                    if (ndl > 0.0 && cosAtLight > 0.0) {
-                        vec3 sInvD = safe_invDir(L);
-                        VoxelId sIdx;
-                        float sT;
-                        int occl = voxelTraverse(hitPoint + nrm * gap, L, sInvD, dL - 2.0 * smallStep(lpos, lp.size), sIdx, sT);
-                        if (occl != 1) {
-                            vec4 la = unpackAlbedo(lp.color);
-                            vec3 Le = la.rgb * unpackRGB9E5(lp.chromaticity);
-                            float G = geometryTerm(ndl, cosAtLight, d2);
-                            radiance += albedo.rgb * Le * G
-                                        * (float(cam.emissiveCount) * larea) / PI;
-                        }
-                    }
-                }
-            }
+            radiance += albedo.rgb * lightVoxelAt(hitPoint, nrm, gap, rng);
 
             if (cam.skyLightCount > 0) {
                 float pLight;

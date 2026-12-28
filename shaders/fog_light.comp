@@ -55,7 +55,7 @@ void main() {
         GPURenderData hp = brickBox(ai);
         float tHit, tExit;
         vec3 nrm, hitPt;
-        rayCubeIntersect(x, ad, aInv, hp, tHit, nrm, hitPt, tExit);
+        rayCubeIntersect(x, ad, aInv, ai.brick, hp, tHit, nrm, hitPt, tExit);
         if (at < 1e-4 || dot(ad, nrm) > 0.0) {
             fogLight[wb] = p0;
             fogLight[wb + 1u] = p1;

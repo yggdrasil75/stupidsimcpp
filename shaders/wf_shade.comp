@@ -84,7 +84,7 @@ void main() {
     vec3 normal;
     vec3 hitPoint;
     float tHit;
-    rayCubeIntersect(origin, dir, invD, hitData, tHit, normal, hitPoint, tExit);
+    rayCubeIntersect(origin, dir, invD, hitId.brick, hitData, tHit, normal, hitPoint, tExit);
 
     int entering = (dot(dir, normal) < 0.0) ? 1 : 0;
     vec3 offsetNorm = (entering == 1) ? normal : -normal;
@@ -100,7 +100,7 @@ void main() {
         if (entering == 1) {
             float tIn2, tOut2;
             vec3 n2, p2;
-            rayCubeIntersect(hitPoint + dir * smallStep(hitPoint, hitData.size), dir, invD, hitData, tIn2, n2, p2, tOut2);
+            rayCubeIntersect(hitPoint + dir * smallStep(hitPoint, hitData.size), dir, invD, hitId.brick, hitData, tIn2, n2, p2, tOut2);
             walked += tIn2;
             if (cloudy) depth += cloudyDepth(cur, exitPoint, p2);
             exitPoint = p2;
@@ -121,7 +121,7 @@ void main() {
             float tIn2, tOut2;
             vec3 n2, p2;
             GPURenderData voxel = brickBox(cur);
-            rayCubeIntersect(exitPoint + dir * smallStep(exitPoint, voxel.size), dir, invD, voxel, tIn2, n2, p2, tOut2);
+            rayCubeIntersect(exitPoint + dir * smallStep(exitPoint, voxel.size), dir, invD, cur.brick, voxel, tIn2, n2, p2, tOut2);
             walked += tIn2;
             if (cloudy) depth += cloudyDepth(cur, exitPoint, p2);
             exitPoint = p2;

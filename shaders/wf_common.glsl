@@ -225,23 +225,7 @@ const int FOG_GRID_HISTORY = 32;
 layout(std430, binding = 18) buffer DDGIIrradianceBuffer { vec4 ddgiIrradiance[]; };
 layout(std430, binding = 19) buffer DDGIDepthBuffer { vec2 ddgiDepth[]; };
 
-vec2 octEncode(vec3 d) {
-    d /= (abs(d.x) + abs(d.y) + abs(d.z));
-    vec2 o = d.xy;
-    if (d.z < 0.0) {
-        o = (1.0 - abs(d.yx)) * vec2(d.x >= 0.0 ? 1.0 : -1.0, d.y >= 0.0 ? 1.0 : -1.0);
-    }
-    return o * 0.5 + 0.5;
-}
-
-vec3 octDecode(vec2 f) {
-    f = f * 2.0 - 1.0;
-    vec3 d = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
-    float t = max(-d.z, 0.0);
-    d.x += (d.x >= 0.0) ? -t : t;
-    d.y += (d.y >= 0.0) ? -t : t;
-    return normalize(d);
-}
+#include "far_view.glsl"
 
 struct ProbeGrid {
     vec3 origin;
@@ -1219,12 +1203,14 @@ float leaveVoxel(GPURenderData v, vec3 p, vec3 d) {
     return max(0.0, min(t.x, min(t.y, t.z)));
 }
 
-bool rayCubeIntersect(vec3 origin, vec3 dir, vec3 invD, GPURenderData pt,
+bool rayCubeIntersect(vec3 origin, vec3 dir, vec3 invD, uint brick, GPURenderData pt,
                       out float t, out vec3 normal, out vec3 hitPoint, out float tExit) {
     vec3 ro = toLocal(pt.frame, origin), rd = turnToLocal(pt.frame, dir);
     if (frames[pt.frame].turned != 0.0) invD = safe_invDir(rd);
-    vec3 bMin = ptBoundsMin(pt);
-    vec3 bMax = ptBoundsMax(pt);
+    vec3 lo, hi;
+    brickOccupiedBox(BRICK(brick), lo, hi);
+    vec3 bMin = max(ptBoundsMin(pt), lo);
+    vec3 bMax = min(ptBoundsMax(pt), hi);
     vec3 t0 = (bMin - ro) * invD;
     vec3 t1 = (bMax - ro) * invD;
     vec3 tmin3 = min(t0, t1);
@@ -1441,6 +1427,29 @@ vec3 shadowTransmit(vec3 ro, vec3 rd, float maxDist, int lightPtIdx) {
         }
     }
     return blocked ? vec3(0.0) : transmittance;
+}
+
+vec3 lightVoxelAt(vec3 at, vec3 n, float gap, inout uint rng) {
+    if (cam.emissiveCount <= 0) return vec3(0.0);
+    int li = int(nextFloat(rng) * float(cam.emissiveCount)) % cam.emissiveCount;
+    uint lightIdx = emissiveIndices[li];
+    if (lightIdx >= uint(points.length())) return vec3(0.0);
+    GPURenderData lp = points[lightIdx];
+    vec3 lpos, lnrm;
+    float larea;
+    lightSampleFace(lp, at, nextFloat(rng), nextFloat(rng), lpos, lnrm, larea);
+    vec3 toL = lpos - at;
+    float d2 = max(dot(toL, toL), 1e-8);
+    float dL = sqrt(d2);
+    vec3 L = toL / dL;
+    float ndl = max(0.0, dot(n, L));
+    float cosAtLight = max(0.0, dot(lnrm, -L));
+    if (ndl <= 0.0 || cosAtLight <= 0.0) return vec3(0.0);
+    VoxelId sIdx;
+    float sT;
+    if (voxelTraverse(at + n * gap, L, safe_invDir(L), dL - 2.0 * smallStep(lpos, lp.size), sIdx, sT) == 1) return vec3(0.0);
+    vec3 Le = unpackAlbedo(lp.color).rgb * unpackRGB9E5(lp.chromaticity);
+    return Le * geometryTerm(ndl, cosAtLight, d2) * (float(cam.emissiveCount) * larea) / PI;
 }
 
 #endif

@@ -37,6 +37,8 @@ layout(std430, binding = 4) writeonly buffer HistOut { float histOut[]; };
 #define WC_TOUCHED_BINDING 6
 #define WC_PARAMS_BINDING 7
 #include "world_cache.glsl"
+#define FAR_VIEW_BINDING 8
+#include "far_view.glsl"
 
 const float WC_SEED_FRAMES = 4.0;
 const float WC_FADE_FRAMES = 3600.0;
@@ -139,9 +141,10 @@ void main() {
         result = irr;
     }
 
-    finalOut[fi]     = result.r * albedo.r;
-    finalOut[fi + 1] = result.g * albedo.g;
-    finalOut[fi + 2] = result.b * albedo.b;
+    vec3 color = addFog(result * albedo, rayDir, fogAmount(depth, wcFog.xyz));
+    finalOut[fi]     = color.r;
+    finalOut[fi + 1] = color.g;
+    finalOut[fi + 2] = color.b;
     histOut[ho]     = result.r;
     histOut[ho + 1] = result.g;
     histOut[ho + 2] = result.b;

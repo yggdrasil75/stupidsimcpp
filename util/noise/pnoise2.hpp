@@ -309,8 +309,8 @@ public:
         float x2 = lerp(u, grad(vFTL, xf, yf - 1, zf + 0), grad(vFTR, xf - 1, yf - 1, zf + 0));
         float y1 = lerp(v, x1, x2);
 
-        float x3 = lerp(u, grad(vRBL, xf, yf - 1, zf + 1), grad(vRBR, xf - 1, yf - 1, zf + 1));
-        float x4 = lerp(u, grad(vRTL, xf, yf - 1, zf + 1), grad(vRTR, xf - 1, yf - 1, zf + 1));
+        float x3 = lerp(u, grad(vRBL, xf, yf + 0, zf - 1), grad(vRBR, xf - 1, yf + 0, zf - 1));
+        float x4 = lerp(u, grad(vRTL, xf, yf - 1, zf - 1), grad(vRTR, xf - 1, yf - 1, zf - 1));
         float y2 = lerp(v, x3, x4);
 
         float retval = lerp(w, y1, y2);

@@ -3,7 +3,9 @@
 #extension GL_EXT_nonuniform_qualifier : require
 layout(local_size_x = 8, local_size_y = 8) in;
 
+#define FAR_VIEW_BINDING 8
 #include "fast_common.glsl"
+#include "far_view.glsl"
 
 layout(binding = 9)  uniform sampler3D voxelTex;
 layout(binding = 10) uniform VoxelParams {
@@ -125,12 +127,7 @@ void main() {
             }
         }
         
-        float fogFactor = clamp((cam.maxDist - hit.t) * cam.invFogRange, cam.minVisibility, 1.0);
-        vec3 skyColor = sampleSkybox(rayDir);
-        
-        if (!isEmitter) {
-            surfaceColor = surfaceColor * fogFactor + skyColor * (1.0 - fogFactor);
-        }
+        if (!isEmitter) surfaceColor = addFog(surfaceColor, rayDir, fogAmount(hit.t, vec3(cam.lodMinDist, cam.invFogRange, 1.0 - cam.minVisibility)));
 
         float coverage;
         if (isEmitter) {

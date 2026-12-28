@@ -1,0 +1,62 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#define FAR_VIEW_BINDING 2
+#include "wf_common.glsl"
+
+const int FAR_VIEW_BOUNCES = 3;
+
+vec4 farLight(vec3 dir, inout uint rng) {
+    vec3 from = cam.origin, through = vec3(1.0), light = vec3(0.0);
+    float weight = 1.0;
+    for (int bounce = 0; bounce < FAR_VIEW_BOUNCES; ++bounce) {
+        VoxelId id;
+        float t;
+        vec3 invD = safe_invDir(dir);
+        if (voxelTraverse(from, dir, invD, cam.maxDist, id, t) != 1) {
+            light += through * skyBehindBodies(dir);
+            break;
+        }
+        if (bounce == 0) weight = fogAmount(t, vec3(cam.lodMinDist, cam.invFogRange, 1.0));
+        if (weight <= 0.0) return vec4(0.0);
+
+        VoxelLook look;
+        GPURenderData voxel = brickPoint(id, look);
+        vec3 albedo = averageColor(id.brick, look, from + dir * t).rgb;
+        float tHit, tExit;
+        vec3 n, at;
+        rayCubeIntersect(from, dir, invD, id.brick, voxel, tHit, n, at, tExit);
+        if (dot(dir, n) > 0.0) n = -n;
+        float gap = smallStep(at, voxel.size);
+
+        through *= albedo;
+        light += through * lightVoxelAt(at, n, gap, rng);
+        if (cam.skyLightCount > 0) {
+            float chance;
+            vec3 L;
+            int body = pickSkyLight(nextFloat(rng), chance);
+            vec3 E = sampleSkyLight(body, nextFloat(rng), nextFloat(rng), L) / chance;
+            float ndl = dot(n, L);
+            if (ndl > 0.0) light += through * E * ndl * shadowTransmit(at + n * gap, L, cam.maxDist, -1) / PI;
+        }
+        from = at + n * gap;
+        float pdf;
+        float r1 = nextFloat(rng), r2 = nextFloat(rng);
+        dir = sampleCosHemisphere(n, r1, r2, pdf);
+    }
+    return vec4(light * min(1.0, cam.skyEast.w / max(1e-6, max(light.r, max(light.g, light.b)))) * weight, weight);
+}
+
+void main() {
+    ivec2 texel = ivec2(gl_GlobalInvocationID.x % FAR_VIEW_RES, gl_GlobalInvocationID.x / FAR_VIEW_RES);
+    uint rng = pcg_hash(gl_GlobalInvocationID.x ^ pcg_hash(cam.frameCount));
+    const int rays = pc.parity == 0 ? FAR_VIEW_FIRST_RAYS : FAR_VIEW_RAYS;
+    vec4 sum = vec4(0.0);
+    for (int i = 0; i < rays; ++i) {
+        float u1 = nextFloat(rng), u2 = nextFloat(rng);
+        vec4 light = farLight(farViewRay(texel, u1, u2), rng);
+        if (isFinite(light)) sum += light;
+    }
+    addToFarView(texel, sum / float(rays), pc.parity);
+}

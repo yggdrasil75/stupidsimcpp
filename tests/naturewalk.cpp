@@ -52,6 +52,7 @@ public:
         octree.setBrickLoadLimit(uint64_t(rs.brickLoadMB));
         octree.setLODFalloff(0.01f);
         octree.setMaxDistance(4096);
+        octree.setDistanceFog(fogStart, fogEnd);
         octree.setMemoryLimit(size_t(rs.memoryLimitMB));
         passes = lightingPasses();
         applyLighting(octree, passes[passIndex]);
@@ -83,9 +84,12 @@ public:
 private:
     Octree octree;
     std::vector<LightingPass> passes;
+    const std::vector<Sight> places = sights();
     float skyTurn = 0.0f;
     Grid::AtmosphereSettings air;
     float exposure = 2.0f;
+    float fogStart = 200.0f;
+    float fogEnd = 4500.0f;
     int passIndex = 0;
 
     Character::BoxPerson person;
@@ -238,6 +242,16 @@ private:
         if (ImGui::Button("Back to start")) {
             person.placeAt(octree, site::obsidian + Vec3(3.0f, -3.0f, 0.0f), passThrough);
         }
+        ImGui::SeparatorText("Go to");
+        for (const Sight& s : places) {
+            if (ImGui::Button(s.name.c_str())) {
+                cameraMode = CameraMode::FREE;
+                cam.origin = s.from;
+                cam.direction = (s.to - s.from).normalized();
+            }
+            ImGui::SameLine();
+        }
+        ImGui::NewLine();
         ImGui::SeparatorText("Controls");
         if (cameraMode == CameraMode::WALK) {
             ImGui::TextWrapped("First person. WASD walk, Shift run, Q/E turn. MB3 drag: look around. Scroll out: camera behind the character, back in: the eyes. Tab: free camera.");
@@ -257,6 +271,9 @@ private:
         if (ImGui::SliderFloat("Haze", &air.haze, 0.0f, 10.0f)) octree.setAtmosphere(air);
         if (ImGui::SliderFloat("Eye adaptation", &air.adaptation, 0.0f, 1.0f)) octree.setAtmosphere(air);
         if (ImGui::SliderFloat("Exposure", &exposure, 0.0f, 8.0f)) octree.setExposure(exposure);
+        bool fog = ImGui::SliderFloat("Fog starts at", &fogStart, 0.0f, 5000.0f, "%.0f m");
+        fog |= ImGui::SliderFloat("Fog is thickest at", &fogEnd, 10.0f, 15000.0f, "%.0f m");
+        if (fog) octree.setDistanceFog(fogStart, fogEnd);
         if (ImGui::SliderFloat("Turn the sky", &skyTurn, -180.0f, 180.0f, "%.1f deg"))
             octree.setSkyRotation(Eigen::Quaternionf(Eigen::AngleAxisf(skyTurn * float(M_PI) / 180.0f, Vec3::UnitY())));
     }

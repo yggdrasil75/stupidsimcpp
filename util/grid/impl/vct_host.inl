@@ -175,9 +175,12 @@ void vctListBricks(const BrickWorld& world, const BrickGPUData& g, const Eigen::
         const BrickRegion& reg = g.regions[r];
         if (reg.box.isEmpty() || !box.intersects(reg.view.boxToView(reg.box))) continue;
         const BrickSlot& slot = brickSlots[r * BRICK_LEVELS];
-        const BrickSlot& far = brickSlots[r * BRICK_LEVELS + 1];
+        uint32_t level = 1;
+        while (level + 1 < BRICK_LEVELS && !brickSlots[r * BRICK_LEVELS + level].loaded) ++level;
+        const BrickSlot& far = brickSlots[r * BRICK_LEVELS + level];
         for (uint32_t k = 0; !slot.loaded && far.loaded && k < far.bricks.units; ++k) vctPending.list.push_back(uint32_t(far.bricks.at) + k);
-        for (uint32_t k = 0; slot.loaded && k < reg.members.size(); ++k) {
+        for (uint32_t k = 0; slot.loaded && !reg.inOrder && k < slot.count; ++k) vctPending.list.push_back(uint32_t(slot.bricks.at) + k);
+        for (uint32_t k = 0; slot.loaded && reg.inOrder && k < reg.members.size(); ++k) {
             const BrickObject& obj = world.objects.at(reg.members[k].first);
             if (box.intersects(reg.view.boxToView(brickBoxIn(reg, obj, obj.bricks[reg.members[k].second])))) vctPending.list.push_back(uint32_t(slot.bricks.at) + k);
         }

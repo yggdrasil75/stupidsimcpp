@@ -466,20 +466,22 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& camera, int he
     updateStreaming(camera);
     vkCtx.beginFrame();
     int emissiveCount = 0;
-    prepareBrickFrame(cam, emissiveCount);
+    const Eigen::AlignedBox3f scene = prepareBrickFrame(cam, emissiveCount);
+    const bool fog = farthest(cam, scene) > fogStart();
     // distant bricks trace at coarser levels once a pixel covers two or more voxels
     vkCtx.setBrickLod(2.0f * std::tan(cam.fovRad() * 0.5f) / float(height), BRICK_LOD_LEVELS);
     selectRegions(cam);
+    updateBrickRadianceVolume(cam, scene.min(), scene.max());
 
     size_t skyW, skyH;
     updateSky(skyW, skyH);
     float aspect = static_cast<float>(width) / height;
     float tanHalfFov = tan(cam.fovRad() * 0.5f);
-    float invFogRange = 1.0f / std::max(0.001f, maxDistance_ - lodMinDistance_);
+    float invFogRange = 1.0f / std::max(0.001f, fogEnd() - fogStart());
     Vec3 camBasisRight_, camBasisUp_, camBasisFwd_;
     cam.orthonormalBasis(camBasisRight_, camBasisUp_, camBasisFwd_);
     GPUCameraData camData = {
-        cam.origin, lodMinDistance_, camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, maxDistance_,
+        cam.origin, fogStart(), camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, rayLength(cam, scene),
         srgbToLinear(skylight_), tanHalfFov * aspect, srgbToLinear(backgroundColor_), tanHalfFov,
         width, height, 1, 1, invFogRange, frameCounter_++, (int)skyW, (int)skyH, 0, 1, 0,
         0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, 1
@@ -495,7 +497,7 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& camera, int he
     pending.outSize = outSize;
     pending.colorformat = colorformat;
     pending.pending = true;
-    pending.slot = vkCtx.submitFastFullFrame(width, height);
+    pending.slot = vkCtx.submitFastFullFrame(width, height, fog);
     return pending;
 }
 
@@ -582,11 +584,13 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& camera
     Vec3 globalMin, globalMax;
     int emissiveCount = 0;
     prepareWavefrontScene(globalMin, globalMax, emissiveCount);
+    const Eigen::AlignedBox3f scene(globalMin, globalMax);
+    const bool fog = farthest(cam, scene) > fogStart();
 
     float aspect = static_cast<float>(width) / height;
     float fovRad = cam.fovRad();
     float tanHalfFov = tan(fovRad * 0.5f);
-    float invFogRange = 1.0f / std::max(0.001f, maxDistance_ - lodMinDistance_);
+    float invFogRange = 1.0f / std::max(0.001f, fogEnd() - fogStart());
 
     size_t skyW, skyH;
     updateSky(skyW, skyH);
@@ -599,7 +603,7 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& camera
     Vec3 camBasisRight_, camBasisUp_, camBasisFwd_;
     cam.orthonormalBasis(camBasisRight_, camBasisUp_, camBasisFwd_);
     GPUCameraData guideCamData = {
-        cam.origin, lodMinDistance_, camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, maxDistance_,
+        cam.origin, fogStart(), camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, rayLength(cam, scene),
         srgbToLinear(skylight_), tanHalfFov * aspect, srgbToLinear(backgroundColor_), tanHalfFov,
         width, height, 1, useLod ? 1 : 0, invFogRange, frameCounter_, (int)skyW, (int)skyH, 0, 1, 2,
         0, (uint32_t)brickLightPoints_.size(), 0, 0, emissiveCount, 1
@@ -614,7 +618,7 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& camera
     const int minS = std::clamp(minSamplesPerPixel, 1, samplesPerPixel);
 
     GPUCameraData pbrCamData = {
-        cam.origin, lodMinDistance_, camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, maxDistance_,
+        cam.origin, fogStart(), camBasisFwd_, invLodf, camBasisUp_, 0.1f, camBasisRight_, rayLength(cam, scene),
         srgbToLinear(skylight_), tanHalfFov * aspect, srgbToLinear(backgroundColor_), tanHalfFov,
         lowW, lowH, maxBounces, useLod ? 1 : 0, invFogRange, frameCounter_++,
         (int)skyW, (int)skyH, 0, 0, globalIllumination ? 1 : 0,
@@ -688,6 +692,8 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& camera
 
     if (globalIllumination) vkCtx.dispatchDDGIUpdate(uint32_t((pbrCamData.ddgiFineEnabled != 0.0f ? DDGI_PROBE_GRIDS : 1) * DDGI_PROBES_X * DDGI_PROBES_Y * DDGI_PROBES_Z));
     vkCtx.dispatchFogLight(uint32_t(pbrCamData.fogGridCells));
+    if (historyCut || !fog) vkCtx.farViewFrames = 0;
+    if (fog) vkCtx.recordFarView(vkCtx.farViewPipe, vkCtx.wfLayout, 1);
 
     vkCtx.detailActive = false;
     const int reach = std::max(1, int(std::ceil(float(width) / float(lowW))));
@@ -800,27 +806,199 @@ bool Octree<T>::finishPalette(BrickGPUData& g) {
     return changed;
 }
 
+///@brief Copies what GPU regions near each other are made from, except what is packed
+template<typename T>
+AwayBricks Octree<T>::gatherAway(std::span<const AwayRegion> group) const {
+    constexpr double REACH = 12.0;
+    AwayBricks from;
+    from.part.regionSizes = brickGpu_.regionSizes;
+    std::set<uint32_t> near;
+    std::set<std::array<int, 4>> places;
+    for (const AwayRegion& away : group) {
+        BrickRegion reg = brickGpu_.regions[away.region];
+        reg.brickSize = reg.size * BRICK_DIM / BRICK_REGION_VOXELS;
+        const Eigen::Vector3d low = worldMeters(reg.offset), margin = Eigen::Vector3d::Constant(REACH * reg.brickSize);
+        from.reach[reg.owner].push_back(Eigen::AlignedBox3d(low - margin, low + margin + Eigen::Vector3d::Constant(reg.size)));
+        const WorldBox box = boxAround(reg);
+        const Eigen::Vector3i cell = (low / double(reg.size)).array().round().matrix().template cast<int>();
+        from.keys.push_back(BrickRegionKey{reg.owner, reg.size, cell.x(), cell.y(), cell.z()});
+        for (int n = 0; n < 27; ++n) {
+            const std::map<BrickRegionKey, uint32_t>::const_iterator at = brickGpu_.regionOf.find(BrickRegionKey{reg.owner, reg.size, cell.x() + n % 3 - 1, cell.y() + n / 3 % 3 - 1, cell.z() + n / 9 - 1});
+            if (at == brickGpu_.regionOf.end()) continue;
+            near.insert(at->second);
+            for (const std::array<int, 4>& place : brickGpu_.regions[at->second].away)
+                if (nodeOfPlace(place).bounds().intersects(box)) places.insert(place);
+        }
+    }
+    from.places.assign(places.begin(), places.end());
+    for (const std::array<int, 4>& place : places)
+        for (const std::pair<int, BrickKey>& part : storedRegions_.at(place)) from.copyOf(brickGpu_, brickWorld_.objects.at(part.first));
+    for (uint32_t r : near)
+        for (const std::pair<int, uint32_t>& m : brickGpu_.regions[r].members) {
+            const BrickObject& obj = brickWorld_.objects.at(m.first);
+            from.add(from.copyOf(brickGpu_, obj), Brick(obj.bricks[m.second]));
+        }
+    return from;
+}
+
+///@brief Makes the levels that GPU regions want. Uses nothing that changes meanwhile, so it can run beside a frame
+template<typename T>
+void Octree<T>::makeAway(AwayBricks& from, std::span<AwayRegion> group) const {
+    std::array<uint8_t, 256> same;
+    std::iota(same.begin(), same.end(), uint8_t(0));
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (size_t p = 0; p < from.places.size(); ++p) {
+        std::istringstream in(packedRegion(from.places[p]));
+        size_t bytes = 0;
+        readVal(in, bytes);
+        for (const PackedPart& packed : unpackParts(in)) {
+            const std::unordered_map<int, BrickObject>::iterator copy = from.world.objects.find(packed.objectId);
+            if (copy == from.world.objects.end()) continue;
+            std::vector<Brick> bricks = packed.bricks(same);
+            #pragma omp critical(awayBricks)
+            for (Brick& b : bricks) from.add(copy->second, std::move(b));
+        }
+    }
+    for (std::pair<const int, BrickObject>& o : from.world.objects)
+        for (uint32_t i = 0; i < o.second.bricks.size(); ++i)
+            brickAddToRegion(from.part.regions[brickRegionFor(from.part, o.second, o.second.bricks[i].key)], o.second, i);
+    for (size_t i = 0; i < group.size(); ++i) {
+        AwayRegion& away = group[i];
+        const std::map<BrickRegionKey, uint32_t>::const_iterator at = from.part.regionOf.find(from.keys[i]);
+        if (at == from.part.regionOf.end()) continue;
+        BrickRegion& reg = from.part.regions[at->second];
+        reg.index = away.region;
+        away.box = reg.box;
+        away.brickSize = reg.brickSize;
+        away.fullBytes = reg.fullBytes;
+        away.fullBricks = uint32_t(reg.members.size());
+        brickOrderRegion(from.world, reg, false);
+        brickBuildRegion(from.world, from.part, at->second, away.wanted, away.levels);
+        if ((away.wanted & GpuContext::BRICK_FAR_BITS) && away.levels[BRICK_STREAMED].bricks.empty()) brickBuildRegion(from.world, from.part, at->second, 1u, away.levels);
+    }
+}
+
+template<typename T>
+void Octree<T>::runAwayLoad(AwayLoad* load) const {
+    omp_set_num_threads(1);
+    makeAway(load->from, load->made);
+    load->from = AwayBricks();
+}
+
+///@brief Starts making regions beside the frames, as many as there are threads for
+template<typename T>
+void Octree<T>::startAwayLoads(const std::vector<uint32_t>& regions) {
+    const size_t most = std::max(1, omp_get_num_procs() / 4);
+    std::set<uint32_t> running;
+    for (const std::unique_ptr<AwayLoad>& load : awayLoads_) running.insert(load->made[0].region);
+    for (uint32_t r : regions) {
+        if (awayLoads_.size() >= most) return;
+        if (running.contains(r)) continue;
+        AwayLoad* load = awayLoads_.emplace_back(std::make_unique<AwayLoad>()).get();
+        load->made.resize(1);
+        load->made[0].region = r;
+        load->made[0].wanted = 1u << brickGpu_.regions[r].wants;
+        load->version = brickGpu_.regions[r].version;
+        load->from = gatherAway(load->made);
+        load->done = std::async(std::launch::async, &Octree<T>::runAwayLoad, this, load);
+    }
+}
+
+///@brief Puts regions on the GPU that were made meanwhile, some per frame
+template<typename T>
+void Octree<T>::showAwayLoads() {
+    constexpr uint64_t PER_FRAME = 64ull << 20;
+    const uint64_t most = brickLoadLimit_ > 0 ? brickLoadLimit_ : PER_FRAME;
+    uint64_t sent = 0;
+    for (size_t i = 0; i < awayLoads_.size() && sent < most;) {
+        AwayLoad& load = *awayLoads_[i];
+        if (load.done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            ++i;
+            continue;
+        }
+        AwayRegion& made = load.made[0];
+        const BrickRegion& reg = brickGpu_.regions[made.region];
+        const size_t index = size_t(made.region) * BRICK_LEVELS + reg.wants;
+        if (reg.version == load.version && made.wanted == 1u << reg.wants && !vkCtx.brickSlots[index].loaded) {
+            bool full = false;
+            vkCtx.loadBrickLevels(brickGpu_, {{index, &made.levels[reg.wants]}}, full);
+            sent += made.levels[reg.wants].bytes();
+        }
+        awayLoads_.erase(awayLoads_.begin() + i);
+    }
+}
+
+///@brief Loads GPU regions from the packed ones, which stay packed
+///@return Whether there was room for all
+template<typename T>
+bool Octree<T>::loadAway(const std::vector<uint32_t>& regions, bool streamed) {
+    constexpr size_t UPLOAD = 32, TOGETHER = 2048;
+    constexpr uint64_t MOST_BYTES = uint64_t(1) << 30;
+    for (size_t next = 0; next < regions.size();) {
+        std::vector<std::pair<uint64_t, uint32_t>> order;
+        uint64_t bytes = 0;
+        for (; next < regions.size() && order.size() < TOGETHER && bytes < MOST_BYTES; ++next) {
+            const BrickRegion& reg = brickGpu_.regions[regions[next]];
+            if (streamed) bytes += vkCtx.brickLevelBytes(brickGpu_, reg.index, reg.wants);
+            const Eigen::Matrix<int64_t, 3, 1> cell = (worldMeters(reg.offset) / reg.size).array().round().template cast<int64_t>() + (int64_t(1) << 20);
+            order.push_back({mortonSpread(cell.x()) | mortonSpread(cell.y()) << 1 | mortonSpread(cell.z()) << 2, reg.index});
+        }
+        std::sort(order.begin(), order.end());
+        std::vector<AwayRegion> made(order.size());
+        for (size_t i = 0; i < made.size(); ++i) {
+            made[i].region = order[i].second;
+            made[i].wanted = streamed ? 1u << brickGpu_.regions[made[i].region].wants : GpuContext::BRICK_FAR_BITS;
+        }
+        const size_t group = made.size() < 4 * size_t(omp_get_max_threads()) ? 1 : 4;
+        #pragma omp parallel for schedule(dynamic, 1) if (made.size() > 1)
+        for (size_t i = 0; i < made.size(); i += group) {
+            const std::span<AwayRegion> together = std::span(made).subspan(i, std::min(group, made.size() - i));
+            AwayBricks from = gatherAway(together);
+            makeAway(from, together);
+        }
+        std::vector<std::pair<size_t, BrickLevel*>> levels;
+        for (size_t i = 0; i < made.size(); ++i) {
+            AwayRegion& m = made[i];
+            brickGpu_.regions[m.region].box = m.box;
+            brickGpu_.regions[m.region].brickSize = m.brickSize;
+            for (uint32_t level = 0; level < BRICK_LEVELS; ++level)
+                if (streamed ? level == brickGpu_.regions[m.region].wants : level >= BRICK_STREAMED || !m.levels[level].bricks.empty()) levels.push_back({size_t(m.region) * BRICK_LEVELS + level, &m.levels[level]});
+            if ((i + 1) % UPLOAD != 0 && i + 1 < made.size()) continue;
+            bool noRoom = false;
+            vkCtx.loadBrickLevels(brickGpu_, levels, noRoom);
+            vkCtx.finish();
+            if (noRoom) return false;
+            levels.clear();
+        }
+        for (const AwayRegion& m : made) {
+            BrickRegion& reg = brickGpu_.regions[m.region];
+            if (streamed || reg.measured) continue;
+            reg.fullBytes = m.fullBytes;
+            reg.fullBricks = m.fullBricks;
+        }
+    }
+    return true;
+}
+
 template<typename T>
 void Octree<T>::rebuildBricks() {
     TIME_FUNCTION;
-    TreeUse use(gate_);
+    awayLoads_.clear();
+    TreeChange change(gate_);
     buildBrickWorld();
     brickGpu_ = brickFlatten(brickWorld_);
     if (finishPalette(brickGpu_)) vkCtx.lightingFrame = frameCounter_ + 1;
     vkCtx.init();
     for (const auto& [place, parts] : storedRegions_)
-        for (uint32_t r : regionsOf(parts)) ++brickGpu_.regions[r].away;
+        for (uint32_t r : regionsOf(parts)) brickGpu_.regions[r].away.push_back(place);
     brickGpu_.lightFrame = uint32_t(std::bit_ceil(brickGpu_.regions.size() + 64));
     vkCtx.uploadBricksFull(brickWorld_, brickGpu_, brickMemoryBudget_);
     bricksDirty_ = false;
     bricksUploaded_ = true;
-    for (uint32_t r = 0; r < brickGpu_.regions.size(); ++r) {
-        if (brickGpu_.regions[r].away == 0) continue;
-        std::vector<uint32_t> loaded;
-        loadWithin(root_, boxAround(brickGpu_.regions[r]), &loaded);
-        vkCtx.loadLastingLevels(brickWorld_, brickGpu_, {r});
-        for (uint32_t idx : loaded) offloadRegion(idx);
-    }
+    std::vector<uint32_t> away;
+    for (const BrickRegion& reg : brickGpu_.regions)
+        if (!reg.away.empty()) away.push_back(reg.index);
+    if (!loadAway(away, false)) std::cerr << "GPU memory full: some far bricks are missing" << std::endl;
     placeRegions();
     rebuildBrickLights();
 }
@@ -1028,19 +1206,40 @@ void Octree<T>::updateLightGrid(float skyIrradiance, const Vec3& sceneMin, const
     vkCtx.updateLightGrid(clusters, grid, clusterOf);
 }
 
-static void collectLightVoxels(const BrickObject& obj, const std::vector<RenderMaterial>& materials, const Eigen::Vector3d& from, uint32_t frame,
+static bool glows(const BrickObject& obj, const std::vector<RenderMaterial>& materials, uint8_t color) {
+    const uint8_t material = obj.palette[color].renderMatIdx;
+    return material < materials.size() && materials[material].chromaticity != 0u;
+}
+
+static void collectLightVoxels(const BrickObject& obj, const Brick& b, const std::vector<RenderMaterial>& materials, const Eigen::Vector3d& from, uint32_t frame,
                                std::vector<GPURenderData>& out) {
-    for (const Brick& b : obj.bricks)
-        for (int w = 0; w < BRICK_OCC_WORDS; ++w)
-            for (uint64_t bits = b.occ[w]; bits != 0u; bits &= bits - 1u) {
-                const int i = w * 64 + std::countr_zero(bits);
-                const PaletteEntry& p = obj.palette[b.matAt(i)];
-                if (p.renderMatIdx >= materials.size() || materials[p.renderMatIdx].chromaticity == 0u) continue;
-                const Eigen::Vector3i cell(b.key.x * BRICK_DIM + i % BRICK_DIM, b.key.y * BRICK_DIM + (i / BRICK_DIM) % BRICK_DIM,
-                                           b.key.z * BRICK_DIM + i / (BRICK_DIM * BRICK_DIM));
-                GPURenderData& light = out.emplace_back(GPURenderData{(obj.middleOf(cell, 1) - from).cast<float>(), obj.voxelSize, p.colorRGBA8, materials[p.renderMatIdx].chromaticity, obj.objectId, EXTENT_UNIT});
-                light.frame = frame;
-            }
+    if (b.isPlain() && !glows(obj, materials, b.single)) return;
+    for (int w = 0; w < BRICK_OCC_WORDS; ++w)
+        for (uint64_t bits = b.occ[w]; bits != 0u; bits &= bits - 1u) {
+            const int i = w * 64 + std::countr_zero(bits);
+            if (!glows(obj, materials, b.matAt(i))) continue;
+            const PaletteEntry& p = obj.palette[b.matAt(i)];
+            const Eigen::Vector3i cell(b.key.x * BRICK_DIM + i % BRICK_DIM, b.key.y * BRICK_DIM + (i / BRICK_DIM) % BRICK_DIM,
+                                       b.key.z * BRICK_DIM + i / (BRICK_DIM * BRICK_DIM));
+            GPURenderData& light = out.emplace_back(GPURenderData{(obj.middleOf(cell, 1) - from).cast<float>(), obj.voxelSize, p.colorRGBA8, materials[p.renderMatIdx].chromaticity, obj.objectId, EXTENT_UNIT});
+            light.frame = frame;
+        }
+}
+
+template<typename T>
+std::vector<GPURenderData> Octree<T>::lightsOf(const std::vector<uint32_t>& places) const {
+    std::map<int, std::vector<GPURenderData>> byObject;
+    for (uint32_t p : places) {
+        const BrickObject& obj = *brickPlaces_[p].bricks;
+        collectLightVoxels(obj, *brickPlaces_[p].get(), brickPlaces_[p].object->renderMaterials, obj.start, 0u, byObject[obj.objectId]);
+    }
+    std::vector<GPURenderData> merged;
+    for (std::pair<const int, std::vector<GPURenderData>>& o : byObject) {
+        std::vector<uint32_t> lights;
+        mergeEmissiveProxies(o.second, lights);
+        for (uint32_t i : lights) merged.push_back(o.second[i]);
+    }
+    return merged;
 }
 
 static bool samePlaces(const std::vector<GPURenderData>& now, const std::vector<GPURenderData>& before, uint32_t worldFrame, const Vec3& shift) {
@@ -1061,6 +1260,7 @@ void Octree<T>::rebuildBrickLights() {
     std::unordered_map<int, uint32_t> regionOf;
     for (uint32_t r = 0; r < brickGpu_.regions.size(); ++r) regionOf.emplace(brickGpu_.regions[r].owner, r);
     std::map<int, std::vector<GPURenderData>> byOwner;
+    std::unordered_map<int, std::pair<Eigen::Vector3d, uint32_t>> starts;
     for (const std::pair<const int, BrickObject>& o : brickWorld_.objects) {
         const std::shared_ptr<GridObject> object = getObject(o.first);
         if (!object) continue;
@@ -1071,7 +1271,8 @@ void Octree<T>::rebuildBrickLights() {
         const bool turned = o.second.turned;
         const uint32_t frame = turned ? regionOf.at(o.first) : brickGpu_.lightFrame;
         const Eigen::Vector3d from = turned ? worldMeters(brickGpu_.regions[frame].offset) : Eigen::Vector3d(lightCell_.template cast<double>() * WORLD_CELL);
-        collectLightVoxels(o.second, materials, from, frame, byOwner[turned ? o.first : BRICK_NO_OWNER]);
+        for (const Brick& b : o.second.bricks) collectLightVoxels(o.second, b, materials, from, frame, byOwner[turned ? o.first : BRICK_NO_OWNER]);
+        starts[o.first] = {o.second.start - from, frame};
     }
 
     for (std::pair<const int, std::vector<GPURenderData>>& o : byOwner) {
@@ -1080,6 +1281,15 @@ void Octree<T>::rebuildBrickLights() {
         for (uint32_t i : lights) brickLightIndices_.push_back(i + uint32_t(brickLightPoints_.size()));
         brickLightPoints_.insert(brickLightPoints_.end(), o.second.begin(), o.second.end());
     }
+    for (const auto& [place, lights] : storedLights_)
+        for (GPURenderData light : lights) {
+            const std::unordered_map<int, std::pair<Eigen::Vector3d, uint32_t>>::const_iterator start = starts.find(light.objectId);
+            if (start == starts.end()) continue;
+            light.position = (start->second.first + light.position.template cast<double>()).template cast<float>();
+            light.frame = start->second.second;
+            brickLightIndices_.push_back(uint32_t(brickLightPoints_.size()));
+            brickLightPoints_.push_back(light);
+        }
     if (!samePlaces(brickLightPoints_, before, brickGpu_.lightFrame, shift)) lightsFrame_ = frameCounter_ + 1;
     brickGpu_.lights = ViewFrame(Eigen::Matrix3f::Identity(), lightCell_.template cast<double>() * WORLD_CELL, viewCell_);
     arrangeBrickLights();
@@ -1103,32 +1313,25 @@ void Octree<T>::selectRegions(const Camera& cam) {
     TreeUse use(gate_);
     const Eigen::Vector3d at = viewCell_.template cast<double>() * WORLD_CELL + cam.origin.exact();
     const Vec3 moved = (at - selectedFrom_).template cast<float>();
+    if (moved.norm() > cutDistance_) vkCtx.farViewFrames = 0;
     cameraMotion_ = moved.norm() > cutDistance_ ? Vec3(Vec3::Zero()) : Vec3(cameraMotion_ + SMOOTHING * (moved - cameraMotion_));
     selectedFrom_ = at;
     const Vec3 ahead = cam.origin + LOOK_AHEAD * cameraMotion_;
+    showAwayLoads();
     vkCtx.selectBrickRegions(brickWorld_, brickGpu_, cam.origin, ahead, lodMinDistance_, brickMemoryBudget_, brickLoadLimit_);
     if (offloadedNodes_ == 0) return;
     std::vector<std::pair<float, uint32_t>> waiting;
     for (const BrickRegion& reg : brickGpu_.regions)
-        if (reg.waiting && reg.away > 0) waiting.push_back({reg.box.exteriorDistance(reg.view.toLocal(cam.origin)), reg.index});
+        if (reg.waiting && !reg.away.empty()) waiting.push_back({reg.box.exteriorDistance(reg.view.toLocal(cam.origin)), reg.index});
     if (waiting.empty()) return;
     std::sort(waiting.begin(), waiting.end());
-    if (brickLoadLimit_ == 0) {
-        for (const std::pair<float, uint32_t>& w : waiting) {
-            std::vector<uint32_t> loaded;
-            loadWithin(root_, boxAround(brickGpu_.regions[w.second]), &loaded);
-            brickGpu_.regions[w.second].waiting = false;
-            if (vkCtx.loadBrickSlots(brickWorld_, brickGpu_, {size_t(w.second) * BRICK_LEVELS}) == 0) break;
-            for (uint32_t idx : loaded)
-                if (memoryLimit_ > 0) offloadRegion(idx);
-        }
-        vkCtx.selectBrickRegions(brickWorld_, brickGpu_, cam.origin, ahead, lodMinDistance_, brickMemoryBudget_, brickLoadLimit_);
-    } else if (!regionQueued_.exchange(true)) {
-        enqueueTask([this, box = boxAround(brickGpu_.regions[waiting[0].second])]() {
-            loadWithin(root_, box);
-            regionQueued_ = false;
-        });
-    }
+    std::vector<uint32_t> now, later;
+    for (const std::pair<float, uint32_t>& w : waiting) (brickLoadLimit_ > 0 || vkCtx.brickCanWait(brickGpu_.regions[w.second], w.first) ? later : now).push_back(w.second);
+    startAwayLoads(later);
+    if (now.empty()) return;
+    for (uint32_t r : now) brickGpu_.regions[r].waiting = false;
+    loadAway(now, true);
+    vkCtx.selectBrickRegions(brickWorld_, brickGpu_, cam.origin, ahead, lodMinDistance_, brickMemoryBudget_, brickLoadLimit_);
 }
 
 template<typename T>
@@ -1144,8 +1347,8 @@ void Octree<T>::refreshFrames() {
 
 template<typename T>
 void Octree<T>::uploadBrickChanges() {
+    TreeUse use(gate_);
     bool lights = false, colors = false;
-    const size_t regions = brickGpu_.regions.size();
     for (std::pair<const int, BrickObject>& o : brickWorld_.objects) {
         if (o.second.changed.empty()) continue;
         const std::shared_ptr<GridObject> object = getObject(o.first);
@@ -1168,14 +1371,11 @@ void Octree<T>::uploadBrickChanges() {
             if (known->second != s.second) bricksDirty_ = true;
         }
     }
-    if (bricksDirty_) {
-        rebuildBricks();
-        brickUploadWasFull_ = true;
-        return;
-    }
-    const std::vector<uint32_t> stale = brickFlattenDirty(brickWorld_, brickGpu_, brickChanges_);
+    if (bricksDirty_) return;
+    std::vector<std::pair<uint32_t, Eigen::AlignedBox3f>> boxes;
+    const std::vector<uint32_t> stale = brickFlattenDirty(brickWorld_, brickGpu_, boxes);
     if (stale.empty()) return;
-    if (brickGpu_.regions.size() > regions) {
+    if (std::exchange(brickGpu_.hasNewRegions, false)) {
         placeRegions();
         viewMoved_ = true;
         if (brickGpu_.regions.size() > brickGpu_.lightFrame) {
@@ -1183,12 +1383,13 @@ void Octree<T>::uploadBrickChanges() {
             lights = true;
         }
     }
+    for (const std::pair<uint32_t, Eigen::AlignedBox3f>& b : boxes) brickChanges_.push_back(brickGpu_.regions[b.first].view.boxToView(b.second));
     if (colors) {
         if (finishPalette(brickGpu_)) vkCtx.lightingFrame = frameCounter_ + 1;
         vkCtx.uploadBrickPalette(brickGpu_);
     }
     for (uint32_t r : stale)
-        if (brickGpu_.regions[r].away > 0) loadWithin(root_, boxAround(brickGpu_.regions[r]));
+        if (!brickGpu_.regions[r].away.empty()) loadWithin(root_, boxAround(brickGpu_.regions[r]));
     vkCtx.uploadBricksDirty(brickWorld_, brickGpu_, stale);
     if (lights) rebuildBrickLights();
 }
@@ -1198,18 +1399,23 @@ void Octree<T>::ensureBricksUploaded(Vec3& boundsMin, Vec3& boundsMax) {
     TIME_FUNCTION;
     brickUploadWasFull_ = false;
     brickChanges_.clear();
+    const Eigen::Vector3d view = viewCell_.template cast<double>() * WORLD_CELL;
+    for (const WorldBox& box : std::exchange(brickMoves_, {}))
+        brickChanges_.push_back(Eigen::AlignedBox3f((worldMeters(box.min()) - view).template cast<float>(), (worldMeters(box.max()) - view).template cast<float>()));
+    if (!bricksDirty_ && bricksUploaded_) uploadBrickChanges();
     if (bricksDirty_ || !bricksUploaded_) {
         rebuildBricks();
         brickUploadWasFull_ = true;
-    } else {
-        uploadBrickChanges();
     }
-
+    TreeUse use(gate_);
+    const bool moved = brickUploadWasFull_ || viewMoved_ || !brickChanges_.empty();
     refreshFrames();
-    Eigen::AlignedBox3f bounds;
-    for (const BrickRegion& r : brickGpu_.regions) bounds.extend(r.view.boxToView(r.box));
-    boundsMin = bounds.min();
-    boundsMax = bounds.max();
+    if (moved || brickBounds_.isEmpty()) {
+        brickBounds_.setEmpty();
+        for (const BrickRegion& r : brickGpu_.regions) brickBounds_.extend(r.view.boxToView(r.box));
+    }
+    boundsMin = brickBounds_.min();
+    boundsMax = brickBounds_.max();
     if (boundsMin.x() > boundsMax.x()) {
         boundsMin = Vec3::Zero();
         boundsMax = Vec3::Ones();
@@ -1217,18 +1423,27 @@ void Octree<T>::ensureBricksUploaded(Vec3& boundsMin, Vec3& boundsMax) {
 }
 
 template<typename T>
-void Octree<T>::prepareBrickFrame(const Camera& cam, int& emissiveCount) {
-    TreeUse use(gate_);
+Eigen::AlignedBox3f Octree<T>::prepareBrickFrame(const Camera& cam, int& emissiveCount) {
     Vec3 boundsMin, boundsMax;
     prepareWavefrontScene(boundsMin, boundsMax, emissiveCount);
-    updateBrickRadianceVolume(cam, boundsMin, boundsMax);
+    return Eigen::AlignedBox3f(boundsMin, boundsMax);
+}
+
+template<typename T>
+float Octree<T>::farthest(const Camera& cam, const Eigen::AlignedBox3f& scene) const {
+    return (scene.min() - cam.origin).cwiseAbs().cwiseMax((scene.max() - cam.origin).cwiseAbs()).norm();
+}
+
+template<typename T>
+float Octree<T>::rayLength(const Camera& cam, const Eigen::AlignedBox3f& scene) const {
+    return std::max({maxDistance_, farthest(cam, scene), scene.diagonal().norm()});
 }
 
 template<typename T>
 bool Octree<T>::prepareWavefrontScene(Vec3& boundsMin, Vec3& boundsMax, int& emissiveCount) {
     TIME_FUNCTION;
-    TreeUse use(gate_);
     ensureBricksUploaded(boundsMin, boundsMax);
+    TreeUse use(gate_);
     const bool sceneChanged = brickUploadWasFull_ || !brickChanges_.empty();
 
     // the shaders index these buffers unconditionally, so keep one dummy entry when empty
@@ -1245,6 +1460,9 @@ bool Octree<T>::prepareWavefrontScene(Vec3& boundsMin, Vec3& boundsMax, int& emi
 
 template<typename T>
 void Octree<T>::updateBrickRadianceVolume(const Camera& cam, const Vec3& boundsMin, const Vec3& boundsMax) {
+    TreeUse use(gate_);
+    for (const BrickRegion& reg : brickGpu_.regions)
+        if (std::exchange(vkCtx.brickSlots[size_t(reg.index) * BRICK_LEVELS].isNew, false)) brickChanges_.push_back(reg.view.boxToView(reg.box));
     const float sceneSide = std::max((boundsMax - boundsMin).maxCoeff() * 1.04f, 1e-3f);
     Vec3 volMin;
     float side;

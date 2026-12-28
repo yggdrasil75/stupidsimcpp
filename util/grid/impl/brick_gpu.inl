@@ -5,10 +5,12 @@ struct alignas(16) GPUBrickParams {
     uint32_t lodMaxLevel = 0;
 };
 
-static constexpr uint32_t BRICK_MAT_CHUNK = 1u << 20;
+static constexpr uint32_t BRICK_MAT_CHUNK = 1u << 16;
 static constexpr VkDeviceSize BRICK_AS_ALIGN = 256;
 static constexpr VkDeviceSize BRICK_LOAD_BATCH = 64ull << 20;
 static constexpr uint64_t BRICK_NO_SPACE = UINT64_MAX;
+static constexpr uint32_t BRICK_STREAMED_BITS = (1u << BRICK_STREAMED) - 1u;
+static constexpr uint32_t BRICK_FAR_BITS = ((1u << BRICK_LEVELS) - 1u) & ~BRICK_STREAMED_BITS;
 
 ///@brief Hands out ranges of GPU memory. One bank that grows as far as a buffer may, then more banks
 struct BrickPool {
@@ -74,8 +76,11 @@ struct BrickRange {
 ///@brief What one level of one region holds on the GPU
 struct BrickSlot {
     bool loaded = false;
+    bool isNew = false;
+    uint32_t count = 0;
     BrickRange bricks;
     std::vector<BrickRange> mats;
+    std::unordered_map<uint32_t, BrickRange> changed;
     BrickRange as;
     VkAccelerationStructureKHR blas = VK_NULL_HANDLE;
     VkDeviceAddress address = 0;
@@ -100,12 +105,13 @@ struct BrickLoad {
     enum class Step { BUILD, BUILT, COPY, COPIED };
     std::atomic<Step> step{Step::BUILD};
     uint32_t region = 0;
+    uint32_t wanted = 1u;
     uint64_t version = 0;
     uint64_t bytes = 0;
     BrickWorld world;
     BrickGPUData part;
     std::array<BrickLevel, BRICK_LEVELS> levels;
-    BrickSlot slot;
+    std::array<BrickSlot, BRICK_LEVELS> slots;
     std::vector<BrickCopy> copies;
     GpuBuffer staging;
     GpuBuffer boxes;
@@ -152,11 +158,18 @@ GpuBuffer brickParamBuffer;
 GpuBuffer brickFrameBuffer;
 
 std::vector<BrickSlot> brickSlots;
+std::vector<uint64_t> brickSlotBytes;
 std::vector<BrickRetired> brickRetired;
 std::vector<uint8_t> brickRegionLevel;
 uint64_t brickLoadedBytes = 0;
 uint64_t brickAsBytes = 0;
 uint64_t brickAsBoxes = 0;
+bool knowsMemoryBudget = false;
+uint64_t brickLimit = UINT64_MAX;
+std::vector<size_t> brickSpare;
+double brickFit = 0.9;
+bool brickFitLowered = false;
+uint64_t brickGuessedBytes = 1, brickMadeBytes = 1;
 uint32_t brickRegionsWaiting = 0;
 float brickFullDetailDistance = 0.0f;
 bool brickTlasDirty = true;
@@ -300,17 +313,59 @@ bool addBrickBank(BrickPool& pool, uint64_t units) {
     return true;
 }
 
-///@brief Takes a range from a pool, making the pool larger when nothing has room
+uint64_t brickUnitBytes(const BrickPool& pool) const { return pool.unitBytes[0] + pool.unitBytes[1] + pool.unitBytes[2]; }
+
+uint64_t brickPoolBytes() const {
+    uint64_t bytes = 0;
+    for (const BrickPool* pool : {&brickPool, &brickMatPool, &brickAsPool}) bytes += pool->capacity() * brickUnitBytes(*pool);
+    return bytes;
+}
+
 uint64_t takeBrickRange(BrickPool& pool, uint64_t units) {
-    const uint64_t at = pool.take(units);
+    constexpr double SMALLEST_FIT = 0.4;
+    uint64_t at = pool.take(units);
     if (at != BRICK_NO_SPACE) return at;
     if (pool.grows && units > pool.bankUnits) return BRICK_NO_SPACE;
+    const uint64_t used = brickPoolBytes(), most = (brickLimit - std::min(brickLimit, used)) / brickUnitBytes(pool);
+    while (most < units && !(brickRetired.empty() && brickSpare.empty())) {
+        for (size_t left = brickSpare.size() / 8 + 1; left > 0 && !brickSpare.empty(); --left) {
+            dropBrickSlot(brickSpare.back());
+            brickSpare.pop_back();
+        }
+        finish();
+        for (BrickRetired& r : brickRetired) freeBrickSlot(r.slot);
+        brickRetired.clear();
+        at = pool.take(units);
+        if (at != BRICK_NO_SPACE) return at;
+    }
+    if (most < units) {
+        if (!std::exchange(brickFitLowered, true)) brickFit = std::max(brickFit * 0.95, SMALLEST_FIT);
+        return BRICK_NO_SPACE;
+    }
     if (pool.grows && !pool.banks.empty()) {
-        const uint64_t size = pool.banks.back().size, wanted = size + std::max(units, size / 2);
+        const uint64_t size = pool.banks.back().size, wanted = size + std::max(units, std::min(size / 2, most / 4));
         if (size + units <= pool.bankUnits && growBrickBank(pool, std::min(wanted, pool.bankUnits))) return pool.take(units);
     }
-    if (!addBrickBank(pool, pool.grows ? units : std::max(units, pool.bankUnits))) return BRICK_NO_SPACE;
+    if (!addBrickBank(pool, pool.grows ? units : std::max(units, std::min(pool.bankUnits, most)))) return BRICK_NO_SPACE;
     return pool.take(units);
+}
+
+void trimBrickPools() {
+    for (BrickPool* pool : {&brickAsPool, &brickMatPool, &brickPool})
+        for (size_t b = pool->banks.size(); b-- > 1 && brickPoolBytes() > brickLimit;) {
+            BrickPool::Bank& bank = pool->banks[b];
+            const std::map<uint64_t, uint64_t>::iterator free = pool->freeRanges.find(bank.base);
+            if (free == pool->freeRanges.end() || free->second != bank.size) {
+                if (pool->grows) break;
+                continue;
+            }
+            settleBrickCopies();
+            finish();
+            for (GpuBuffer& buffer : bank.buffers) destroyBuffer(buffer);
+            pool->freeRanges.erase(free);
+            pool->banks.erase(pool->banks.begin() + b);
+            wfDescStale = wfDescStale || pool->grows;
+        }
 }
 
 ///@brief Gives an unused pool room for `units` up front, in as few buffers as possible
@@ -331,6 +386,7 @@ void freeBrickSlot(BrickSlot& slot) {
     if (slot.blas) pfn_vkDestroyAccelerationStructureKHR(device, slot.blas, nullptr);
     if (slot.bricks.units) brickPool.give(slot.bricks.at, slot.bricks.units);
     for (const BrickRange& m : slot.mats) brickMatPool.give(m.at, m.units);
+    for (const std::pair<const uint32_t, BrickRange>& m : slot.changed) brickMatPool.give(m.second.at, m.second.units);
     if (slot.as.units) brickAsPool.give(slot.as.at, slot.as.units);
     slot = BrickSlot{};
 }
@@ -340,6 +396,7 @@ void dropBrickSlot(size_t index) {
     BrickSlot& slot = brickSlots[index];
     if (!slot.loaded) return;
     brickLoadedBytes -= slot.bytes;
+    brickSlotBytes[index] = slot.bytes;
     brickRetired.push_back(BrickRetired{pendingTicket(), std::move(slot)});
     slot = BrickSlot{};
     brickTlasDirty = true;
@@ -366,6 +423,7 @@ void trackBrickRegions(size_t regions) {
     if (brickRegionLevel.size() == regions) return;
     brickRegionLevel.resize(regions, 0u);
     brickSlots.resize(regions * BRICK_LEVELS);
+    brickSlotBytes.resize(regions * BRICK_LEVELS, 0u);
     brickTlasDirty = true;
 }
 
@@ -378,6 +436,7 @@ void ensureBrickBoxes(uint32_t boxes) {
 bool reserveBrickSlot(BrickLevel& data, BrickSlot& slot) {
     const uint32_t count = uint32_t(data.bricks.size());
     slot = BrickSlot{};
+    slot.count = count;
     slot.bricks = BrickRange{takeBrickRange(brickPool, count), count};
     if (slot.bricks.at == BRICK_NO_SPACE) return false;
     const uint64_t chunk = std::min<uint64_t>(BRICK_MAT_CHUNK, brickMatPool.bankUnits);
@@ -420,9 +479,89 @@ void addBrickCopies(const BrickSlot& slot, const BrickLevel& d, std::vector<Bric
 ///@brief Counts a slot whose structure is being built as loaded
 void showBrickSlot(BrickSlot& slot) {
     slot.loaded = true;
+    slot.isNew = true;
     slot.bytes += slot.as.units * BRICK_AS_ALIGN;
     brickLoadedBytes += slot.bytes;
     brickTlasDirty = true;
+}
+
+void measureBrickRegion(BrickRegion& reg, const BrickLevel& level) {
+    if (!reg.measured) {
+        brickGuessedBytes += reg.fullBytes;
+        brickMadeBytes += level.bytes();
+    }
+    reg.measured = true;
+    reg.fullBytes = level.bytes();
+    reg.fullBricks = uint32_t(level.bricks.size());
+}
+
+uint64_t brickLevelBytes(const BrickGPUData& g, uint32_t r, uint32_t level) const {
+    constexpr std::array<double, BRICK_STREAMED> LEVEL_SHARE{1.0, 0.3, 0.1};
+    const size_t index = size_t(r) * BRICK_LEVELS + level;
+    if (brickSlots[index].loaded) return brickSlots[index].bytes;
+    if (brickSlotBytes[index] > 0) return brickSlotBytes[index];
+    const BrickRegion& reg = g.regions[r];
+    const uint64_t bricks = std::max<uint64_t>(reg.members.size(), reg.fullBricks);
+    const double share = reg.measured ? 1.0 : double(brickMadeBytes) / double(brickGuessedBytes);
+    return uint64_t((double(reg.fullBytes) * share + (brickAsBoxes > 0 ? double(bricks) * double(brickAsBytes) / double(brickAsBoxes) : 0.0)) * LEVEL_SHARE[level]);
+}
+
+uint32_t brickLevelAt(const BrickRegion& reg, float distance, float minDistance, float pixelAngle) const {
+    constexpr float STAY = 0.9f;
+    const float voxel = reg.brickSize / float(BRICK_DIM);
+    for (uint32_t level = 0; level < BRICK_STREAMED; ++level) {
+        const float at = brickSlots[size_t(reg.index) * BRICK_LEVELS + level].loaded ? distance * STAY : distance;
+        if ((level > 0 || at > minDistance) && voxel * float(BRICK_SPANS[level + 1]) <= at * pixelAngle) continue;
+        while (level < BRICK_STREAMED && ((reg.blank >> level) & 1u)) ++level;
+        return level;
+    }
+    return BRICK_STREAMED;
+}
+
+size_t loadBrickLevels(BrickGPUData& g, const std::vector<std::pair<size_t, BrickLevel*>>& made, bool& full) {
+    size_t done = 0;
+    std::vector<size_t> batch;
+    std::vector<const BrickLevel*> data;
+    uint32_t boxes = 0;
+    for (const auto& [index, level] : made) {
+        BrickRegion& reg = g.regions[index / BRICK_LEVELS];
+        const uint32_t which = uint32_t(index % BRICK_LEVELS);
+        if (which == BRICK_STREAMED) {
+            reg.hasFar = !level->bricks.empty();
+            reg.farStale = false;
+        }
+        if (which > 0 && which < BRICK_STREAMED) reg.blank = uint8_t((reg.blank & ~(1u << which)) | uint32_t(level->bricks.empty()) << which);
+        if (index % BRICK_LEVELS == 0) measureBrickRegion(reg, *level);
+        dropBrickSlot(index);
+        if (level->bricks.empty()) {
+            ++done;
+            continue;
+        }
+        full = !reserveBrickSlot(*level, brickSlots[index]);
+        if (full) break;
+        batch.push_back(index);
+        data.push_back(level);
+        boxes += uint32_t(level->bricks.size());
+    }
+    if (batch.empty()) return done;
+    ensureBrickBoxes(boxes);
+    std::vector<BrickCopy> copies;
+    size_t brickAt = 0;
+    for (size_t b = 0; b < batch.size(); ++b) {
+        const BrickLevel& d = *data[b];
+        addBrickCopies(brickSlots[batch[b]], d, copies);
+        copies.push_back({brickAabbs, brickAt * sizeof(GPUAabb), d.aabbs.data(), d.aabbs.size() * sizeof(GPUAabb)});
+        brickAt += d.aabbs.size();
+    }
+    uploadBrickRegions(copies);
+    std::vector<BrickSlot*> slots;
+    for (size_t index : batch) slots.push_back(&brickSlots[index]);
+    const size_t built = buildBrickBlases(slots, getBufferDeviceAddress(brickAabbs));
+    for (size_t b = built; b < batch.size(); ++b) freeBrickSlot(brickSlots[batch[b]]);
+    for (size_t b = 0; b < built; ++b) showBrickSlot(*slots[b]);
+    brickTlasDirty = true;
+    full = full || built < batch.size();
+    return done + built;
 }
 
 ///@brief Makes and loads levels of regions: their bricks, palette data and acceleration structures. Takes the place of what they had
@@ -448,55 +587,23 @@ size_t loadBrickSlots(const BrickWorld& world, BrickGPUData& g, const std::vecto
             }
             making.back().wanted |= 1u << (indices[end] % BRICK_LEVELS);
         }
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (size_t m = 0; m < making.size(); ++m) {
+            BrickRegion& reg = g.regions[making[m].region];
+            const bool full = making[m].wanted & 1u;
+            if (full || !reg.inOrder) brickOrderRegion(world, reg, full);
+        }
         #pragma omp parallel for schedule(dynamic, 1) if (making.size() >= size_t(omp_get_max_threads()))
         for (size_t m = 0; m < making.size(); ++m) brickBuildRegion(world, g, making[m].region, making[m].wanted, making[m].levels);
 
-        std::vector<size_t> batch;
-        std::vector<const BrickLevel*> data;
-        uint32_t boxes = 0;
+        std::vector<std::pair<size_t, BrickLevel*>> made;
+        for (size_t i = done, at = 0; i < end; ++i) {
+            while (making[at].region != indices[i] / BRICK_LEVELS) ++at;
+            made.push_back({indices[i], &making[at].levels[indices[i] % BRICK_LEVELS]});
+        }
         bool full = false;
-        size_t at = 0;
-        for (size_t i = done; i < end && !full; ++i) {
-            const size_t index = indices[i];
-            while (making[at].region != index / BRICK_LEVELS) ++at;
-            BrickLevel& level = making[at].levels[index % BRICK_LEVELS];
-            BrickRegion& reg = g.regions[index / BRICK_LEVELS];
-            if (index % BRICK_LEVELS == 1) reg.hasFar = !level.bricks.empty();
-            if (index % BRICK_LEVELS == 0) reg.fullBytes = level.bytes();
-            dropBrickSlot(index);
-            if (level.bricks.empty()) {
-                ++done;
-                continue;
-            }
-            full = !reserveBrickSlot(level, brickSlots[index]);
-            if (full) break;
-            batch.push_back(index);
-            data.push_back(&level);
-            boxes += uint32_t(level.bricks.size());
-        }
-        if (batch.empty()) {
-            if (full) return done;
-            continue;
-        }
-        ensureBrickBoxes(boxes);
-        std::vector<BrickCopy> copies;
-        size_t brickAt = 0;
-        for (size_t b = 0; b < batch.size(); ++b) {
-            const BrickSlot& slot = brickSlots[batch[b]];
-            const BrickLevel& d = *data[b];
-            addBrickCopies(slot, d, copies);
-            copies.push_back({brickAabbs, brickAt * sizeof(GPUAabb), d.aabbs.data(), d.aabbs.size() * sizeof(GPUAabb)});
-            brickAt += d.aabbs.size();
-        }
-        uploadBrickRegions(copies);
-        std::vector<BrickSlot*> slots;
-        for (size_t index : batch) slots.push_back(&brickSlots[index]);
-        const size_t built = buildBrickBlases(slots, getBufferDeviceAddress(brickAabbs));
-        for (size_t b = built; b < batch.size(); ++b) freeBrickSlot(brickSlots[batch[b]]);
-        for (size_t b = 0; b < built; ++b) showBrickSlot(*slots[b]);
-        done += built;
-        brickTlasDirty = true;
-        if (full || built < batch.size()) return done;
+        done += loadBrickLevels(g, made, full);
+        if (full) return done;
         if (done < indices.size()) finish();
     }
     return done;
@@ -517,7 +624,7 @@ void runBrickLoader() {
         }
         const bool building = load->step.load() == BrickLoad::Step::BUILD;
         if (building) {
-            brickBuildRegion(load->world, load->part, 0, 1u, load->levels);
+            brickBuildRegion(load->world, load->part, 0, load->wanted, load->levels);
             load->world = BrickWorld();
             load->part = BrickGPUData();
         } else {
@@ -584,11 +691,13 @@ void queueBrickLoad(BrickLoad& load) {
     brickLoader.wake.notify_one();
 }
 
-void startBrickLoad(const BrickWorld& world, const BrickGPUData& g, uint32_t r) {
+void startBrickLoad(const BrickWorld& world, BrickGPUData& g, uint32_t r, uint32_t wanted = 1u) {
     std::unique_ptr<BrickLoad>& load = brickLoads.emplace_back(std::make_unique<BrickLoad>());
+    if ((wanted & 1u) || !g.regions[r].inOrder) brickOrderRegion(world, g.regions[r], wanted & 1u);
     load->region = r;
+    load->wanted = wanted;
     load->version = g.regions[r].version;
-    load->bytes = g.regions[r].fullBytes;
+    for (uint32_t level = 0; level < BRICK_STREAMED; ++level) load->bytes += ((wanted >> level) & 1u) ? brickLevelBytes(g, r, level) : 0u;
     brickCopyRegion(world, g, g.regions[r], load->world, load->part);
     queueBrickLoad(*load);
 }
@@ -622,7 +731,7 @@ void settleBrickCopies() {
 }
 
 void freeBrickLoad(BrickLoad& load) {
-    freeBrickSlot(load.slot);
+    for (BrickSlot& slot : load.slots) freeBrickSlot(slot);
     brickUsedBuffers.push_back({pendingTicket(), load.staging});
     brickUsedBuffers.push_back({pendingTicket(), load.boxes});
 }
@@ -634,6 +743,53 @@ void dropBrickLoads() {
         freeBrickLoad(*load);
     }
     brickLoads.clear();
+}
+
+bool placeBrickLoad(BrickLoad& load, VkDeviceSize& bytes) {
+    VkDeviceSize boxBytes = 0;
+    for (uint32_t l = 0; l < BRICK_LEVELS; ++l) {
+        BrickLevel& level = load.levels[l];
+        if (level.bricks.empty()) continue;
+        if (!reserveBrickSlot(level, load.slots[l])) return false;
+        boxBytes += level.aabbs.size() * sizeof(GPUAabb);
+        bytes += level.bytes();
+    }
+    if (boxBytes == 0) return true;
+    bytes += boxBytes;
+    const VkBufferUsageFlags use = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    ensureBuffer(load.boxes, boxBytes, use, GpuMemory::Device, true);
+    VkDeviceSize at = 0;
+    for (uint32_t l = 0; l < BRICK_LEVELS; ++l) {
+        const BrickLevel& level = load.levels[l];
+        if (level.bricks.empty()) continue;
+        addBrickCopies(load.slots[l], level, load.copies);
+        load.copies.push_back({load.boxes, at, level.aabbs.data(), level.aabbs.size() * sizeof(GPUAabb)});
+        at += level.aabbs.size() * sizeof(GPUAabb);
+    }
+    return true;
+}
+
+void showBrickLoad(BrickGPUData& g, BrickLoad& load) {
+    BrickRegion& reg = g.regions[load.region];
+    std::vector<BrickSlot*> slots;
+    for (BrickSlot& slot : load.slots)
+        if (slot.count > 0) slots.push_back(&slot);
+    brickCopyWait = std::max(brickCopyWait, load.ticket);
+    if (!slots.empty() && buildBrickBlases(slots, getBufferDeviceAddress(load.boxes)) < slots.size()) return;
+    for (uint32_t l = 0; l < BRICK_LEVELS; ++l) {
+        if (!((load.wanted >> l) & 1u)) continue;
+        if (l > 0 && l < BRICK_STREAMED) reg.blank = uint8_t((reg.blank & ~(1u << l)) | uint32_t(load.levels[l].bricks.empty()) << l);
+        BrickSlot& slot = brickSlots[size_t(load.region) * BRICK_LEVELS + l];
+        dropBrickSlot(size_t(load.region) * BRICK_LEVELS + l);
+        if (load.slots[l].count == 0) continue;
+        slot = std::exchange(load.slots[l], BrickSlot{});
+        showBrickSlot(slot);
+    }
+    if (load.wanted & 1u) measureBrickRegion(reg, load.levels[0]);
+    if (load.wanted & BRICK_FAR_BITS) {
+        reg.hasFar = !load.levels[BRICK_STREAMED].bricks.empty();
+        reg.farStale = reg.version != load.version;
+    }
 }
 
 ///@brief Moves loads on that the loader is done with, and shows the ones that are there
@@ -649,35 +805,27 @@ std::vector<uint32_t> advanceBrickLoads(BrickGPUData& g) {
             ++i;
             continue;
         }
-        BrickRegion& reg = g.regions[load.region];
-        BrickLevel& level = load.levels[0];
-        const bool current = reg.version == load.version;
-        if (!current) outdated.push_back(load.region);
-        if (current && step == BrickLoad::Step::BUILT && !level.bricks.empty() && reserveBrickSlot(level, load.slot)) {
-            reg.fullBytes = level.bytes();
-            const VkDeviceSize boxBytes = level.aabbs.size() * sizeof(GPUAabb);
-            const VkBufferUsageFlags use = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            ensureBuffer(load.boxes, boxBytes, use, GpuMemory::Device, true);
-            addBrickCopies(load.slot, level, load.copies);
-            load.copies.push_back({load.boxes, 0, level.aabbs.data(), boxBytes});
-            if (copyQueue) {
-                ensureBuffer(load.staging, level.bytes() + boxBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, GpuMemory::Host, true);
+        const bool streamed = load.wanted & BRICK_STREAMED_BITS, gone = g.regions[load.region].members.empty();
+        const bool usable = !gone && (!streamed || g.regions[load.region].version == load.version);
+        if (streamed && !usable) outdated.push_back(load.region);
+        if (usable && step == BrickLoad::Step::BUILT) {
+            VkDeviceSize bytes = 0;
+            const bool placed = placeBrickLoad(load, bytes);
+            if (placed && bytes > 0 && copyQueue) {
+                ensureBuffer(load.staging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, GpuMemory::Host, true);
                 load.step.store(BrickLoad::Step::COPY);
                 queueBrickLoad(load);
                 ++i;
                 continue;
             }
-            uploadBrickRegions(load.copies);
-        }
-        if (current && load.slot.bricks.units > 0) {
-            brickCopyWait = std::max(brickCopyWait, load.ticket);
-            if (buildBrickBlases({&load.slot}, getBufferDeviceAddress(load.boxes)) == 1) {
-                const size_t index = size_t(load.region) * BRICK_LEVELS;
-                dropBrickSlot(index);
-                brickSlots[index] = std::exchange(load.slot, BrickSlot{});
-                showBrickSlot(brickSlots[index]);
+            if (placed) {
+                uploadBrickRegions(load.copies);
+                showBrickLoad(g, load);
             }
+        } else if (usable) {
+            showBrickLoad(g, load);
         }
+        if (!streamed && !g.regions[load.region].streams() && !brickSlots[size_t(load.region) * BRICK_LEVELS].loaded) outdated.push_back(load.region);
         freeBrickLoad(load);
         brickLoads.erase(brickLoads.begin() + i);
     }
@@ -688,11 +836,11 @@ std::vector<uint32_t> advanceBrickLoads(BrickGPUData& g) {
 void loadLastingLevels(const BrickWorld& world, BrickGPUData& g, const std::vector<uint32_t>& regions) {
     std::vector<size_t> lasting;
     for (uint32_t r : regions)
-        for (uint32_t level = 1; level < BRICK_LEVELS; ++level) lasting.push_back(size_t(r) * BRICK_LEVELS + level);
+        for (uint32_t level = BRICK_STREAMED; level < BRICK_LEVELS; ++level) lasting.push_back(size_t(r) * BRICK_LEVELS + level);
     size_t loaded = loadBrickSlots(world, g, lasting);
     std::vector<size_t> whole;
     for (uint32_t r : regions)
-        if (!g.regions[r].streams()) whole.push_back(size_t(r) * BRICK_LEVELS);
+        if (!g.regions[r].streams() && !brickSlots[size_t(r) * BRICK_LEVELS].loaded) whole.push_back(size_t(r) * BRICK_LEVELS);
     loaded += loadBrickSlots(world, g, whole);
     if (loaded < lasting.size() + whole.size())
         std::cerr << "GPU memory full: " << lasting.size() + whole.size() - loaded << " brick regions are missing" << std::endl;
@@ -711,6 +859,7 @@ void uploadBricksFull(const BrickWorld& world, BrickGPUData& g, uint64_t budgetB
     brickLoadedBytes = 0;
     brickRegionLevel.clear();
     brickSlots.clear();
+    brickSlotBytes.clear();
     trackBrickRegions(g.regions.size());
     brickTlasDirty = true;
     if (g.regions.empty()) return;
@@ -720,7 +869,9 @@ void uploadBricksFull(const BrickWorld& world, BrickGPUData& g, uint64_t budgetB
         bricks += reg.members.size();
         bytes += reg.fullBytes;
     }
-    const double share = std::min(1.125, double(budgetBytes > 0 ? budgetBytes : automaticBrickBudget()) / double(bytes + 1));
+    constexpr uint64_t AS_BYTES = 128;
+    brickLimit = budgetBytes > 0 ? budgetBytes : automaticBrickBudget();
+    const double share = std::min(1.125, brickFit * double(brickLimit) / double(bytes + bricks * AS_BYTES + 1));
     sizeBrickPool(brickPool, uint64_t(double(bricks) * share) + 1);
     sizeBrickPool(brickMatPool, uint64_t(double((bytes - bricks * BRICK_GPU_BYTES) / sizeof(uint32_t)) * share) + 1);
 
@@ -729,7 +880,7 @@ void uploadBricksFull(const BrickWorld& world, BrickGPUData& g, uint64_t budgetB
     writeBrickParams();
     std::vector<uint32_t> here;
     for (uint32_t r = 0; r < g.regions.size(); ++r)
-        if (g.regions[r].away == 0) here.push_back(r);
+        if (g.regions[r].away.empty()) here.push_back(r);
     loadLastingLevels(world, g, here);
 }
 
@@ -738,20 +889,161 @@ void uploadBrickPalette(const BrickGPUData& g) {
     uploadBrickRegions({{brickPalette, 0, g.palette.data(), g.palette.size() * sizeof(uint32_t)}});
 }
 
-///@brief Loads regions again whose bricks changed, as far as they were loaded
+bool growBrickSlot(BrickSlot& slot, uint32_t count) {
+    const uint64_t units = count + count / 4 + 64, at = takeBrickRange(brickPool, units);
+    if (at == BRICK_NO_SPACE) return false;
+    const BrickPool::Bank& from = brickPool.bankOf(slot.bricks.at);
+    const BrickPool::Bank& to = brickPool.bankOf(at);
+    VkCommandBuffer cmd = rec();
+    passBarrier(cmd);
+    for (int k = 0; k < 2; ++k) {
+        const VkDeviceSize bytes = brickPool.unitBytes[k];
+        const VkBufferCopy all{(slot.bricks.at - from.base) * bytes, (at - to.base) * bytes, slot.count * bytes};
+        vkCmdCopyBuffer(cmd, from.buffers[k].buffer, to.buffers[k].buffer, 1, &all);
+    }
+    BrickSlot old;
+    old.bricks = std::exchange(slot.bricks, BrickRange{at, units});
+    old.as = std::exchange(slot.as, BrickRange{});
+    old.blas = std::exchange(slot.blas, VkAccelerationStructureKHR(VK_NULL_HANDLE));
+    brickRetired.push_back(BrickRetired{pendingTicket(), std::move(old)});
+    return true;
+}
+
+struct BrickEdit {
+    uint32_t region;
+    BrickLevel made;
+    std::vector<uint32_t> places;
+    BrickRange words;
+    std::vector<GPUAabb> boxes;
+};
+
+void makeBrickEdit(const BrickWorld& world, const BrickGPUData& g, BrickEdit& edit) {
+    const BrickRegion& reg = g.regions[edit.region];
+    if (!reg.again.empty()) {
+        std::vector<std::pair<int, uint32_t>> some;
+        for (uint32_t place : reg.again) some.push_back(reg.members[place]);
+        std::array<BrickLevel, BRICK_LEVELS> levels;
+        brickBuildRegion(world, g, edit.region, 1u, levels, &some);
+        edit.made = std::move(levels[0]);
+    }
+    edit.boxes.resize(reg.members.size());
+    const Eigen::Vector3d offset = worldMeters(reg.offset);
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < edit.boxes.size(); ++i) {
+        const BrickObject& obj = world.objects.at(reg.members[i].first);
+        brickOccupiedBoxAt(obj.start - offset, obj.voxelSize, obj.bricks[reg.members[i].second], edit.boxes[i]);
+    }
+}
+
+bool placeBrickEdit(BrickGPUData& g, BrickEdit& edit) {
+    BrickRegion& reg = g.regions[edit.region];
+    BrickSlot& slot = brickSlots[size_t(edit.region) * BRICK_LEVELS];
+    BrickLevel& made = edit.made;
+    const uint32_t count = uint32_t(reg.members.size());
+    const uint64_t words = made.matWords.size(), at = words > 0 ? takeBrickRange(brickMatPool, words) : 0;
+    if (at == BRICK_NO_SPACE) return false;
+    if (count > slot.bricks.units && !growBrickSlot(slot, count)) {
+        if (words > 0) brickMatPool.give(at, words);
+        return false;
+    }
+    edit.words = BrickRange{at, words};
+    BrickSlot old;
+    uint64_t dropped = 0;
+    for (uint32_t place = count; place < slot.count; ++place) reg.again.push_back(place);
+    for (size_t k = 0; k < reg.again.size(); ++k) {
+        const std::unordered_map<uint32_t, BrickRange>::iterator had = slot.changed.find(reg.again[k]);
+        if (had != slot.changed.end()) {
+            old.mats.push_back(had->second);
+            dropped += had->second.units;
+            slot.changed.erase(had);
+        }
+        if (k >= made.bricks.size()) continue;
+        const BrickRange mine{at + made.matAt[k], made.matAt[k + 1] - made.matAt[k]};
+        made.bricks[k].data = uint32_t(mine.at);
+        if (made.infos[k].detailOffset != BRICK_NO_DETAIL) made.infos[k].detailOffset += uint32_t(mine.at);
+        if (mine.units > 0) slot.changed.emplace(reg.again[k], mine);
+    }
+    if (!old.mats.empty()) brickRetired.push_back(BrickRetired{pendingTicket(), std::move(old)});
+    slot.count = count;
+    const uint64_t bytes = slot.bytes + words * sizeof(uint32_t) - dropped * sizeof(uint32_t);
+    brickLoadedBytes += bytes - slot.bytes;
+    slot.bytes = bytes;
+    edit.places = std::exchange(reg.again, {});
+    return true;
+}
+
+void addBrickCopies(const BrickEdit& edit, std::vector<BrickCopy>& copies) const {
+    const BrickLevel& made = edit.made;
+    const BrickRange& bricks = brickSlots[size_t(edit.region) * BRICK_LEVELS].bricks;
+    const BrickPool::Bank& bank = brickPool.bankOf(bricks.at);
+    for (size_t from = 0, to; from < made.bricks.size(); from = to) {
+        for (to = from + 1; to < made.bricks.size() && edit.places[to] == edit.places[to - 1] + 1; ++to) {}
+        const VkDeviceSize place = bricks.at - bank.base + edit.places[from];
+        copies.push_back({bank.buffers[0].buffer, place * sizeof(GPUBrick), &made.bricks[from], (to - from) * sizeof(GPUBrick)});
+        copies.push_back({bank.buffers[1].buffer, place * sizeof(GPUBrickInfo), &made.infos[from], (to - from) * sizeof(GPUBrickInfo)});
+    }
+    if (edit.words.units == 0) return;
+    const BrickPool::Bank& mats = brickMatPool.bankOf(edit.words.at);
+    copies.push_back({mats.buffers[0].buffer, (edit.words.at - mats.base) * sizeof(uint32_t), made.matWords.data(), edit.words.units * sizeof(uint32_t)});
+}
+
+std::vector<uint32_t> editBrickRegions(const BrickWorld& world, BrickGPUData& g, const std::vector<uint32_t>& regions) {
+    std::vector<BrickEdit> edits(regions.size());
+    #pragma omp parallel for schedule(dynamic, 1) if (regions.size() >= size_t(omp_get_max_threads()))
+    for (size_t e = 0; e < edits.size(); ++e) {
+        edits[e].region = regions[e];
+        makeBrickEdit(world, g, edits[e]);
+    }
+    std::vector<uint32_t> left;
+    std::vector<const BrickEdit*> placed;
+    std::vector<BrickSlot*> slots;
+    std::vector<BrickCopy> copies;
+    uint32_t boxes = 0;
+    for (BrickEdit& edit : edits) {
+        if (!placeBrickEdit(g, edit)) {
+            left.push_back(edit.region);
+            continue;
+        }
+        placed.push_back(&edit);
+        slots.push_back(&brickSlots[size_t(edit.region) * BRICK_LEVELS]);
+        boxes += uint32_t(edit.boxes.size());
+    }
+    if (placed.empty()) return left;
+    ensureBrickBoxes(boxes);
+    VkDeviceSize at = 0;
+    for (const BrickEdit* edit : placed) {
+        addBrickCopies(*edit, copies);
+        copies.push_back({brickAabbs, at, edit->boxes.data(), edit->boxes.size() * sizeof(GPUAabb)});
+        at += edit->boxes.size() * sizeof(GPUAabb);
+    }
+    uploadBrickRegions(copies);
+    for (size_t k = buildBrickBlases(slots, getBufferDeviceAddress(brickAabbs)); k < slots.size(); ++k) left.push_back(placed[k]->region);
+    brickTlasDirty = true;
+    return left;
+}
+
 void uploadBricksDirty(const BrickWorld& world, BrickGPUData& g, const std::vector<uint32_t>& regions) {
     trackBrickRegions(g.regions.size());
+    std::vector<uint32_t> edited;
     std::vector<size_t> again;
     for (uint32_t r : regions) {
+        BrickRegion& reg = g.regions[r];
         const size_t slot = size_t(r) * BRICK_LEVELS;
-        if (brickSlots[slot].loaded || !g.regions[r].streams()) again.push_back(slot);
-        for (uint32_t level = 1; level < BRICK_LEVELS; ++level) again.push_back(slot + level);
+        reg.farStale = !reg.members.empty();
+        reg.quietFor = 0;
+        reg.blank = 0;
+        for (uint32_t level = 1; level < BRICK_STREAMED; ++level) dropBrickSlot(slot + level);
+        if (reg.members.empty()) {
+            reg.hasFar = false;
+            for (uint32_t level = 0; level < BRICK_LEVELS; ++level) dropBrickSlot(slot + level);
+        } else if (brickSlots[slot].loaded && reg.inOrder && reg.again.size() < reg.members.size() / 4) {
+            edited.push_back(r);
+        } else if (brickSlots[slot].loaded || !reg.streams()) {
+            again.push_back(slot);
+        }
     }
-    if (loadBrickSlots(world, g, again) < again.size()) return loadLastingLevels(world, g, regions);
-    std::vector<size_t> whole;
-    for (uint32_t r : regions)
-        if (!g.regions[r].streams() && !brickSlots[size_t(r) * BRICK_LEVELS].loaded && !g.regions[r].members.empty()) whole.push_back(size_t(r) * BRICK_LEVELS);
-    loadBrickSlots(world, g, whole);
+    for (uint32_t r : editBrickRegions(world, g, edited)) again.push_back(size_t(r) * BRICK_LEVELS);
+    if (loadBrickSlots(world, g, again) < again.size()) loadLastingLevels(world, g, regions);
 }
 
 void createBrickAccelerationStructure(VkAccelerationStructureTypeKHR type, VkDeviceSize size,
@@ -800,7 +1092,7 @@ size_t buildBrickBlases(const std::vector<BrickSlot*>& slots, VkDeviceAddress bo
         builds[k].mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         builds[k].geometryCount = 1;
         builds[k].pGeometries = &geoms[k];
-        ranges[k].primitiveCount = count;
+        ranges[k].primitiveCount = slot.count;
         rangePtrs[k] = &ranges[k];
         VkAccelerationStructureBuildSizesInfoKHR size{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         pfn_vkGetAccelerationStructureBuildSizesKHR(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &builds[k], &count, &size);
@@ -825,7 +1117,7 @@ size_t buildBrickBlases(const std::vector<BrickSlot*>& slots, VkDeviceAddress bo
         builds[k].dstAccelerationStructure = slot.blas;
         scratchAt[k] = scratch;
         scratch += (size.buildScratchSize + 255) & ~VkDeviceSize(255);
-        boxAt += count;
+        boxAt += slot.count;
     }
     if (built == 0) return 0;
     ensureBrickBuffer(brickScratch, scratch + 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
@@ -930,7 +1222,26 @@ uint64_t gpuMemoryBytes() const {
     return largest;
 }
 
-uint64_t automaticBrickBudget() const { return gpuMemoryBytes() / 4 * 3; }
+uint64_t automaticBrickBudget() const {
+    const uint64_t all = gpuMemoryBytes(), share = all / 4 * 3, spare = all / 16;
+    if (!knowsMemoryBudget) return share;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+    vkGetPhysicalDeviceMemoryProperties2(primaryDevice, &memory);
+    for (uint32_t i = 0; i < memory.memoryProperties.memoryHeapCount; ++i) {
+        const VkMemoryHeap& heap = memory.memoryProperties.memoryHeaps[i];
+        if (!(heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || heap.size != all) continue;
+        const uint64_t mine = brickPoolBytes(), others = budget.heapUsage[i] - std::min<uint64_t>(budget.heapUsage[i], mine) + spare;
+        return std::min(share, budget.heapBudget[i] - std::min<uint64_t>(budget.heapBudget[i], others));
+    }
+    return share;
+}
+
+bool brickCanWait(const BrickRegion& reg, float distance) const {
+    const uint32_t shown = brickRegionLevel[reg.index];
+    if (!brickSlots[size_t(reg.index) * BRICK_LEVELS + shown].loaded) return false;
+    return shown < reg.wants || reg.brickSize / float(BRICK_DIM) * float(BRICK_SPANS[shown]) <= 2.0f * distance * brickParams.lodPixelAngle;
+}
 
 ///@brief Chooses each region's level of detail, loads what that needs and unloads what is in the way
 ///@param minDistance Regions nearer than this draw in full while memory lasts
@@ -939,110 +1250,154 @@ uint64_t automaticBrickBudget() const { return gpuMemoryBytes() / 4 * 3; }
 ///@param ahead Where the camera will be soon: what is needed there loads next
 void selectBrickRegions(const BrickWorld& world, BrickGPUData& g, const Vec3& camPos, const Vec3& ahead, float minDistance, uint64_t budgetBytes, uint64_t loadBytes) {
     if (g.regions.empty()) return;
+    struct Need {
+        float distance;
+        uint32_t region;
+        uint32_t level;
+
+        bool operator<(const Need& o) const { return distance < o.distance; }
+    };
     freeRetiredBricks();
     std::vector<uint32_t> hurry = advanceBrickLoads(g);
     const float pixelAngle = brickParams.lodPixelAngle;
     const bool enabled = brickParams.lodMaxLevel > 0 && pixelAngle > 0.0f;
-    const uint64_t budget = budgetBytes > 0 ? budgetBytes : automaticBrickBudget();
-    const uint64_t asPerBrick = brickAsBoxes > 0 ? brickAsBytes / brickAsBoxes : 0;
+    brickLimit = budgetBytes > 0 ? budgetBytes : automaticBrickBudget();
+    trimBrickPools();
+    brickFitLowered = false;
+    const uint64_t budget = uint64_t(double(brickLimit) * brickFit), budgetForNew = budget - budget / 32;
+    const float fullTo = budgetBytes > 0 || !enabled ? std::numeric_limits<float>::infinity() : minDistance;
 
     std::vector<float> dist(brickRegionLevel.size());
-    std::vector<uint8_t> wanted(brickRegionLevel.size(), 0u);
-    std::vector<std::pair<float, uint32_t>> order, later;
+    std::vector<uint8_t> wanted(brickRegionLevel.size(), uint8_t(BRICK_STREAMED)), soon(brickRegionLevel.size(), uint8_t(BRICK_STREAMED));
+    std::vector<Need> needs, later, missing, early;
     uint64_t planned = 0;
-    for (size_t r = 0; r < brickRegionLevel.size(); ++r) {
+    for (uint32_t r = 0; r < brickRegionLevel.size(); ++r) {
         BrickRegion& reg = g.regions[r];
         reg.waiting = false;
         dist[r] = reg.box.exteriorDistance(reg.view.toLocal(camPos));
-        for (uint32_t level = reg.streams() ? 1 : 0; level < BRICK_LEVELS; ++level) planned += brickSlots[r * BRICK_LEVELS + level].bytes;
-        if (!reg.streams()) continue;
-        const float next = reg.box.exteriorDistance(reg.view.toLocal(ahead));
-        const bool finer = budgetBytes > 0 || !enabled || dist[r] <= minDistance || reg.brickSize >= dist[r] * pixelAngle;
-        if (finer) order.push_back({dist[r], uint32_t(r)});
-        else if (next <= minDistance || reg.brickSize >= next * pixelAngle) later.push_back({next, uint32_t(r)});
-    }
-    std::sort(order.begin(), order.end());
-    std::sort(later.begin(), later.end());
-    brickFullDetailDistance = budgetBytes > 0 ? std::numeric_limits<float>::infinity() : minDistance;
-    std::vector<uint32_t> missing, early;
-    for (const std::pair<float, uint32_t>& o : order) {
-        const uint32_t r = o.second;
-        const BrickSlot& slot = brickSlots[size_t(r) * BRICK_LEVELS];
-        planned += slot.loaded ? slot.bytes : g.regions[r].fullBytes + g.regions[r].members.size() * asPerBrick;
-        if (planned > budget) {
-            brickFullDetailDistance = std::min(brickFullDetailDistance, dist[r]);
-            break;
+        for (uint32_t level = BRICK_STREAMED; level < BRICK_LEVELS; ++level) planned += brickSlots[size_t(r) * BRICK_LEVELS + level].bytes;
+        if (!reg.streams()) {
+            wanted[r] = 0u;
+            planned += brickSlots[size_t(r) * BRICK_LEVELS].bytes;
+            continue;
         }
-        wanted[r] = 1u;
-        g.regions[r].waiting = !slot.loaded;
-        if (!slot.loaded && g.regions[r].away == 0) missing.push_back(r);
+        const float next = reg.box.exteriorDistance(reg.view.toLocal(ahead));
+        const uint32_t level = brickLevelAt(reg, dist[r], fullTo, pixelAngle), then = brickLevelAt(reg, next, fullTo, pixelAngle);
+        if (level < BRICK_STREAMED) needs.push_back({dist[r], r, level});
+        if (then < level) later.push_back({next, r, then});
     }
-    for (const std::pair<float, uint32_t>& o : later) {
-        const BrickSlot& slot = brickSlots[size_t(o.second) * BRICK_LEVELS];
-        planned += slot.loaded ? slot.bytes : g.regions[o.second].fullBytes + g.regions[o.second].members.size() * asPerBrick;
-        if (planned > budget) break;
-        wanted[o.second] = 2u;
-        if (!slot.loaded && g.regions[o.second].away == 0) early.push_back(o.second);
+    std::sort(needs.begin(), needs.end());
+    std::sort(later.begin(), later.end());
+    brickFullDetailDistance = fullTo;
+    uint32_t finest = 0;
+    for (const Need& n : needs) {
+        BrickRegion& reg = g.regions[n.region];
+        uint32_t level = brickSlots[size_t(n.region) * BRICK_LEVELS + n.level].loaded ? n.level : std::max(n.level, finest);
+        uint64_t bytes = 0;
+        for (; level < BRICK_STREAMED; ++level) {
+            bytes = brickLevelBytes(g, n.region, level);
+            const bool loaded = brickSlots[size_t(n.region) * BRICK_LEVELS + level].loaded;
+            if (!((reg.blank >> level) & 1u) && planned + bytes <= (loaded ? budget : budgetForNew)) break;
+        }
+        if (level > n.level) {
+            finest = std::max(finest, level);
+            if (n.level == 0) brickFullDetailDistance = std::min(brickFullDetailDistance, n.distance);
+        }
+        if (level == BRICK_STREAMED) continue;
+        planned += bytes;
+        wanted[n.region] = uint8_t(level);
+        reg.wants = uint8_t(level);
+        reg.waiting = !brickSlots[size_t(n.region) * BRICK_LEVELS + level].loaded;
+        if (reg.waiting && reg.away.empty()) missing.push_back({n.distance, n.region, level});
+    }
+    for (const Need& n : later) {
+        if (n.level >= wanted[n.region]) continue;
+        planned += brickLevelBytes(g, n.region, n.level);
+        if (planned > budgetForNew) break;
+        soon[n.region] = uint8_t(n.level);
+        if (!brickSlots[size_t(n.region) * BRICK_LEVELS + n.level].loaded && g.regions[n.region].away.empty()) early.push_back(n);
     }
 
     if (loadBytes == 0) {
-        for (uint32_t r : missing)
-            while (isBrickLoading(r)) {
+        std::vector<Need> now;
+        for (const Need& n : missing) (brickCanWait(g.regions[n.region], n.distance) ? early : now).push_back(n);
+        missing.swap(now);
+        for (const Need& n : missing)
+            while (isBrickLoading(n.region)) {
                 for (std::unique_ptr<BrickLoad>& load : brickLoads) waitForBrickLoad(*load);
                 settleBrickCopies();
                 advanceBrickLoads(g);
             }
         hurry.clear();
-        for (uint32_t r : missing)
-            if (!brickSlots[size_t(r) * BRICK_LEVELS].loaded) hurry.push_back(r);
+        for (const Need& n : missing) hurry.push_back(n.region);
     }
+    constexpr uint32_t QUIET = 120;
+    std::vector<uint32_t> outdated;
+    for (uint32_t r = 0; r < brickRegionLevel.size(); ++r) {
+        BrickRegion& reg = g.regions[r];
+        reg.quietFor += reg.farStale;
+        const bool shown = reg.streams() ? !(wanted[r] < BRICK_STREAMED && brickSlots[size_t(r) * BRICK_LEVELS + wanted[r]].loaded) : enabled && dist[r] > minDistance;
+        if (reg.farStale && (shown || (loadBytes > 0 && reg.quietFor > QUIET)) && reg.away.empty() && !reg.members.empty()) outdated.push_back(r);
+    }
+    if (loadBytes == 0) loadLastingLevels(world, g, outdated);
     std::vector<size_t> load;
-    std::vector<uint32_t> start;
+    std::vector<Need> start;
     uint64_t loading = 0;
     for (uint32_t r : hurry) {
-        if (!wanted[r] || brickSlots[size_t(r) * BRICK_LEVELS].loaded || g.regions[r].away > 0) continue;
-        loading += g.regions[r].fullBytes + g.regions[r].members.size() * asPerBrick;
-        load.push_back(size_t(r) * BRICK_LEVELS);
+        const size_t index = size_t(r) * BRICK_LEVELS + wanted[r];
+        if (wanted[r] == BRICK_STREAMED || brickSlots[index].loaded || !g.regions[r].away.empty()) continue;
+        loading += brickLevelBytes(g, r, wanted[r]);
+        load.push_back(index);
     }
     uint64_t sent = 0;
     if (loadBytes > 0) early.insert(early.begin(), missing.begin(), missing.end());
-    for (uint32_t r : early) {
+    for (const Need& n : early) {
         if (brickLoads.size() + start.size() >= BRICK_LOADS || start.size() >= BRICK_LOAD_STARTS) break;
-        if (isBrickLoading(r) || std::find(load.begin(), load.end(), size_t(r) * BRICK_LEVELS) != load.end()) continue;
-        const uint64_t bytes = g.regions[r].fullBytes + g.regions[r].members.size() * asPerBrick;
+        if (isBrickLoading(n.region) || std::find(load.begin(), load.end(), size_t(n.region) * BRICK_LEVELS + wanted[n.region]) != load.end()) continue;
+        const uint64_t bytes = brickLevelBytes(g, n.region, n.level);
         if (loadBytes > 0 && sent > 0 && sent + bytes > loadBytes) break;
         sent += bytes;
-        start.push_back(r);
+        start.push_back(n);
     }
     for (const std::unique_ptr<BrickLoad>& l : brickLoads) loading += l->bytes;
-    if (brickLoadedBytes + loading + sent > budget) {
-        std::vector<std::pair<float, uint32_t>> spare;
+    if (loadBytes == 0)
+        for (const Need& n : needs)
+            if (g.regions[n.region].waiting && !g.regions[n.region].away.empty()) loading += brickLevelBytes(g, n.region, wanted[n.region]);
+    brickSpare.clear();
+    if (loading + sent > 0) {
+        std::vector<Need> spare;
         for (uint32_t r = 0; r < brickRegionLevel.size(); ++r)
-            if (!wanted[r] && brickSlots[size_t(r) * BRICK_LEVELS].loaded && g.regions[r].streams()) spare.push_back({dist[r], r});
+            for (uint32_t level = 0; level < BRICK_STREAMED && g.regions[r].streams(); ++level)
+                if (level != wanted[r] && level != soon[r] && !(g.regions[r].waiting && level == brickRegionLevel[r]) && brickSlots[size_t(r) * BRICK_LEVELS + level].loaded) spare.push_back({dist[r], r, level});
         std::sort(spare.begin(), spare.end());
-        while (brickLoadedBytes + loading + sent > budget && !spare.empty()) {
-            dropBrickSlot(size_t(spare.back().second) * BRICK_LEVELS);
-            spare.pop_back();
-        }
+        for (const Need& n : spare) brickSpare.push_back(size_t(n.region) * BRICK_LEVELS + n.level);
     }
+    if (brickLoadedBytes + loading + sent > budget)
+        while (brickLoadedBytes + loading + sent > budget - budget / 8 && !brickSpare.empty()) {
+            dropBrickSlot(brickSpare.back());
+            brickSpare.pop_back();
+        }
     loadBrickSlots(world, g, load);
-    for (uint32_t r : start) startBrickLoad(world, g, r);
+    for (const Need& n : start) startBrickLoad(world, g, n.region, 1u << n.level);
+    for (uint32_t r : outdated)
+        if (loadBytes > 0 && brickLoads.size() < BRICK_LOADS && !isBrickLoading(r)) startBrickLoad(world, g, r, BRICK_FAR_BITS);
     brickRegionsWaiting = 0;
-    for (uint32_t r : missing) brickRegionsWaiting += !brickSlots[size_t(r) * BRICK_LEVELS].loaded;
+    for (const Need& n : missing) brickRegionsWaiting += !brickSlots[size_t(n.region) * BRICK_LEVELS + n.level].loaded;
 
     for (size_t r = 0; r < brickRegionLevel.size(); ++r) {
         const BrickRegion& reg = g.regions[r];
-        uint8_t level = 0;
-        if (reg.streams() && !(wanted[r] == 1u && brickSlots[r * BRICK_LEVELS].loaded)) {
-            level = 1;
-            float cell = reg.brickSize * float(BRICK_DIM);
-            while (level < BRICK_FAR_LEVELS && brickSlots[r * BRICK_LEVELS + level + 1].loaded && cell < dist[r] * pixelAngle) {
-                ++level;
-                cell *= float(BRICK_DIM);
-            }
+        const BrickSlot* const slots = &brickSlots[r * BRICK_LEVELS];
+        uint32_t level = wanted[r];
+        if (reg.streams() && level < BRICK_STREAMED) {
+            uint32_t other = level;
+            while (other > 0 && !slots[other].loaded) --other;
+            if (!slots[other].loaded)
+                for (other = level; other < BRICK_STREAMED && !slots[other].loaded;) ++other;
+            level = other;
         }
+        if (level == BRICK_STREAMED && slots[level + 1].loaded && reg.brickSize * float(BRICK_DIM) < dist[r] * pixelAngle) ++level;
         if (brickRegionLevel[r] != level) {
-            brickRegionLevel[r] = level;
+            brickRegionLevel[r] = uint8_t(level);
             brickTlasDirty = true;
         }
     }
@@ -1052,7 +1407,7 @@ void selectBrickRegions(const BrickWorld& world, BrickGPUData& g, const Vec3& ca
 void writeFastDescriptors() {
     writeSet(fastLayout, frameSet(fastLayout), {
         {0, nodeBuffer}, {1, fastPointBuffer}, {2, outBuffer}, {3, uboBuffer}, {4, skyboxBuffer}, {5, lightBuffer},
-        {6, &brickTlas}, {7, adaptiveBuffer},
+        {6, &brickTlas}, {7, adaptiveBuffer}, {8, farViewBuffer},
         {9, VkDescriptorImageInfo{vctSampler, vctSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
         {10, vctParamBuf}, {14, brickPalette}, {19, brickFrameBuffer},
         {15, brickParamBuffer}, {16, guideBuffer},

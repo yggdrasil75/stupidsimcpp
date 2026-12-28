@@ -30,7 +30,7 @@ struct TerrainData {
     
     TerrainData() = default;
     
-    void serialize(std::ofstream& out) const {
+    void serialize(std::ostream& out) const {
         out.write(reinterpret_cast<const char*>(&elevation), sizeof(elevation));
         out.write(reinterpret_cast<const char*>(&water), sizeof(water));
         out.write(reinterpret_cast<const char*>(&clay), sizeof(clay));
@@ -48,7 +48,7 @@ struct TerrainData {
         out.write(reinterpret_cast<const char*>(&metamorphic), sizeof(metamorphic));
     }
     
-    static std::shared_ptr<TerrainData> deserialize(std::ifstream& in) {
+    static std::shared_ptr<TerrainData> deserialize(std::istream& in) {
         auto t = std::make_shared<TerrainData>();
         in.read(reinterpret_cast<char*>(&t->elevation), sizeof(elevation));
         in.read(reinterpret_cast<char*>(&t->water), sizeof(water));

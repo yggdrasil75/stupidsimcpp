@@ -285,13 +285,14 @@ static void finishVideo(Grid::FrameWriter& writer, int video, const std::string&
 int main() {
     std::cout << "Building nature test v2 (outdoor world)..." << std::endl;
     Octree octree(Vec3::Constant(-cfg::worldHalf), Vec3::Constant(cfg::worldHalf), "output/materialv3scene", 32);
+    octree.setMemoryLimit(32768);
     setupWorldPhysics(octree);
     buildWorld(octree);
 
-    octree.setLODMinDistance(1024);
+    octree.setLODMinDistance(256);
     octree.setLODFalloff(0.01f);
     octree.setMaxDistance(4096);
-    octree.setMemoryLimit(32768);
+    octree.setDistanceFog(200.0f, 4500.0f);
     octree.printStats();
 
     const std::vector<LightingPass> passes = lightingPasses();
@@ -356,12 +357,16 @@ int main() {
     //     finishSection(writer);
     // }
 
+    std::vector<View> stills = views;
+    const std::vector<Sight> lands = sights();
+    for (const Sight& l : lands) stills.push_back({l.name, l.from, l.to, 60.0f});
+
     startSection("Fast Section");
     {
         ScopedFunctionTimer timer("Fast Section");
         Grid::InFlightFrame inflight;
         std::string pending;
-        for (const View& v : views) {
+        for (const View& v : stills) {
             Grid::InFlightFrame next = octree.beginFastRenderFrameVulkan(makeCamera(v), cfg::height, cfg::width, frame::colormap::RGB);
             if (!pending.empty()) writer.enqueue(octree.endFastRenderFrameVulkan(inflight), pending);
             inflight = next;
@@ -376,7 +381,7 @@ int main() {
         ScopedFunctionTimer timer("Reference Section");
         Grid::InFlightFrame inflight;
         std::string pending;
-        for (const View& v : views) {
+        for (const View& v : stills) {
             std::cout << "  " << v.name << std::endl;
             Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(makeCamera(v), cfg::height, cfg::width, 1.0f,
                 frame::colormap::RGB, cfg::refSamples, cfg::bounces, true, true, cfg::refSamples);
@@ -393,7 +398,7 @@ int main() {
         ScopedFunctionTimer timer("Superblend Section");
         Grid::InFlightFrame inflight;
         std::string pending;
-        for (const View& v : views) {
+        for (const View& v : stills) {
             std::cout << "  " << v.name << std::endl;
             Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(makeCamera(v), cfg::height, cfg::width,
                 cfg::superScale, frame::colormap::RGB, cfg::superSamples, cfg::bounces, true, true);
@@ -428,6 +433,29 @@ int main() {
         }
         writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);
         finishVideo(writer, video, "day.avi");
+    }
+    finishSection(writer);
+
+    startSection("Lands Video");
+    {
+        ScopedFunctionTimer timer("Lands Video");
+        constexpr float SECONDS = 6.0f, TURN = 0.5f;
+        const int each = int(cfg::fps * SECONDS), total = each * int(lands.size());
+        const int video = writer.openVideo(out + "lands.avi", videoW, videoH, cfg::fps);
+        Grid::InFlightFrame inflight;
+        bool havePending = false;
+        for (int i = 0; i < total; ++i) {
+            const Sight& l = lands[i / each];
+            const Vec3 along = Eigen::AngleAxisf(TURN * (float(i % each) / each - 0.5f), Vec3::UnitZ()) * (l.to - l.from);
+            Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(makeCamera(l.from, l.from + along, 60.0f), videoH, videoW,
+                cfg::superScale, frame::colormap::RGB, cfg::superSamples, cfg::bounces, true, true);
+            if (havePending) writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);
+            inflight = next;
+            havePending = true;
+            printProgress("lands", i + 1, total);
+        }
+        writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);
+        finishVideo(writer, video, "lands.avi");
     }
     finishSection(writer);
 
@@ -483,7 +511,7 @@ int main() {
             Grid::InFlightFrame inflight;
             bool havePending = false;
             std::string pending;   // where the frame in flight goes; empty while it is settling
-            for (const View& v : views) {
+            for (const View& v : stills) {
                 std::cout << "  " << passes[p].name << " " << v.name << std::endl;
                 for (int i = 0; i < cfg::settleFrames; ++i) {
                     Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(makeCamera(v), cfg::height, cfg::width,
