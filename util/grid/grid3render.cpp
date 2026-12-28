@@ -806,7 +806,6 @@ bool Octree<T>::finishPalette(BrickGPUData& g) {
     return changed;
 }
 
-///@brief Copies what GPU regions near each other are made from, except what is packed
 template<typename T>
 AwayBricks Octree<T>::gatherAway(std::span<const AwayRegion> group) const {
     constexpr double REACH = 12.0;
@@ -841,7 +840,6 @@ AwayBricks Octree<T>::gatherAway(std::span<const AwayRegion> group) const {
     return from;
 }
 
-///@brief Makes the levels that GPU regions want. Uses nothing that changes meanwhile, so it can run beside a frame
 template<typename T>
 void Octree<T>::makeAway(AwayBricks& from, std::span<AwayRegion> group) const {
     std::array<uint8_t, 256> same;
@@ -885,7 +883,6 @@ void Octree<T>::runAwayLoad(AwayLoad* load) const {
     load->from = AwayBricks();
 }
 
-///@brief Starts making regions beside the frames, as many as there are threads for
 template<typename T>
 void Octree<T>::startAwayLoads(const std::vector<uint32_t>& regions) {
     const size_t most = std::max(1, omp_get_num_procs() / 4);
@@ -904,7 +901,6 @@ void Octree<T>::startAwayLoads(const std::vector<uint32_t>& regions) {
     }
 }
 
-///@brief Puts regions on the GPU that were made meanwhile, some per frame
 template<typename T>
 void Octree<T>::showAwayLoads() {
     constexpr uint64_t PER_FRAME = 64ull << 20;
@@ -928,8 +924,6 @@ void Octree<T>::showAwayLoads() {
     }
 }
 
-///@brief Loads GPU regions from the packed ones, which stay packed
-///@return Whether there was room for all
 template<typename T>
 bool Octree<T>::loadAway(const std::vector<uint32_t>& regions, bool streamed) {
     constexpr size_t UPLOAD = 32, TOGETHER = 2048;
