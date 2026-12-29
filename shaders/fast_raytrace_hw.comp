@@ -7,12 +7,18 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #include "fast_common.glsl"
 #include "far_view.glsl"
 
+const float HAZE_LIT = 0.35;
+
 layout(binding = 9)  uniform sampler3D voxelTex;
 layout(binding = 10) uniform VoxelParams {
-    vec3 volMin;     float voxelSize;
-    vec3 volExtent;  float invVoxelSize;
-    ivec3 gridRes;   int   maxMip;
-    vec3 lightDir;   float vctEnabled;
+    vec3 volMin;
+    float voxelSize;
+    vec3 volExtent;
+    float invVoxelSize;
+    ivec3 gridRes;
+    int   maxMip;
+    vec3 lightDir;
+    float vctEnabled;
 } vp;
 
 
@@ -81,28 +87,18 @@ void main() {
     
     vec3 accum = vec3(0.0);
     vec3 trans = vec3(1.0);
-    int prevOid = 0;
-    bool hasPrev = false;
-    float prevExit = 0.0;
 
     LayerWalk w;
     startLayers(w);
-    while (max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w)) {
+    while (max(max(trans.r, trans.g), trans.b) >= 0.01) {
+        bool more = nextLayer(ray, w);
+        accum += trans * w.haze * HAZE_LIT;
+        trans *= w.through;
+        if (!more) break;
         HitData hit = w.hit;
-        GPURenderData hitData = hit.pt;
-        
         vec3 hitPos = ray.origin + ray.dir * hit.t;
         vec4 albedo = surfaceColor(hit, hitPos);
-        float alpha = albedo.a;
         GPUMaterial mat = hit.look.mat;
-
-        bool isInternalVoxel = (hasPrev && hitData.objectId == prevOid
-                                && touching(prevExit, hit.t, hitPos, hitData.size));
-        if (isInternalVoxel && mat.chromaticity == 0u) {
-            trans *= throughHit(ray, hit);
-            prevExit = hit.tExit;
-            continue;
-        }
 
         vec3 surfaceColor;
         bool isEmitter = (mat.chromaticity != 0u);
@@ -111,10 +107,9 @@ void main() {
             surfaceColor = max(emitCol, albedo.rgb * emitCol);
         } else {
             vec3 lightDir = normalize(-cam.dir);
-            float diffuse = 0.0;
-            if (!isInternalVoxel) diffuse = max(0.0, dot(hit.normal, lightDir));
+            float diffuse = max(0.0, dot(hit.normal, lightDir));
 
-            if (vp.vctEnabled > 0.5 && !isInternalVoxel) {
+            if (vp.vctEnabled > 0.5) {
                 // Cone-traced indirect diffuse + AO from the radiance volume.
                 float ao;
                 float coneMax = length(vp.volExtent) * 0.5;
@@ -129,28 +124,16 @@ void main() {
         
         if (!isEmitter) surfaceColor = addFog(surfaceColor, rayDir, fogAmount(hit.t, vec3(cam.lodMinDist, cam.invFogRange, 1.0 - cam.minVisibility)));
 
-        float coverage;
-        if (isEmitter) {
-            coverage = 1.0;
-        } else {
-            vec3 vdir = ray.dir;
-            float cosT = clamp(dot(-vdir, hit.normal), 0.0, 1.0);
-            float fres = 0.04 + 0.96 * pow(1.0 - cosT, 5.0);
-            coverage = clamp(mix(alpha, 1.0, fres) + 0.10 * (1.0 - alpha), 0.0, 1.0);
-        }
-        
+        float coverage = isEmitter ? 1.0 : layerCoverage(w, albedo.a, ray.dir);
         accum += trans * surfaceColor * coverage;
-        trans *= (1.0 - coverage) * throughHit(ray, hit);
-        prevOid = hitData.objectId;
-        hasPrev = true;
-        prevExit = hit.tExit;
+        trans *= 1.0 - coverage;
 
-        if (w.index == 0) {
+        if (objIdOut < 0.0) {
             depthOut = hit.t;
-            objIdOut = float(hitData.objectId);
+            objIdOut = float(hit.pt.objectId);
         }
     }
-    
+
     vec3 finalRGB = accum + trans * (sampleSkybox(rayDir) + starlight(rayDir, pixelAngle()));
     
     finalRGB = clamp(finalRGB, 0.0, cam.skyEast.w);

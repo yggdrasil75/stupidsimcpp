@@ -34,6 +34,7 @@ mat3 probeRotation(uint seed) {
                       0.0,    0.0, 1.0);
     return -H * R;
 }
+
 vec3 probeRayDir(int i, int count, mat3 rot) {
     float phi = 2.399963229728653 * float(i);
     float z = 1.0 - (2.0 * float(i) + 1.0) / float(count);
@@ -73,6 +74,28 @@ void main() {
 
         vec3 radiance = vec3(0.0);
         float dist = cam.maxDist;
+        vec3 murk = vec3(1.0), own = vec3(0.0);
+        if (hitResult == 1 && t <= 0.0) {
+            VoxelLook around = lookOf(hitId);
+            if (seesThrough(around.pal)) {
+                MediumEnd stretch = mediumTrace(probePos, dir, 0.0, cam.maxDist, int(BRICK_INFO(hitId.brick).objectId));
+                if (stretch.what != MEDIUM_ABSENT) {
+                    murk = stretch.what == MEDIUM_DARK ? vec3(0.0) : exp(-stretch.absorb - stretch.scatter);
+                    own = mediumLight(probePos, dir, stretch, mediumOf(around), rng);
+                    t = stretch.t;
+                    hitId = brickVoxelId(stretch.hit.brick, stretch.hit.cell, stretch.hit.level);
+                    if (stretch.what == MEDIUM_LEFT) {
+                        BrickHit beyond;
+                        vec3 at = probePos + dir * t;
+                        hitResult = int(brickTraceAfter(probePos, dir, t, cam.maxDist, TOUCHING * smallStep(at, brickBox(hitId).size), beyond));
+                        if (hitResult == 1) {
+                            hitId = brickVoxelId(beyond.brick, beyond.cell, beyond.level);
+                            t = beyond.t;
+                        }
+                    }
+                }
+            }
+        }
 
         if (hitResult != 1) {
             radiance = sampleSkybox(dir);
@@ -90,7 +113,7 @@ void main() {
 
             vec3 emit = unpackRGB9E5(look.mat.chromaticity);
             radiance = albedo.rgb * emit;
-            vec3 through = translucentColor(look.mat.materialProps, albedo.rgb);
+            vec3 through = translucentColor(look.flags, look.mat.materialProps, albedo.rgb);
 
             radiance += albedo.rgb * lightVoxelAt(hitPoint, nrm, gap, rng);
 
@@ -120,7 +143,7 @@ void main() {
             if (through != vec3(0.0)) radiance += through * ddgiIrradianceAt(hitPoint - nrm * hp.size, -nrm, dir) / PI;
         }
 
-        radiance = min(radiance, vec3(65000.0));
+        radiance = min(radiance * murk + own, vec3(65000.0));
         sRays[rayIdx].light = uvec2(packHalf2x16(radiance.rg), packHalf2x16(vec2(radiance.b, min(dist, 65000.0))));
         sRays[rayIdx].dir = packRayDir(dir);
     }

@@ -134,8 +134,10 @@ namespace mat {
         m.sheen = sheen;
         return m;
     }
-    static VoxelMat water() {
-        VoxelMat m = make(Vec3(0.85f, 0.93f, 0.97f), 0.02f, 0.0f, 0.92f, 1.333f, Vec3(0.30f, 0.08f, 0.06f));
+    static VoxelMat water(float mud = 0.0f) {
+        const Vec3 color = Vec3(0.85f, 0.93f, 0.97f) + mud * Vec3(-0.23f, -0.43f, -0.65f), absorbs = Vec3(0.30f, 0.08f, 0.06f) + mud * Vec3(0.25f, 0.67f, 1.34f);
+        VoxelMat m = make(color, 0.02f, 0.0f, 0.92f, 1.333f, absorbs);
+        m.haze = 0.04f + 0.9f * mud * mud;
         sellmeier(m, Vec3(5.684027565e-1f, 1.726177391e-1f, 2.086189578e-2f),
                      Vec3(5.101829712e-3f, 1.821153936e-2f, 2.620722293e-2f));
         return m;
@@ -846,13 +848,16 @@ static void sayProgress(const Octree& octree, int percent) {
 }
 
 struct GroundColumns {
-    static constexpr int EDGE = 4, COARSE = 4;
+    static constexpr int EDGE = 4, COARSE = 4, MUD_STEPS = 32;
     float half;
     int n;
     VoxelMat below = mat::make(Vec3(0.30f, 0.21f, 0.13f), 0.97f);
-    VoxelMat water = mat::water();
+    std::array<VoxelMat, MUD_STEPS + 1> water;
 
-    explicit GroundColumns(float half) : half(half), n(int(std::round(2.0f * half / cfg::step))) { below.group = GROUP_SUBSOIL; }
+    explicit GroundColumns(float half) : half(half), n(int(std::round(2.0f * half / cfg::step))) {
+        below.group = GROUP_SUBSOIL;
+        for (int i = 0; i <= MUD_STEPS; ++i) water[i] = mat::water(float(i) / MUD_STEPS);
+    }
 
     static float voxelSize() { return cfg::step; }
     float at(int i) const { return -half + i * cfg::step; }
@@ -921,7 +926,7 @@ struct GroundColumns {
                 if (streamAt(x, y, bed, surface, valley, valleyHeight)) level = std::max(level, surface);
                 if (level <= -1e8f || h >= level - 0.5f * s) continue;
                 const float waterTop = std::round(level / s) * s;
-                batch.addColumn(Vec3(x, y, waterTop), std::max(1, int(std::round((waterTop - h) / s))), cfg::OID_WATER, s, water);
+                batch.addColumn(Vec3(x, y, waterTop), std::max(1, int(std::round((waterTop - h) / s))), cfg::OID_WATER, s, water[std::lround(std::clamp(swampShare(x, y), 0.0f, 1.0f) * MUD_STEPS)]);
             }
     }
 };

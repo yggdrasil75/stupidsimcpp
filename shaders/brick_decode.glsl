@@ -3,6 +3,19 @@
 #define BRICK_DIM 8
 #define BRICK_VOXELS 512
 
+const uint BRICK_NO_DETAIL = 0xFFFFFFFFu;
+const uint ROLE_BLENDED = 2u;
+const uint GROUPS = 8u;
+const uint KIND_PROPS = GROUPS;
+const uint KIND_ABSORPTION = 2u * GROUPS;
+const uint KIND_REFRACTION = 3u * GROUPS;
+const uint PALETTE_FLAG_CLOUDY = 1u << 13;
+const uint PALETTE_FLAG_GLOWS = 1u << 14;
+const uint PALETTE_FLAG_NOISE = 1u << 15;
+const uint PALETTE_FLAG_MATERIAL_NOISE = 1u << 16;
+const uint PALETTE_FLAG_HAZE = 1u << 17;
+const float NO_DETAIL = 1e30;
+
 struct GPUBrick {
     float x;
     float y;
@@ -25,6 +38,14 @@ struct GPUMaterial {
     uint materialProps;
     uint absorption;
     uint refraction;
+};
+
+struct VoxelLook {
+    uint at;
+    uint pal;
+    uint color;
+    uint flags;
+    GPUMaterial mat;
 };
 
 layout(constant_id = 0) const uint BRICK_BANKS = 1u;
@@ -104,26 +125,6 @@ uint brickCellPalette(GPUBrick h, uint b, int level, int slot) {
     return info.paletteOffset + 2u * ((brickMatWord(off + (idx >> 2u)) >> ((idx & 3u) * 8u)) & 0xFFu);
 }
 
-const uint BRICK_NO_DETAIL = 0xFFFFFFFFu;
-const uint ROLE_BLENDED = 2u;
-const uint GROUPS = 8u;
-const uint KIND_PROPS = GROUPS;
-const uint KIND_ABSORPTION = 2u * GROUPS;
-const uint KIND_REFRACTION = 3u * GROUPS;
-const uint PALETTE_FLAG_CLOUDY = 1u << 13;
-const uint PALETTE_FLAG_GLOWS = 1u << 14;
-const uint PALETTE_FLAG_NOISE = 1u << 15;
-const uint PALETTE_FLAG_MATERIAL_NOISE = 1u << 16;
-const float NO_DETAIL = 1e30;
-
-struct VoxelLook {
-    uint at;
-    uint pal;
-    uint color;
-    uint flags;
-    GPUMaterial mat;
-};
-
 GPUMaterial paletteMaterial(uint at, uint flags) {
     uint i = at - 2u * GROUPS - 4u * ((flags >> 24u) + 1u);
     return GPUMaterial(palette[i], palette[i + 1u], palette[i + 2u], palette[i + 3u]);
@@ -135,6 +136,7 @@ VoxelLook paletteLook(uint at, uint pal) {
 }
 
 float opacityOf(uint color) { return float(color >> 24u) / 255.0; }
+uint colorRole(uint flags) { return (flags >> 2u) & 3u; }
 uint colorGroup(uint flags) { return (flags >> 4u) & 7u; }
 
 uvec2 materialRole(uint flags) {
@@ -212,7 +214,7 @@ uint groupNoise(uint at, uint kind) { return palette[at - 2u * GROUPS + kind]; }
 
 vec3 surfaceColorAt(uint b, VoxelLook v, vec3 p, float footprint) {
     vec3 color = unpackUnorm4x8(v.color).rgb;
-    if (((v.flags >> 2u) & 3u) == ROLE_BLENDED) color = brickBlend(b, colorGroup(v.flags), p, vec4(color, 1.0)).rgb;
+    if (colorRole(v.flags) == ROLE_BLENDED) color = brickBlend(b, colorGroup(v.flags), p, vec4(color, 1.0)).rgb;
     if (footprint >= NO_DETAIL || (v.flags & PALETTE_FLAG_NOISE) == 0u) return color;
     uint noise = groupNoise(v.at, colorGroup(v.flags));
     return color * (vec3(1.0) + unpackUnorm4x8(noise).rgb * surfaceNoise(b, p, noise >> 24u, 0u, footprint));

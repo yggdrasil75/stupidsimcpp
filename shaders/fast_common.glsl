@@ -12,6 +12,11 @@ vec3 unpackRGB9E5(uint c) {
 const float EPS = 1e-8;
 const float LARGE = 1e30;
 #define MAX_LAYERS 64
+#define MAX_SKY_LIGHTS 2
+
+layout(binding = 6) uniform accelerationStructureEXT tlas;
+
+#include "noise.glsl"
 
 struct GPURenderData {
     vec3 position;
@@ -23,6 +28,33 @@ struct GPURenderData {
     uint frame;
 };
 
+#include "brick_common.glsl"
+
+struct Ray {
+    vec3 origin;
+    vec3 dir;
+    vec3 invDir;
+    ivec3 signMask;
+};
+
+struct HitData {
+    int id;
+    float t;
+    float tExit;
+    vec3 normal;
+    VoxelLook look;
+    GPURenderData pt;
+};
+
+struct LayerWalk {
+    HitData hit;
+    int index;
+    int budget;
+    bool leaving;
+    vec3 through;
+    vec3 haze;
+};
+
 vec3 unpackExtent(uint e) {
     return vec3(float((e & 0x3FFu) + 1u), float(((e >> 10) & 0x3FFu) + 1u), float(((e >> 20) & 0x3FFu) + 1u));
 }
@@ -30,7 +62,6 @@ vec3 unpackExtent(uint e) {
 layout(std430, binding = 1) readonly buffer PointBuffer { GPURenderData points[]; };
 layout(std430, binding = 2) writeonly buffer OutputBuffer { float pixels[]; };
 
-#define MAX_SKY_LIGHTS 2
 
 layout(binding = 3) uniform CameraData {
     vec3 origin;
@@ -101,10 +132,7 @@ layout(binding = 3) uniform CameraData {
 layout(std430, binding = 5) readonly buffer LightBuffer { uint emissiveIndices[]; };
 
 layout(std430, binding = 4) readonly buffer SkyboxBuffer { vec4 skyPixels[]; };
-layout(binding = 6) uniform accelerationStructureEXT tlas;
 
-#include "noise.glsl"
-#include "brick_common.glsl"
 
 vec3 safe_invDir(vec3 d) {
     return vec3(
@@ -113,13 +141,6 @@ vec3 safe_invDir(vec3 d) {
         abs(d.z) < EPS ? (d.z < 0.0 ? -LARGE : LARGE) : 1.0 / d.z
     );
 }
-
-struct Ray {
-    vec3 origin;
-    vec3 dir;
-    vec3 invDir;
-    ivec3 signMask;
-};
 Ray makeRay(vec3 o, vec3 d) {
     Ray r;
     r.origin = o;
@@ -148,15 +169,6 @@ vec4 unpackAlbedo(uint c) {
 float pixelAngle() { return 2.0 * cam.tanfovy / float(cam.height); }
 
 #include "sky.glsl"
-
-struct HitData {
-    int id;
-    float t;
-    float tExit;
-    vec3 normal;
-    VoxelLook look;
-    GPURenderData pt;
-};
 
 int budgetFromAlpha(float a) {
     if (a >= 0.999) return 1;
@@ -190,11 +202,6 @@ HitData hitFromBrick(BrickHit h, vec3 dir) {
     return d;
 }
 
-vec3 throughHit(Ray ray, HitData hit) {
-    vec3 middle = toLocal(hit.pt.frame, ray.origin + ray.dir * (0.5 * (hit.t + hit.tExit)));
-    return exp(-absorptionAt(uint(hit.id), hit.look, middle) * max(0.0, hit.tExit - hit.t));
-}
-
 vec4 surfaceColor(inout HitData hit, vec3 p) {
     p = toLocal(hit.pt.frame, p);
     vec3 color = surfaceColorAt(uint(hit.id), hit.look, p, hit.t * pixelAngle());
@@ -202,31 +209,70 @@ vec4 surfaceColor(inout HitData hit, vec3 p) {
     return vec4(srgbToLinear(color), unpackRGBA8(hit.pt.color).a);
 }
 
-struct LayerWalk {
-    HitData hit;
-    int index;
-    int budget;
-    int bricks;
-};
-
 void startLayers(out LayerWalk w) {
-    w.index = 0;
+    w.index = -1;
     w.budget = 1;
-    w.bricks = -1;
+    w.leaving = false;
+    w.through = vec3(1.0);
+    w.haze = vec3(0.0);
 }
 
-///@brief Finds the next surface a ray looks through, or its first
 bool nextLayer(Ray ray, inout LayerWalk w) {
-    if (++w.bricks >= MAX_LAYERS) return false;
-    bool first = w.bricks == 0;
-    vec3 exitPoint = ray.origin + ray.dir * w.hit.tExit;
-    float step = smallStep(exitPoint, w.hit.pt.size);
-    float after = first ? -1.0 : max(w.hit.t, w.hit.tExit - step);
+    w.through = vec3(1.0);
+    w.haze = vec3(0.0);
     BrickHit h;
-    if (!brickTraceAfter(ray.origin, ray.dir, after, cam.maxDist, first ? -1 : w.hit.pt.objectId, 3.0 * step, h)) return false;
-    bool same = first || (int(BRICK_INFO(h.brick).objectId) == w.hit.pt.objectId && touching(w.hit.tExit, h.t, exitPoint, w.hit.pt.size));
-    if (!same && ++w.index >= w.budget) return false;
-    w.hit = hitFromBrick(h, ray.dir);
-    if (first) w.budget = budgetFromAlpha(unpackRGBA8(w.hit.pt.color).a);
+    bool first = w.index < 0, inside = false;
+    if (first) {
+        if (!brickTrace(ray.origin, ray.dir, cam.maxDist, -1, h)) return false;
+        w.hit = hitFromBrick(h, ray.dir);
+        inside = h.t <= 0.0 && seesThrough(w.hit.look.pal);
+        w.budget = budgetFromAlpha(opacityOf(w.hit.pt.color)) + int(inside);
+    }
+    if (!first || inside) {
+        if (++w.index >= w.budget) return false;
+        float after = w.hit.t;
+        bool found = false;
+        if (!w.leaving) {
+            after = w.hit.tExit;
+            if (seesThrough(w.hit.look.pal)) {
+                MediumEnd end = mediumTrace(ray.origin, ray.dir, w.hit.t, cam.maxDist, w.hit.pt.objectId);
+                if (end.what != MEDIUM_ABSENT) {
+                    after = end.t;
+                    w.through = end.what == MEDIUM_DARK ? vec3(0.0) : exp(-end.absorb - end.scatter);
+                    w.haze = hazeColor(end.absorb, end.scatter);
+                    if (end.what == MEDIUM_DARK) {
+                        w.hit.t = end.t;
+                        w.hit.normal = -ray.dir;
+                        return true;
+                    }
+                    if (end.what == MEDIUM_MEETS || inside) {
+                        h = end.hit;
+                        found = true;
+                        w.leaving = end.what == MEDIUM_LEFT;
+                    }
+                }
+            }
+        }
+        if (!found) {
+            float step = 3.0 * smallStep(ray.origin + ray.dir * after, w.hit.pt.size);
+            if (!brickTraceAfter(ray.origin, ray.dir, after, cam.maxDist, step, h)) return false;
+            w.leaving = false;
+        }
+        w.hit = hitFromBrick(h, ray.dir);
+        if (w.leaving) {
+            vec3 at = ray.origin + ray.dir * after, d = turnToLocal(h.frame, ray.dir);
+            vec3 cell = (toLocal(h.frame, at) - w.hit.pt.position) / w.hit.pt.size * sign(d);
+            float most = max(cell.x, max(cell.y, cell.z));
+            w.hit.t = after;
+            w.hit.normal = turnToView(h.frame, -sign(d) * (cell.x == most ? vec3(1.0, 0.0, 0.0) : cell.y == most ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0)));
+        }
+    }
+    w.index = max(w.index, 0);
     return true;
+}
+
+float layerCoverage(LayerWalk w, float alpha, vec3 dir) {
+    float cosine = max(dot(-dir, w.hit.normal), 0.0);
+    float fresnel = 0.04 + 0.96 * schlickAt(cosine, w.leaving ? unpackRefraction(w.hit.look.mat.refraction).g : 1.0);
+    return clamp(mix(alpha, 1.0, fresnel) + 0.10 * (1.0 - alpha), 0.0, 1.0);
 }

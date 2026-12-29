@@ -6,6 +6,7 @@
 
 const float SHADOW_FULL_SKYLIGHT = 0.2;
 const float SHADOW_MIN_CHANCE = 0.1;
+const float OPAQUE_IOR = 1.5;
 
 ///@brief Russian roulette: shadow rays that are dim next to the skylight are traced only some of the time, and
 ///       count for more when they are
@@ -79,65 +80,21 @@ void main() {
 
     VoxelLook look;
     GPURenderData hitData = brickPoint(hitId, look);
-    vec3 invD = safe_invDir(dir);
-    float tExit;
-    vec3 normal;
-    vec3 hitPoint;
-    float tHit;
-    rayCubeIntersect(origin, dir, invD, hitId.brick, hitData, tHit, normal, hitPoint, tExit);
-
-    int entering = (dot(dir, normal) < 0.0) ? 1 : 0;
-    vec3 offsetNorm = (entering == 1) ? normal : -normal;
-    bool isTransmissionInteraction = false;
-
-    if (mediumObjId != -1 && hitData.objectId == mediumObjId) {
-        VoxelId cur = hitId;
-        vec3 exitPoint = hitPoint;
-        vec3 exitNormal = normal;
-        float walked = 0.0;
-        bool cloudy = (look.flags & PALETTE_FLAG_CLOUDY) != 0u;
-        vec3 depth = vec3(0.0);
-        if (entering == 1) {
-            float tIn2, tOut2;
-            vec3 n2, p2;
-            rayCubeIntersect(hitPoint + dir * smallStep(hitPoint, hitData.size), dir, invD, hitId.brick, hitData, tIn2, n2, p2, tOut2);
-            walked += tIn2;
-            if (cloudy) depth += cloudyDepth(cur, exitPoint, p2);
-            exitPoint = p2;
-            exitNormal = n2;
-        }
-        for (int w = 0; w < MEDIUM_WALK_MAX; ++w) {
-            VoxelId next = nextMediumVoxel(exitPoint, exitNormal, mediumObjId, cur);
-            if (next.cell < 0) break;
-            cur = next;
-            uint nb = cur.brick;
-            GPUBrick solid = BRICK(nb);
-            if (brickSolidPalette(solid) != 0u) {
-                vec3 from = exitPoint;
-                walked += crossUniformBrick(solid, nb, dir, exitPoint, exitNormal, cur);
-                if (cloudy) depth += cloudyDepth(cur, from, exitPoint);
-                continue;
-            }
-            float tIn2, tOut2;
-            vec3 n2, p2;
-            GPURenderData voxel = brickBox(cur);
-            rayCubeIntersect(exitPoint + dir * smallStep(exitPoint, voxel.size), dir, invD, cur.brick, voxel, tIn2, n2, p2, tOut2);
-            walked += tIn2;
-            if (cloudy) depth += cloudyDepth(cur, exitPoint, p2);
-            exitPoint = p2;
-            exitNormal = n2;
-        }
-        hitData = brickPoint(cur, look);
-        mediumPal = mediumOf(look);
-        if (cloudy) throughput *= exp(-depth);
-        else mediumSegment(mediumPal, walked, throughput, radiance);
-        remainingMaxDist -= walked;
-        hitId = cur;
-        hitPoint = exitPoint;
-        normal = exitNormal;
-        entering = 0;
-        offsetNorm = -normal;
+    bool leaving = (p.i1.w & FLAG_LEAVING) != 0;
+    float tIn, tOut;
+    vec3 faceIn, faceOut;
+    voxelFaces(origin, dir, hitId.brick, hitData, tIn, faceIn, tOut, faceOut);
+    vec3 hitPoint = origin + dir * t;
+    if (!leaving) {
+        bool within = tIn < 0.0;
+        leaving = within && mediumObjId == -1;
+        if (leaving) hitPoint = origin + dir * tOut;
+        else if (!within || !seesThrough(look.pal)) hitPoint = origin + dir * tIn;
     }
+    int entering = leaving ? 0 : 1;
+    vec3 normal = leaving ? faceOut : faceIn;
+    vec3 offsetNorm = leaving ? -normal : normal;
+    bool isTransmissionInteraction = false;
 
     float gap = smallStep(hitPoint, hitData.size);
     vec3 localPoint = toLocal(hitData.frame, hitPoint);
@@ -164,8 +121,12 @@ void main() {
         unpackMaterial(surfaceMat.materialProps, roughness, metallic);
 
         int hero = GET_HERO(p.i1.w);
-        vec3 iors = refractionAt(hitId.brick, look, localPoint);
-        float ior = heroIor(iors, hero);
+        vec3 iors = refractionAt(hitId.brick, look, localPoint), etas;
+        if (leaving) etas = iors;
+        else etas = (mediumPal == -1 ? vec3(1.0) : unpackRefraction(mediumLook(mediumPal).mat.refraction)) / (transmission > 0.01 ? iors : vec3(OPAQUE_IOR));
+        float eta = heroIor(etas, hero);
+        float mirror = (eta - 1.0) / (eta + 1.0);
+        mirror *= mirror;
         vec3 emittanceRGB = unpackRGB9E5(surfaceMat.chromaticity);
         bool isEmissive = surfaceMat.chromaticity != 0u;
 
@@ -177,7 +138,7 @@ void main() {
             if (gi + uint(GBUF_STRIDE) <= uint(gbuf.length())) {
                 vec3  dV      = normalize(-dir);
                 float dNdotV  = max(1e-3, dot(offsetNorm, dV));
-                vec3  dF0     = mix(vec3(0.04), albedo.rgb, metallic);
+                vec3  dF0     = mix(vec3(mirror), albedo.rgb, metallic);
                 vec3  dFres   = dF0 + (max(vec3(1.0 - roughness), dF0) - dF0)
                                       * pow(1.0 - dNdotV, 5.0);
                 vec3  diffResp = albedo.rgb * (vec3(1.0) - dFres)
@@ -229,7 +190,7 @@ void main() {
             vaUpdateBsdf(prevSlot, bsdfLum * bsdfLum);
         }
 
-        vec3 F0 = mix(vec3(0.04), albedo.rgb, metallic);
+        vec3 F0 = mix(vec3(mirror), albedo.rgb, metallic);
 
         if (bounce > 3) {
             float thpLum = dot(throughput, vec3(0.2126, 0.7152, 0.0722));
@@ -248,7 +209,6 @@ void main() {
         }
 
         vec3 V = -dir;
-        float eta = (entering == 1) ? (1.0 / ior) : ior;
         float alpha = max(1e-5, roughness * roughness);
         float alpha2 = alpha * alpha;
         float NdotV = max(1e-4, dot(offsetNorm, V));
@@ -256,8 +216,8 @@ void main() {
         vec3 tangent, bitangent;
         branchlessONB(offsetNorm, tangent, bitangent);
 
-        vec3 Fv = F0 + (vec3(1.0) - F0) * pow(1.0 - NdotV, 5.0);
-        float pspec = clamp(dot(Fv, vec3(0.333333)), 0.04, 0.96);
+        vec3 Fv = F0 + (vec3(1.0) - F0) * schlickAt(NdotV, eta);
+        float pspec = clamp(dot(Fv, vec3(0.333333)), min(mirror, 0.04), 0.96);
         float pdiff = (1.0 - metallic) * opacity * (1.0 - pspec);
         float pTrans = (1.0 - metallic) * transmission * (1.0 - pspec);
         {
@@ -275,7 +235,7 @@ void main() {
             }
         }
 
-        vec3 through = translucentColor(surfaceMat.materialProps, albedo.rgb) * opacity * (1.0 - metallic);
+        vec3 through = translucentColor(look.flags, surfaceMat.materialProps, albedo.rgb) * opacity * (1.0 - metallic);
         float pBack = dot(through, vec3(0.2126, 0.7152, 0.0722));
         if (pBack > 0.0) pBack /= pBack + dot(albedo.rgb, vec3(0.2126, 0.7152, 0.0722));
         float pfront = pdiff * (1.0 - pBack);
@@ -537,7 +497,7 @@ void main() {
             H = -H;
             VdotH = -VdotH;
         }
-        vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - min(1.0, VdotH), 5.0);
+        vec3 F = F0 + (vec3(1.0) - F0) * schlickAt(VdotH, eta);
 
         float r_type = nextFloat(grng);
         vec3 newDir, newOrigin, weight = vec3(0.0);
@@ -588,8 +548,7 @@ void main() {
                 p.i1.w = SET_HERO(p.i1.w, curHero);
             }
             
-            float iorH = heroIor(iors, curHero);
-            eta = (entering == 1) ? (1.0 / iorH) : iorH;
+            eta = heroIor(etas, curHero);
 
             float NDotH = dot(offsetNorm, H);
             float sinThetaT2 = eta * eta * (1.0 - VdotH * VdotH);
@@ -598,7 +557,7 @@ void main() {
                 newOrigin = hitPoint + offsetNorm * gap;
                 float NDotL = dot(offsetNorm, newDir);
                 if (NDotL > 0.0) {
-                    weight = dispersionMask * transmission * (smith(NDotL, alpha2) / pTrans);
+                    weight = (vec3(1.0) - F) * dispersionMask * transmission * (smith(NDotL, alpha2) / pTrans);
                 }
             } else {
                 vec3 L = refract(-V, H, eta);
@@ -613,7 +572,7 @@ void main() {
                         weight = (vec3(1.0) - F) * dispersionMask * transmission
                                * (smith(NdotL, alpha2) / pTrans);
                     }
-                    if (entering == 1) {
+                    if (!leaving) {
                         mediumObjId = hitData.objectId;
                         mediumPal = mediumOf(look);
                     } else {
@@ -674,7 +633,7 @@ void main() {
     p.i1.x = mediumObjId;
     p.i1.y = mediumPal;
     p.i1.w = (p.i1.w & ~FLAG_SPECULAR) | (lastBounceSpecular ? FLAG_SPECULAR : 0);
-    p.i1.w &= ~FLAG_HITFOUND;
+    p.i1.w &= ~(FLAG_HITFOUND | FLAG_LEAVING);
 
     if (!continuePath) p.i1.w &= ~FLAG_ALIVE;
     pathsHot[slot] = p;

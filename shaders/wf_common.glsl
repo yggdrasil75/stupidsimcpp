@@ -7,7 +7,6 @@ const float LARGE = 1e30;
 
 const int MAX_TRANSPARENT_BOUNCES = 12;
 const int MAX_VOLUMETRIC_BOUNCES  = 8;
-const int MEDIUM_WALK_MAX = 256;
 #define DDGI_RAYS 1024
 const float DDGI_HYSTERESIS = 0.80;
 
@@ -32,7 +31,6 @@ bool extentIsStatic(uint e) { return (e & EXTENT_STATIC_BIT) != 0u; }
 bool extentIsReusable(uint e) { return (e & EXTENT_REUSE_BIT) != 0u; }
 vec3 ptBoundsMin(GPURenderData p) { return p.position - p.size * 0.5; }
 vec3 ptBoundsMax(GPURenderData p) { return p.position + p.size * 0.5 + p.size * (unpackExtent(p.extent) - vec3(1.0)); }
-
 
 struct PathHot {
     vec4 o_tmax;
@@ -63,6 +61,7 @@ const uint WF_NO_SLOT = 0xFFFFFFFFu;
 #define FLAG_SPECULAR 1
 #define FLAG_HITFOUND 2
 #define FLAG_ALIVE 4
+#define FLAG_LEAVING 8
 #define HERO_SHIFT 5
 #define HERO_MASK (3 << HERO_SHIFT)
 #define HIT_CELL_SHIFT 8
@@ -367,12 +366,6 @@ vec3 unpackRGB9E5(uint c) {
 void unpackMaterial(uint m, out float roughness, out float metallic) {
     roughness = float(m & 0xFF) / 255.0;
     metallic  = float((m >> 8) & 0xFF) / 255.0;
-}
-
-vec3 translucentColor(uint props, vec3 albedo) {
-    float strength = float(props >> 24u) / 255.0;
-    if (strength == 0.0) return vec3(0.0);
-    return strength * min(albedo * sqrt(albedo / max(1e-4, max(albedo.r, max(albedo.g, albedo.b)))), vec3(1.0) - albedo);
 }
 
 vec3 sheenAt(uint props, vec3 albedo, float VdotH) {
@@ -1241,6 +1234,23 @@ bool rayCubeIntersect(vec3 origin, vec3 dir, vec3 invD, uint brick, GPURenderDat
     return true;
 }
 
+vec3 translucentColor(uint flags, uint props, vec3 albedo) {
+    float strength = (flags & PALETTE_FLAG_HAZE) != 0u ? 0.0 : float(props >> 24u) / 255.0;
+    if (strength == 0.0) return vec3(0.0);
+    return strength * min(albedo * sqrt(albedo / max(1e-4, max(albedo.r, max(albedo.g, albedo.b)))), vec3(1.0) - albedo);
+}
+
+void voxelFaces(vec3 origin, vec3 dir, uint brick, GPURenderData pt, out float tIn, out vec3 faceIn, out float tOut, out vec3 faceOut) {
+    vec3 ro = toLocal(pt.frame, origin), rd = turnToLocal(pt.frame, dir), invD = safe_invDir(rd), lo, hi;
+    brickOccupiedBox(BRICK(brick), lo, hi);
+    vec3 t0 = (max(ptBoundsMin(pt), lo) - ro) * invD, t1 = (min(ptBoundsMax(pt), hi) - ro) * invD;
+    vec3 near = min(t0, t1), far = max(t0, t1), way = vec3(rd.x < 0.0 ? -1.0 : 1.0, rd.y < 0.0 ? -1.0 : 1.0, rd.z < 0.0 ? -1.0 : 1.0);
+    tIn = max(near.x, max(near.y, near.z));
+    tOut = min(far.x, min(far.y, far.z));
+    faceIn = turnToView(pt.frame, -way * (near.x == tIn ? vec3(1.0, 0.0, 0.0) : near.y == tIn ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0)));
+    faceOut = turnToView(pt.frame, way * (far.x == tOut ? vec3(1.0, 0.0, 0.0) : far.y == tOut ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0)));
+}
+
 float pixelWidthAt(vec3 p) { return 2.0 * cam.tanfovy / float(max(cam.guideHeight, cam.height)) * distance(p, cam.origin); }
 
 vec4 averageColor(uint b, VoxelLook v, vec3 p) {
@@ -1262,79 +1272,9 @@ int voxelTraverse(vec3 ro, vec3 rd, vec3 invD, float maxDist,
 
 int mediumOf(VoxelLook v) { return int((v.at << 6u) | ((v.pal - v.at) >> 1u)); }
 
-void mediumSegment(int medium, float dist, inout vec3 throughput, inout vec3 radiance) {
-    if (medium < 0 || dist <= 0.0) return;
+VoxelLook mediumLook(int medium) {
     uint at = (uint(medium) >> 8u) << 2u;
-    VoxelLook v = paletteLook(at, at + 2u * (uint(medium) & 0xFFu));
-    vec3 sigmaA = unpackRGB9E5(v.mat.absorption);
-    vec3 segTrans = exp(-sigmaA * dist);
-    if (v.mat.chromaticity != 0u) {
-        vec3 emission = unpackAlbedo(v.color).rgb * unpackRGB9E5(v.mat.chromaticity);
-        vec3 pathLen = mix(vec3(dist), (vec3(1.0) - segTrans) / max(sigmaA, vec3(1e-5)), greaterThan(sigmaA, vec3(1e-5)));
-        radiance += throughput * emission * pathLen;
-    }
-    throughput *= segTrans;
-}
-
-vec3 cloudyDepth(VoxelId id, vec3 from, vec3 to) {
-    return absorptionAt(id.brick, lookOf(id), toLocal(BRICK_INFO(id.brick).frame, 0.5 * (from + to))) * distance(from, to);
-}
-
-///@param voxel Size of the voxels across the face
-VoxelId getMediumVoxelAt(vec3 hitPoint, vec3 normal, float voxel, int targetObjectId, VoxelId ignored) {
-    if (targetObjectId == -1) return VoxelId(0u, -1);
-    vec3 q = hitPoint + normal * (0.5 * voxel);
-    rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, q, 0.0, normal, 0.1 * voxel);
-    while (rayQueryProceedEXT(rq)) {
-        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
-        uint b = brickCandidate(rq);
-        GPUBrick g = BRICK(b);
-        if (brickFarLevel(g) != 0u || int(BRICK_INFO(b).objectId) != targetObjectId) continue;
-        ivec3 c = ivec3(floor((rayQueryGetIntersectionObjectRayOriginEXT(rq, false) - brickMin(g)) / g.pitch));
-        if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(BRICK_DIM)))) continue;
-        if (!brickOccupied(g, c, 0)) continue;
-        VoxelId id = brickVoxelId(b, c, 0);
-        if (id != ignored) return id;
-    }
-    return VoxelId(0u, -1);
-}
-
-///@brief The medium voxel across face `normal` of voxel cur (or none). Inside the same brick
-///       that is a look at its occupancy bits (a brick holds one object); only across a brick's
-///       side does it take a ray query. Was a ray query for every voxel of the walk
-VoxelId nextMediumVoxel(vec3 exitPoint, vec3 normal, int objId, VoxelId cur) {
-    uint b = cur.brick;
-    GPUBrick g = BRICK(b);
-    uint frame = BRICK_INFO(b).frame;
-    ivec3 c = ivec3(floor((toLocal(frame, exitPoint) + turnToLocal(frame, normal) * (0.5 * g.pitch) - brickMin(g)) / g.pitch));
-    if (all(greaterThanEqual(c, ivec3(0))) && all(lessThan(c, ivec3(BRICK_DIM))))
-        return brickOccupied(g, c, 0) ? brickVoxelId(b, c, 0) : VoxelId(0u, -1);
-    return getMediumVoxelAt(exitPoint, normal, g.pitch, objId, cur);
-}
-
-///@brief Crosses a brick whose occupied box is solid medium in one step: from p (inside the box,
-///       or on its side) straight to where the ray leaves the box
-///@param p        In: where the ray is; out: where it leaves the brick
-///@param exitNormal Out: the side it leaves through
-///@param voxel    Out: the brick's voxel at the exit
-///@return Distance covered
-float crossUniformBrick(GPUBrick g, uint b, vec3 dir, inout vec3 p, out vec3 exitNormal, out VoxelId voxel) {
-    float pitch = g.pitch;
-    uint frame = BRICK_INFO(b).frame;
-    vec3 q = toLocal(frame, p), d = turnToLocal(frame, dir), invD = safe_invDir(d);
-    vec3 lo, hi;
-    brickOccupiedBox(g, lo, hi);
-    vec3 tFar = max((lo - q) * invD, (hi - q) * invD);
-    float t = max(min(tFar.x, min(tFar.y, tFar.z)), 0.0);
-    int axis = (tFar.x <= tFar.y && tFar.x <= tFar.z) ? 0 : (tFar.y <= tFar.z ? 1 : 2);
-    exitNormal = vec3(0.0);
-    exitNormal[axis] = d[axis] >= 0.0 ? 1.0 : -1.0;
-    p += dir * t;
-    ivec3 c = clamp(ivec3(floor((q + d * t - exitNormal * (0.5 * pitch) - brickMin(g)) / pitch)), ivec3(0), ivec3(BRICK_DIM - 1));
-    voxel = brickVoxelId(b, c, 0);
-    exitNormal = turnToView(frame, exitNormal);
-    return t;
+    return paletteLook(at, at + 2u * (uint(medium) & 0xFFu));
 }
 
 ///@brief How much light gets through along a shadow ray: partly transparent voxels tint it, water
@@ -1382,7 +1322,7 @@ vec3 shadowTransmit(vec3 ro, vec3 rd, float maxDist, int lightPtIdx) {
             if ((palette[up + 1u] & PALETTE_FLAG_GLOWS) != 0u) continue;
             if (1.0 - opacityOf(palette[up]) > 0.01) {
                 float from = max(tIn, 0.0), to = min(min(tOut, tBest), maxDist);
-                transmittance *= exp(-absorptionAt(b, paletteLook(at, up), r.ro + r.rd * (0.5 * (from + to))) * max(0.0, to - from));
+                transmittance *= exp(-extinctionAt(b, paletteLook(at, up), r.ro + r.rd * (0.5 * (from + to))) * max(0.0, to - from));
                 continue;
             }
             blocked = true;
@@ -1409,8 +1349,8 @@ vec3 shadowTransmit(vec3 ro, vec3 rd, float maxDist, int lightPtIdx) {
             uint flags = palette[h.pal + 1u], at = BRICK_INFO(b).paletteOffset;
             if ((flags & PALETTE_FLAG_GLOWS) != 0u) continue;
             float ptTransmission = 1.0 - opacityOf(palette[h.pal]);
-            if (ptTransmission > 0.01 && (flags & PALETTE_FLAG_CLOUDY) != 0u) {
-                transmittance *= exp(-absorptionAt(b, paletteLook(at, h.pal), r.ro + r.rd * (max(0.0, h.t) + 0.5 * thickness)) * thickness);
+            if (ptTransmission > 0.01 && (flags & (PALETTE_FLAG_CLOUDY | PALETTE_FLAG_HAZE)) != 0u) {
+                transmittance *= exp(-extinctionAt(b, paletteLook(at, h.pal), r.ro + r.rd * (max(0.0, h.t) + 0.5 * thickness)) * thickness);
             } else if (ptTransmission > 0.01) {
                 runPal = h.pal;
                 runAbs = unpackRGB9E5(paletteMaterial(at, flags).absorption);
@@ -1427,6 +1367,32 @@ vec3 shadowTransmit(vec3 ro, vec3 rd, float maxDist, int lightPtIdx) {
         }
     }
     return blocked ? vec3(0.0) : transmittance;
+}
+
+const float HAZE_SHADOW_CHANCE = 10.0;
+
+vec3 mediumLight(vec3 ro, vec3 rd, MediumEnd stretch, int medium, inout uint rng) {
+    vec3 depth = stretch.absorb + stretch.scatter, light = vec3(0.0);
+    VoxelLook look = mediumLook(medium);
+    if (look.mat.chromaticity != 0u)
+        light = unpackAlbedo(look.color).rgb * unpackRGB9E5(look.mat.chromaticity) * stretch.t * mix(vec3(1.0), (vec3(1.0) - exp(-depth)) / max(depth, vec3(1e-5)), greaterThan(depth, vec3(1e-5)));
+    float most = max(stretch.scatter.x, max(stretch.scatter.y, stretch.scatter.z));
+    if (most <= 0.0) return light;
+    float mean = max((depth.x + depth.y + depth.z) / 3.0, 1e-4), all = 1.0 - exp(-mean);
+    float share = -log(1.0 - nextFloat(rng) * all) / mean;
+    vec3 at = ro + rd * (share * stretch.t);
+    vec3 weight = stretch.scatter * exp(-depth * share) * all / (mean * exp(-mean * share));
+    vec3 lit = vec3(0.0);
+    if (cam.ddgiEnabled != 0.0) lit = 2.0 * (ddgiIrradianceAt(at, rd, rd) + ddgiIrradianceAt(at, -rd, rd));
+    float chance = clamp(HAZE_SHADOW_CHANCE * most, 0.05, 1.0);
+    if (cam.skyLightCount > 0 && nextFloat(rng) < chance) {
+        float body;
+        vec3 L;
+        int li = pickSkyLight(nextFloat(rng), body);
+        vec3 E = sampleSkyLight(li, nextFloat(rng), nextFloat(rng), L) / (body * chance);
+        lit += E * shadowTransmit(at, L, cam.maxDist, -1);
+    }
+    return light + weight * lit / (4.0 * PI);
 }
 
 vec3 lightVoxelAt(vec3 at, vec3 n, float gap, inout uint rng) {

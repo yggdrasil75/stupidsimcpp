@@ -42,43 +42,30 @@ vec3 guideColour(vec3 rayDir, out bool hit, out HitData first) {
     Ray ray = makeRay(cam.origin, rayDir);
     vec3 accum = vec3(0.0);
     vec3 trans = vec3(1.0);
-    int prevOid = 0;
-    bool hasPrev = false;
-    float prevExit = 0.0;
+    hit = false;
 
     LayerWalk w;
     startLayers(w);
-    while (max(max(trans.r, trans.g), trans.b) >= 0.01 && nextLayer(ray, w)) {
-        if (!hasPrev) first = w.hit;
-        GPURenderData hp = w.hit.pt;
-        vec3 hitPos = ray.origin + ray.dir * w.hit.t;
-        vec4 albedo = surfaceColor(w.hit, hitPos);
+    while (max(max(trans.r, trans.g), trans.b) >= 0.01) {
+        bool more = nextLayer(ray, w);
+        accum += trans * w.haze;
+        trans *= w.through;
+        if (!more) break;
+        vec4 albedo = surfaceColor(w.hit, ray.origin + ray.dir * w.hit.t);
         GPUMaterial mat = w.hit.look.mat;
-        if (!hasPrev) first.look.mat = mat;
-        bool emitter = mat.chromaticity != 0u;
-        vec3 absorb = throughHit(ray, w.hit);
-
-        if (hasPrev && hp.objectId == prevOid && !emitter && touching(prevExit, w.hit.t, hitPos, hp.size)) {
-            trans *= absorb;
+        if (!hit) first = w.hit;
+        hit = true;
+        vec3 colour = albedo.rgb;
+        float coverage = 1.0;
+        if (mat.chromaticity != 0u) {
+            vec3 e = unpackRGB9E5(mat.chromaticity);
+            colour = max(e, albedo.rgb * e);
         } else {
-            vec3 colour = albedo.rgb;
-            float coverage = 1.0;
-            if (emitter) {
-                vec3 e = unpackRGB9E5(mat.chromaticity);
-                colour = max(e, albedo.rgb * e);
-            } else {
-                float cosT = clamp(dot(-ray.dir, w.hit.normal), 0.0, 1.0);
-                float fres = 0.04 + 0.96 * pow(1.0 - cosT, 5.0);
-                coverage = clamp(mix(albedo.a, 1.0, fres) + 0.10 * (1.0 - albedo.a), 0.0, 1.0);
-            }
-            accum += trans * colour * coverage;
-            trans *= (1.0 - coverage) * absorb;
-            prevOid = hp.objectId;
-            hasPrev = true;
+            coverage = layerCoverage(w, albedo.a, ray.dir);
         }
-        prevExit = w.hit.tExit;
+        accum += trans * colour * coverage;
+        trans *= 1.0 - coverage;
     }
-    hit = hasPrev;
     return clamp(accum + trans * (hit ? sampleSkybox(rayDir) : skyBehindBodies(rayDir)), 0.0, cam.skyEast.w);
 }
 

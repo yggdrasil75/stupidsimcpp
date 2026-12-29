@@ -747,10 +747,15 @@ bool Octree<T>::finishPalette(BrickGPUData& g) {
         BrickObject& obj = brickWorld_.objects.at(at.first);
         const std::shared_ptr<GridObject> object = getObject(at.first);
         std::vector<GPUMaterial> all(1, gpuMaterial(RenderMaterial()));
+        std::array<bool, 256> hazy{};
+        uint32_t hazyGroups = 0;
         if (object) {
             s_lock lock(object->objMutex);
             all.resize(std::max<size_t>(object->renderMaterials.size(), 1), all[0]);
-            for (size_t i = 0; i < object->renderMaterials.size(); ++i) all[i] = gpuMaterial(object->renderMaterials[i]);
+            for (size_t i = 0; i < object->renderMaterials.size(); ++i) {
+                all[i] = gpuMaterial(object->renderMaterials[i]);
+                hazy[i] = object->renderMaterials[i].haze > 0.0f;
+            }
         }
         const std::vector<GPUMaterial> before = std::exchange(obj.materials, {});
         const uint32_t finest = packNoise(Vec3::Zero(), obj.voxelSize) & 0xFF000000u;
@@ -761,6 +766,7 @@ bool Octree<T>::finishPalette(BrickGPUData& g) {
             if (obj.palette[i] == PaletteEntry{}) continue;
             const uint32_t props = all[obj.palette[i].renderMatIdx].materialProps;
             const int group = materialGroupOf(obj.palette[i].flags);
+            if (hazy[obj.palette[i].renderMatIdx] && materialRoleOf(obj.palette[i].flags) == ColorRole::BLENDED) hazyGroups |= 1u << group;
             smoothest[group] = std::min(smoothest[group], float(props & 0xFFu) / 255.0f);
             shiniest[group] = std::max(shiniest[group], float((props >> 8) & 0xFFu) / 255.0f);
         }
@@ -783,6 +789,7 @@ bool Octree<T>::finishPalette(BrickGPUData& g) {
             const float metal = (blends ? shiniest[group] : float((m.materialProps >> 8) & 0xFFu) / 255.0f) + std::abs(float(int8_t(noise >> 8))) / 127.0f;
             if ((flags & PALETTE_FLAG_STATIC) && (p.colorRGBA8 >> 24) >= 242u && rough >= 0.246f && (metal <= 0.5f || rough >= 0.497f)) flags |= PALETTE_FLAG_REUSE;
             if (m.chromaticity != 0u) flags |= PALETTE_FLAG_GLOWS;
+            if (hazy[p.renderMatIdx] || (blends && ((hazyGroups >> group) & 1u))) flags |= PALETTE_FLAG_HAZE;
             if ((obj.noise[colorGroupOf(flags)] & 0xFFFFFFu) != 0u) flags |= PALETTE_FLAG_NOISE;
             if ((noise & 0xFFFFFFu) != 0u) flags |= PALETTE_FLAG_MATERIAL_NOISE;
             size_t k = 0;

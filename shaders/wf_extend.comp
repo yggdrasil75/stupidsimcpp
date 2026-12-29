@@ -41,12 +41,33 @@ void main() {
 
     VoxelId hitId;
     float t;
-    int hitResult = voxelTraverse(origin, dir, invD, remainingMaxDist, hitId, t);
-    if (hitResult == 0) t = remainingMaxDist;
+    int hitResult = 0;
+    MediumEnd stretch;
+    stretch.what = MEDIUM_ABSENT;
+    for (int tries = 0; tries < 2; ++tries) {
+        if (mediumPal == -1) {
+            hitResult = voxelTraverse(origin, dir, invD, remainingMaxDist, hitId, t);
+            if (hitResult == 0 || t > 0.0) break;
+            VoxelLook around = lookOf(hitId);
+            if (!seesThrough(around.pal)) break;
+            mediumObjId = int(BRICK_INFO(hitId.brick).objectId);
+            mediumPal = mediumOf(around);
+        }
+        stretch = mediumTrace(origin, dir, 0.0, remainingMaxDist, mediumObjId);
+        if (stretch.what != MEDIUM_ABSENT) {
+            hitResult = stretch.what == MEDIUM_DARK ? 0 : 1;
+            hitId = brickVoxelId(stretch.hit.brick, stretch.hit.cell, stretch.hit.level);
+            t = stretch.t;
+            break;
+        }
+        mediumObjId = -1;
+        mediumPal = -1;
+    }
+    if (hitResult == 0 && stretch.what != MEDIUM_DARK) t = remainingMaxDist;
 
     bool isPrimary = (bounce == 0 && transp == 0 && volum == 0);
     if (isPrimary) {
-        if (hitResult == 1) {
+        if (hitResult == 1 || stretch.what == MEDIUM_DARK) {
             vec3 at = origin + dir * t;
             GPUMaterial mData = surfaceMaterialAt(hitId.brick, lookOf(hitId), toLocal(BRICK_INFO(hitId.brick).frame, at), pixelWidthAt(at));
             float r, m;
@@ -65,9 +86,10 @@ void main() {
         }
     }
 
-    if (mediumPal != -1) {
-        mediumSegment(mediumPal, t, throughput, radiance);
-        if (max(max(throughput.x, throughput.y), throughput.z) < 0.01) {
+    if (stretch.what != MEDIUM_ABSENT) {
+        radiance += throughput * mediumLight(origin, dir, stretch, mediumPal, rng);
+        throughput *= stretch.what == MEDIUM_DARK ? vec3(0.0) : exp(-stretch.absorb - stretch.scatter);
+        if (stretch.what != MEDIUM_DARK && max(max(throughput.x, throughput.y), throughput.z) < 0.01) {
             p.rad.xyz = radiance;
             p.i1.w &= ~FLAG_ALIVE;
             pathsHot[slot] = p;
@@ -79,7 +101,7 @@ void main() {
     // through the volume's light grid (fog_light.comp): the light the fog scatters toward the ray
     // along the segment, and its transmittance to the next hit. No rays of its own: the grid
     // holds each cell's light from the sky bodies, the sky and bounces, kept over frames
-    if (cam.fogVolumeCount > 0 && cam.fogGridCells > 0) {
+    if (cam.fogVolumeCount > 0 && cam.fogGridCells > 0 && stretch.what == MEDIUM_ABSENT) {
         vec3 fogT;
         radiance += throughput * fogMarch(origin, dir, invD, t, pcg_hash(rng ^ 0x7f4a7c15u),
                                           bounce == 0 ? FOG_MARCH_STEPS_CAMERA : FOG_MARCH_STEPS_BOUNCE,
@@ -120,7 +142,7 @@ void main() {
                 gbuf[gi + 7u] = 0.0;
             }
         }
-        vec3 skyCol = bounce == 0 && guidedPaths() ? skyBehindBodies(dir) : sampleSkybox(dir);
+        vec3 skyCol = bounce == 0 && transp == 0 && guidedPaths() ? skyBehindBodies(dir) : sampleSkybox(dir);
         if (bounce > 0) {
             float skyLum = dot(skyCol, vec3(0.2126, 0.7152, 0.0722));
             if (skyLum > SKY_BOUNCE_LUM_CAP) skyCol *= SKY_BOUNCE_LUM_CAP / skyLum;
@@ -144,7 +166,7 @@ void main() {
     p.u0.w = PC_PACK(bounce, transp, volum);
     p.i1.x = mediumObjId;
     p.i1.y = mediumPal;
-    p.i1.w = SET_HIT_CELL(p.i1.w | FLAG_HITFOUND, hitId.cell);
+    p.i1.w = SET_HIT_CELL(p.i1.w | FLAG_HITFOUND | (stretch.what == MEDIUM_LEFT ? FLAG_LEAVING : 0), hitId.cell);
     pathsHot[slot] = p;
 
     pathsHit[slot].t        = t;

@@ -584,7 +584,7 @@ static inline void sellmeierFromConstant(float n, v3half& B, v3half& C) {
 struct GPUMaterial {
     ///@property RGB9E5
     uint32_t chromaticity;
-    ///@property Bytes of roughness, metallic, sheen and translucency
+    ///@property Bytes of roughness, metallic, sheen, and translucency or haze
     uint32_t materialProps;
     ///@property RGB9E5
     uint32_t absorption;
@@ -601,6 +601,7 @@ struct RenderMaterial {
     Vec3 absorption;
     float sheen = 0.0f;
     float translucency = 0.0f;
+    float haze = 0.0f;
     //vec3 scattering? // sigma_s (The "diffuse color" of the leaf/wood)
     //float phase_g? // Forward/backward scattering bias (-1.0 to 1.0)
     //float anistropy? // Wood grain highlight stretching
@@ -620,7 +621,8 @@ struct RenderMaterial {
     bool operator==(const RenderMaterial& o) const {
         return chromaticity == o.chromaticity && roughness == o.roughness &&
                metallic == o.metallic && sellB == o.sellB && sellC == o.sellC
-               && absorption == o.absorption && sheen == o.sheen && translucency == o.translucency;
+               && absorption == o.absorption && sheen == o.sheen && translucency == o.translucency
+               && haze == o.haze;
     }
     
     bool operator<(const RenderMaterial& o) const {
@@ -639,13 +641,18 @@ struct RenderMaterial {
         float absPenalty = (absorption != o.absorption) ? 0.5f : 0.0f;
         float ds = sheen - o.sheen;
         float dt = translucency - o.translucency;
-        return dr*dr + dm*dm + di*di + ds*ds + dt*dt + empenalty + absPenalty;
+        return dr*dr + dm*dm + di*di + ds*ds + dt*dt + std::abs(haze - o.haze) + empenalty + absPenalty;
     }
 };
 
+inline float packHaze(float haze) {
+    constexpr float LEAST = 0.005f, STEPS = 16.0f;
+    return std::min(std::max(1.5f + STEPS * std::log2(haze / LEAST), 1.5f) / 255.0f, 1.0f);
+}
+
 static inline GPUMaterial gpuMaterial(const RenderMaterial& m) {
     const Vec3 n(sellmeierN(m.sellB, m.sellC, SELL_LAMBDA_R), sellmeierN(m.sellB, m.sellC, SELL_LAMBDA_G), sellmeierN(m.sellB, m.sellC, SELL_LAMBDA_B));
-    return GPUMaterial{m.chromaticity, packMaterialProps(m.roughness, m.metallic, m.sheen, m.translucency), packRGB9E5(m.absorption), packRefraction(n)};
+    return GPUMaterial{m.chromaticity, packMaterialProps(m.roughness, m.metallic, m.sheen, m.haze > 0.0f ? packHaze(m.haze) : m.translucency), packRGB9E5(m.absorption), packRefraction(n)};
 }
 
 struct RMatHash {
@@ -662,6 +669,7 @@ struct RMatHash {
             h ^= hf(m.absorption[j]) + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= hf(m.sheen) + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= hf(m.translucency) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= hf(m.haze) + 0x9e3779b9 + (h << 6) + (h >> 2);
         return h;
     }
 };
@@ -743,6 +751,7 @@ struct VoxelMat {
     float mass = 1.0f;
     float sheen = 0.0f;
     float translucency = 0.0f;
+    float haze = 0.0f;
     ColorRole role = ColorRole::SPREADS;
     uint8_t group = 0;
     bool materialApart = false;
@@ -759,6 +768,7 @@ struct VoxelMat {
         }
         m.sheen = sheen;
         m.translucency = translucency;
+        m.haze = haze;
         return m;
     }
 
@@ -2054,6 +2064,7 @@ constexpr uint16_t PALETTE_FLAG_CLOUDY = 1u << 13;
 constexpr uint32_t PALETTE_FLAG_GLOWS = 1u << 14;
 constexpr uint32_t PALETTE_FLAG_NOISE = 1u << 15;
 constexpr uint32_t PALETTE_FLAG_MATERIAL_NOISE = 1u << 16;
+constexpr uint32_t PALETTE_FLAG_HAZE = 1u << 17;
 static_assert(((PALETTE_FLAG_STATIC | PALETTE_FLAG_REUSE) & COLOR_BITS) == 0);
 
 struct PaletteEntry {

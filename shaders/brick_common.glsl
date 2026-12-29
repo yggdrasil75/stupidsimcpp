@@ -5,6 +5,24 @@ const uint PALETTE_FLAG_STATIC = 1u << 0;
 const uint PALETTE_FLAG_REUSE  = 1u << 1;
 const uint BRICK_EXTENT_STATIC = 1u << 30;
 const uint BRICK_EXTENT_REUSE  = 1u << 31;
+const int MEDIUM_RUNS = 8;
+const int MEDIUM_PARTS = 64;
+const float MEDIUM_SPAN = 256.0;
+const float TOUCHING = 100.0;
+const float MEDIUM_DARK_DEPTH = 4.6;
+const uint MEDIUM_ABSENT = 0u;
+const uint MEDIUM_LEFT = 1u;
+const uint MEDIUM_MEETS = 2u;
+const uint MEDIUM_DARK = 3u;
+const float SMOOTH_LIFT = 1.5;
+const int NORMAL_STEPS = 63;
+const int NORMAL_MIDDLES = 8;
+const float NORMAL_FIRST_MIDDLE = -1.75;
+const float NORMAL_STEP_FACE = 0.35;
+const uint NO_PALETTE = 0xFFFFFFFFu;
+const float HAZE_LEAST = 0.005;
+const float HAZE_STEPS = 16.0;
+const uint NO_FRAME = 0xFFFFFFFFu;
 
 #ifndef BRICK_BINDING_BASE
 #define BRICK_BINDING_BASE 11
@@ -12,6 +30,57 @@ const uint BRICK_EXTENT_REUSE  = 1u << 31;
 #define FRAME_BINDING 19
 #endif
 #include "brick_decode.glsl"
+
+struct BrickHit {
+    float t;
+    float tExit;
+    vec3 normal;
+    uint brick;
+    ivec3 cell;
+    uint pal;
+    int level;
+    uint frame;
+};
+
+struct BrickDDA {
+    ivec3 cell;
+    ivec3 step;
+    vec3 tDelta;
+    vec3 tNext;
+    float t;
+    vec3 normal;
+    bool consumed;
+    int level;
+};
+
+struct LocalRay {
+    uint frame;
+    vec3 ro;
+    vec3 rd;
+    vec3 invD;
+};
+
+struct MediumRun {
+    float from;
+    float to;
+    vec3 absorb;
+    vec3 scatter;
+    uint brick;
+    uint cell;
+};
+
+struct MediumEnd {
+    uint what;
+    float t;
+    BrickHit hit;
+    vec3 absorb;
+    vec3 scatter;
+};
+
+struct VoxelId {
+    uint brick;
+    int cell;
+};
 
 layout(binding = BRICK_BINDING_BASE + 4) uniform BrickParams {
     float voxelSize;
@@ -58,11 +127,6 @@ int normalCellSlot(GPUBrick h, ivec3 c, int level) {
     return 0;
 }
 
-const float SMOOTH_LIFT = 1.5;
-const int NORMAL_STEPS = 63;
-const int NORMAL_MIDDLES = 8;
-const float NORMAL_FIRST_MIDDLE = -1.75;
-const float NORMAL_STEP_FACE = 0.35;
 
 ///@param face, dir In the brick's frame, as is the result
 vec3 smoothNormal(uint b, ivec3 c, int level, vec3 face, vec3 dir) {
@@ -100,33 +164,6 @@ float smallStep(vec3 p, float voxel) {
     return max(voxel * 1e-3, max(a.x, max(a.y, a.z)) * 5e-7);
 }
 
-///@brief Whether a ray that left one voxel at tExit enters the next at t with no gap between
-bool touching(float tExit, float t, vec3 p, float voxel) { return abs(t - tExit) <= 100.0 * smallStep(p, voxel); }
-
-const uint NO_PALETTE = 0xFFFFFFFFu;
-
-///@brief A voxel a ray enters; the normal is in its frame
-struct BrickHit {
-    float t;
-    float tExit;
-    vec3 normal;
-    uint brick;
-    ivec3 cell;
-    uint pal;
-    int level;
-    uint frame;
-};
-
-struct BrickDDA {
-    ivec3 cell;
-    ivec3 step;
-    vec3 tDelta;
-    vec3 tNext;
-    float t;
-    vec3 normal;
-    bool consumed;
-    int level;
-};
 
 ///@brief Ray/box slab test against the occupied part of a brick. Returns false if it is missed.
 bool brickBounds(GPUBrick h, vec3 ro, vec3 invD, out float tIn, out float tOut) {
@@ -258,15 +295,6 @@ bool brickDDAFirst(GPUBrick g, uint b, vec3 ro, vec3 rd, vec3 invD, float tEnter
     return brickDDANext(g, b, s, tMax, hit);
 }
 
-///@brief A ray in the frame of the region it is being tested against
-struct LocalRay {
-    uint frame;
-    vec3 ro;
-    vec3 rd;
-    vec3 invD;
-};
-const uint NO_FRAME = 0xFFFFFFFFu;
-
 vec3 safe_invDir(vec3 d);
 
 void enterFrame(rayQueryEXT rq, inout LocalRay r) {
@@ -284,6 +312,10 @@ uint brickCandidate(rayQueryEXT rq) {
          + uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
 }
 
+bool seesThrough(uint pal) { return pal != NO_PALETTE && opacityOf(palette[pal]) < 0.99; }
+
+float headStart(BrickHit h, vec3 p, float voxel) { return seesThrough(h.pal) ? 2.0 * smallStep(p, voxel) : 0.0; }
+
 ///@brief Closest occupied voxel over the whole scene. skipObjectId excludes one object (-1 = none).
 bool brickTrace(vec3 ro, vec3 rd, float tMax, int skipObjectId, out BrickHit best) {
     rayQueryEXT rq;
@@ -291,6 +323,7 @@ bool brickTrace(vec3 ro, vec3 rd, float tMax, int skipObjectId, out BrickHit bes
     LocalRay r;
     r.frame = NO_FRAME;
     float tBest = tMax;
+    float reach = tMax;
     bool found = false;
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
@@ -299,22 +332,25 @@ bool brickTrace(vec3 ro, vec3 rd, float tMax, int skipObjectId, out BrickHit bes
         enterFrame(rq, r);
         float tIn, tOut;
         if (!brickBounds(g, r.ro, r.invD, tIn, tOut)) continue;
-        if (tIn >= tBest) continue;
+        float tie = brickBlocks(g) ? 0.0 : 2.0 * smallStep(ro + rd * max(tIn, 0.0), g.pitch);
+        if (tIn >= tBest + tie) continue;
         if (skipObjectId != -1 && int(BRICK_INFO(b).objectId) == skipObjectId) continue;
         BrickHit h;
-        if (brickDDAFirst(g, b, r.ro, r.rd, r.invD, max(tIn, 0.0), min(tOut, tBest), h) && h.t < tBest) {
-            tBest = h.t;
-            best = h;
-            best.frame = r.frame;
-            found = true;
-            rayQueryGenerateIntersectionEXT(rq, h.t);
-        }
+        if (!brickDDAFirst(g, b, r.ro, r.rd, r.invD, max(tIn, 0.0), min(tOut, tBest + tie), h)) continue;
+        float at = h.t - headStart(h, ro + rd * h.t, g.pitch);
+        if (at >= tBest) continue;
+        tBest = at;
+        best = h;
+        best.frame = r.frame;
+        found = true;
+        reach = min(reach, h.t + 2.0 * smallStep(ro + rd * h.t, g.pitch));
+        rayQueryGenerateIntersectionEXT(rq, reach);
     }
     return found;
 }
 
 ///@brief Nearest occupied voxel beyond tAfter
-bool brickTraceAfter(vec3 ro, vec3 rd, float tAfter, float tMax, int leaving, float step, out BrickHit best) {
+bool brickTraceAfter(vec3 ro, vec3 rd, float tAfter, float tMax, float step, out BrickHit best) {
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ro, max(tAfter, 0.0), rd, tMax);
     LocalRay r;
@@ -333,10 +369,8 @@ bool brickTraceAfter(vec3 ro, vec3 rd, float tAfter, float tMax, int leaving, fl
         brickDDAStart(g, r.ro, r.rd, r.invD, max(tIn, 0.0), dda);
         BrickHit h;
         while (brickDDANext(g, b, dda, min(tOut, tBest), h)) {
-            if (h.t <= tAfter) {
-                if (h.tExit <= tAfter + step || int(BRICK_INFO(b).objectId) != leaving) continue;
-                h.t = tAfter;
-            }
+            if (h.tExit <= tAfter + step) continue;
+            h.t = max(h.t, tAfter);
             if (h.t < tBest) {
                 tBest = h.t;
                 best = h;
@@ -350,16 +384,205 @@ bool brickTraceAfter(vec3 ro, vec3 rd, float tAfter, float tMax, int leaving, fl
     return found;
 }
 
+
+vec3 srgbToLinear(vec3 c);
+
+vec3 hazeAt(uint b, VoxelLook v, vec3 p) {
+    if ((v.flags & PALETTE_FLAG_HAZE) == 0u) return vec3(0.0);
+    float code = float(surfaceMaterialAt(b, v, p, NO_DETAIL).materialProps >> 24u);
+    return min(code, 1.0) * HAZE_LEAST * exp2(max(code - 1.0, 0.0) / HAZE_STEPS) * srgbToLinear(surfaceColorAt(b, v, p, NO_DETAIL));
+}
+
+vec3 extinctionAt(uint b, VoxelLook v, vec3 p) { return absorptionAt(b, v, p) + hazeAt(b, v, p); }
+
+float schlickAt(float cosine, float eta) {
+    float c = min(cosine, 1.0);
+    if (eta > 1.0) {
+        float sine2 = eta * eta * (1.0 - c * c);
+        if (sine2 >= 1.0) return 1.0;
+        c = sqrt(1.0 - sine2);
+    }
+    return pow(1.0 - c, 5.0);
+}
+
+vec3 hazeColor(vec3 absorb, vec3 scatter) {
+    vec3 depth = absorb + scatter;
+    return scatter / max(depth, vec3(1e-6)) * (vec3(1.0) - exp(-depth));
+}
+
+
+
+uint packCell(ivec3 c, int level) { return uint(c.x | c.y << 3 | c.z << 6 | level << 9); }
+
+ivec3 lastCell(GPUBrick g, LocalRay r, float tOut) {
+    ivec3 low = ivec3(g.bounds & 7u, (g.bounds >> 3u) & 7u, (g.bounds >> 6u) & 7u), high = ivec3((g.bounds >> 9u) & 7u, (g.bounds >> 12u) & 7u, (g.bounds >> 15u) & 7u);
+    vec3 lo, hi;
+    brickOccupiedBox(g, lo, hi);
+    vec3 ends = max((lo - r.ro) * r.invD, (hi - r.ro) * r.invD);
+    ivec3 c = clamp(ivec3(floor((r.ro + r.rd * tOut - brickMin(g)) / g.pitch)), low, high);
+    return ivec3(mix(vec3(c), mix(vec3(low), vec3(high), greaterThan(r.rd, vec3(0.0))), equal(ends, vec3(tOut))));
+}
+
+MediumRun joinRuns(MediumRun a, MediumRun b) {
+    MediumRun last = b.to > a.to ? b : a;
+    return MediumRun(min(a.from, b.from), last.to, a.absorb + b.absorb, a.scatter + b.scatter, last.brick, last.cell);
+}
+
+MediumEnd mediumTrace(vec3 ro, vec3 rd, float from, float tMax, int objectId) {
+    MediumEnd end;
+    end.what = MEDIUM_ABSENT;
+    end.t = from;
+    end.absorb = vec3(0.0);
+    end.scatter = vec3(0.0);
+    BrickHit around;
+    around.tExit = -1.0;
+    uint lastBrick = 0u, lastPlace = 0u, known = NO_PALETTE;
+    vec3 absorb, scatter;
+    float span = tMax, widest = tMax;
+    bool sized = false;
+    for (int part = 0; part < MEDIUM_PARTS && end.what == MEDIUM_ABSENT; ++part) {
+        MediumRun runs[MEDIUM_RUNS];
+        int waiting = 0;
+        float limit = min(tMax, end.t + span), begin = end.t;
+        bool meets = false;
+        BrickHit other;
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, ro, begin, rd, limit);
+        LocalRay r;
+        r.frame = NO_FRAME;
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
+            uint b = brickCandidate(rq);
+            GPUBrick g = BRICK(b);
+            enterFrame(rq, r);
+            float tIn, tOut;
+            if (!brickBounds(g, r.ro, r.invD, tIn, tOut) || tIn >= limit || tOut <= begin) continue;
+            GPUBrickInfo info = BRICK_INFO(b);
+            bool own = int(info.objectId) == objectId;
+            float thin = smallStep(ro + rd * max(tIn, begin), g.pitch), before = limit;
+            uint solid = own ? brickSolidPalette(g) : 0u;
+            BrickDDA dda;
+            if (solid == 0u) brickDDAStart(g, r.ro, r.rd, r.invD, max(tIn, 0.0), dda);
+            for (int k = 0; k < 3 * BRICK_DIM; ++k) {
+                BrickHit h;
+                uint place;
+                if (solid != 0u) {
+                    if (k > 0) break;
+                    h.t = max(tIn, 0.0);
+                    h.tExit = tOut;
+                    h.pal = info.paletteOffset + 2u * (solid - 1u);
+                    place = packCell(lastCell(g, r, tOut), 0);
+                } else {
+                    if (!brickDDANext(g, b, dda, min(tOut, limit), h)) break;
+                    place = packCell(dda.cell, h.level);
+                }
+                if (h.tExit <= begin + thin) continue;
+                if (!own) {
+                    h.frame = r.frame;
+                    if (h.t <= from + thin && seesThrough(h.pal)) {
+                        if (h.tExit > around.tExit) around = h;
+                        continue;
+                    }
+                    h.t = max(h.t, begin);
+                    if (h.t < limit) {
+                        limit = h.t;
+                        other = h;
+                        meets = true;
+                    }
+                    break;
+                }
+                if (!sized && h.t <= from + TOUCHING * thin) {
+                    sized = true;
+                    widest = MEDIUM_SPAN * g.pitch;
+                    span = 0.25 * widest;
+                    if (from + span < limit) {
+                        limit = from + span;
+                        meets = false;
+                    }
+                }
+                if (h.pal != known) {
+                    VoxelLook look = paletteLook(info.paletteOffset, h.pal);
+                    vec3 middle = r.ro + r.rd * (0.5 * (h.t + h.tExit));
+                    absorb = absorptionAt(b, look, middle);
+                    scatter = hazeAt(b, look, middle);
+                    bool varies = colorRole(look.flags) == ROLE_BLENDED || materialRole(look.flags).x == ROLE_BLENDED;
+                    known = varies ? NO_PALETTE : h.pal;
+                }
+                MediumRun run = MediumRun(h.t, h.tExit, absorb * (h.tExit - h.t), scatter * (h.tExit - h.t), b, place);
+                float gap = TOUCHING * thin;
+                for (int i = 0; i < waiting; ) {
+                    if (run.from <= runs[i].to + gap && runs[i].from <= run.to + gap) {
+                        run = joinRuns(run, runs[i]);
+                        runs[i] = runs[--waiting];
+                        i = 0;
+                    } else {
+                        ++i;
+                    }
+                }
+                if (run.from <= end.t + gap) {
+                    if (run.to <= end.t) continue;
+                    float share = min((run.to - end.t) / (run.to - run.from), 1.0);
+                    end.absorb += run.absorb * share;
+                    end.scatter += run.scatter * share;
+                    end.t = run.to;
+                    lastBrick = run.brick;
+                    lastPlace = run.cell;
+                } else if (waiting < MEDIUM_RUNS) {
+                    runs[waiting++] = run;
+                } else {
+                    for (int i = 0; i < MEDIUM_RUNS; ++i) {
+                        if (runs[i].from <= run.from) continue;
+                        MediumRun nearer = run;
+                        run = runs[i];
+                        runs[i] = nearer;
+                    }
+                    if (run.from < limit) {
+                        limit = run.from;
+                        meets = false;
+                    }
+                }
+            }
+            if (limit < before) rayQueryGenerateIntersectionEXT(rq, limit);
+        }
+
+        if (end.t <= from) return end;
+        float gap = TOUCHING * smallStep(ro + rd * end.t, BRICK(lastBrick).pitch);
+        if (end.t < limit - gap) {
+            end.what = around.tExit > end.t + gap ? MEDIUM_MEETS : MEDIUM_LEFT;
+            if (end.what == MEDIUM_MEETS) end.hit = around;
+            break;
+        }
+        if (meets || limit >= tMax) {
+            float share = clamp((limit - from) / (end.t - from), 0.0, 1.0);
+            end.absorb *= share;
+            end.scatter *= share;
+            end.t = limit;
+            end.what = meets ? MEDIUM_MEETS : MEDIUM_DARK;
+            if (meets) end.hit = other;
+            break;
+        }
+        vec3 depth = end.absorb + end.scatter;
+        float least = min(depth.x, min(depth.y, depth.z));
+        if (least >= MEDIUM_DARK_DEPTH) end.what = MEDIUM_DARK;
+        span = min(widest, 1.01 * (MEDIUM_DARK_DEPTH / max(least, 1e-6) - 1.0) * (end.t - from) + gap);
+    }
+    if (end.what == MEDIUM_ABSENT) end.what = MEDIUM_DARK;
+    if (end.what == MEDIUM_MEETS) return end;
+    end.hit.t = from;
+    end.hit.tExit = end.t;
+    end.hit.normal = vec3(0.0);
+    end.hit.brick = lastBrick;
+    end.hit.cell = ivec3(lastPlace & 7u, (lastPlace >> 3u) & 7u, (lastPlace >> 6u) & 7u);
+    end.hit.level = int(lastPlace >> 9u);
+    end.hit.pal = NO_PALETTE;
+    end.hit.frame = BRICK_INFO(lastBrick).frame;
+    return end;
+}
+
 uint brickPaletteExtent(uint flags) {
     return ((flags & PALETTE_FLAG_STATIC) != 0u ? BRICK_EXTENT_STATIC : 0u)
          | ((flags & PALETTE_FLAG_REUSE)  != 0u ? BRICK_EXTENT_REUSE  : 0u);
 }
-
-///@brief A voxel or coarse cell; cell -1 is none
-struct VoxelId {
-    uint brick;
-    int cell;
-};
 
 VoxelId brickVoxelId(uint b, ivec3 c, int level) {
     return VoxelId(b, int(BRICK_LOD_BASE[level]) + brickCellSlot(c, level));
