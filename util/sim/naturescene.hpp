@@ -36,8 +36,10 @@ using Grid::ColorRole;
 
 namespace cfg {
     // world
-    constexpr float worldHalf   = 5120.0f;
-    constexpr float groundHalf  = 5000.0f;
+    ///@property 10 km wide if true, else the 1 km in its middle, for quick tests
+    constexpr bool bigWorld     = false;
+    constexpr float worldHalf   = bigWorld ? 5120.0f : 512.0f;
+    constexpr float groundHalf  = bigWorld ? 5000.0f : 500.0f;
     constexpr float forestHalf  = 500.0f;
     constexpr float step        = 0.1f;    // terrain, water and stone
     constexpr float meadowHalf  = 48.0f;   // grass and flowers grow within this of the centre
@@ -691,7 +693,7 @@ namespace caverns {
             {Vec3(-950, -8, -64), 42.0f}, {Vec3(-1070, -13, -64), 18.0f}, {Vec3(-1260, -23, -66), 13.0f}, {Vec3(-1460, -18, -68), 16.0f},
             {Vec3(-1590, -13, -70), 45.0f}, {Vec3(-1710, -13, -70), 20.0f}};
         std::vector<Stretch> all;
-        for (size_t i = 0; i + 1 < way.size(); ++i) all.push_back({way[i].first, way[i + 1].first, way[i].second, way[i + 1].second});
+        for (size_t i = 0; i + 1 < way.size() && way[i + 1].first.x() - 1.3f * way[i + 1].second > -cfg::groundHalf; ++i) all.push_back({way[i].first, way[i + 1].first, way[i].second, way[i + 1].second});
         return all;
     }
     static const std::vector<Stretch>& stretches() {
@@ -1552,7 +1554,9 @@ struct Sight {
     Vec3 from, to;
 };
 
+///@brief Views of the lands around the middle, none in the 1 km world
 static std::vector<Sight> sights() {
+    if (!cfg::bigWorld) return {};
     const Vec3 hall = caverns::stretches()[4].b, end = caverns::stretches()[14].a;
     float shore = site::lakeShore - 400.0f;
     while (lakeReach(shore, 60.0f) < -40.0f) shore += 5.0f;

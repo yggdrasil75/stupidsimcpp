@@ -39,11 +39,20 @@ layout(std430, binding = BRICK_BINDING_BASE + 3) readonly buffer BrickPalette { 
 uint brickBank(uint b) { return BRICK_BANKS == 1u ? 0u : b >> BRICK_BANK_BITS; }
 uint brickInBank(uint b) { return BRICK_BANKS == 1u ? b : b & ((1u << BRICK_BANK_BITS) - 1u); }
 
-#define BRICK(b) brickBanks[nonuniformEXT(brickBank(b))].bricks[brickInBank(b)]
-#define BRICK_INFO(b) infoBanks[nonuniformEXT(brickBank(b))].infos[brickInBank(b)]
+bool inFirstBank(uint b) { return BRICK_BANKS == 1u || b < (1u << BRICK_BANK_BITS); }
+
+GPUBrick BRICK(uint b) {
+    if (inFirstBank(b)) return brickBanks[0].bricks[b];
+    return brickBanks[nonuniformEXT(brickBank(b))].bricks[brickInBank(b)];
+}
+
+GPUBrickInfo BRICK_INFO(uint b) {
+    if (inFirstBank(b)) return infoBanks[0].infos[b];
+    return infoBanks[nonuniformEXT(brickBank(b))].infos[brickInBank(b)];
+}
 
 uint brickMatWord(uint i) {
-    if (BRICK_BANKS == 1u) return matBanks[0].words[i];
+    if (BRICK_BANKS == 1u || i < (1u << BRICK_MAT_BANK_BITS)) return matBanks[0].words[i];
     return matBanks[nonuniformEXT(i >> BRICK_MAT_BANK_BITS)].words[i & ((1u << BRICK_MAT_BANK_BITS) - 1u)];
 }
 

@@ -730,7 +730,7 @@ private:
     }
 
     size_t memoryInUse() const {
-        return store_.nodesInUse() * sizeof(OctreeNode) + store_.points.memoryUsage(size - compactedCount_) + brickMemory() + packedBytes_;
+        return store_.nodesInUse() * sizeof(OctreeNode) + store_.points.memoryUsage(size - compactedCount_) + brickMemory() + packedBytes_ + vkCtx.brickKeptBytes;
     }
 
     void closeGaps(BrickObject& obj) {

@@ -1,5 +1,6 @@
 #pragma once
 #include <vulkan/vulkan.h>
+#include <bitset>
 #include <cstdlib>
 #include <chrono>
 
@@ -62,6 +63,7 @@ static constexpr std::array<int32_t, BRICK_LEVELS> BRICK_SPANS{1, 2, 4, 8, 64};
 static constexpr std::array<int, 4> BLEND_CELLS{1, 2, 4, 4};
 inline uint32_t brickFarMark(uint32_t level) { return level < 2 ? level : level - 1; }
 static constexpr uint32_t BRICK_MAX_BANKS = 16;
+static constexpr uint32_t BRICK_NO_DETAIL = 0xFFFFFFFFu;
 static constexpr uint64_t BRICK_GPU_BYTES = sizeof(GPUBrick) + sizeof(GPUBrickInfo);
 static constexpr float BRICK_REGION_VOXELS = 512.0f;
 static constexpr float BRICK_REGION_PITCHES = 8.0f;
@@ -144,6 +146,69 @@ inline Eigen::AlignedBox3f alignedBox(const GPUAabb& b) {
     return Eigen::AlignedBox3f(Vec3(b.minX, b.minY, b.minZ), Vec3(b.maxX, b.maxY, b.maxZ));
 }
 
+struct BrickTable {
+    static constexpr uint32_t NONE = UINT32_MAX;
+    Eigen::Vector3i low = Eigen::Vector3i::Zero();
+    std::vector<uint32_t> keys;
+    std::vector<uint32_t> slots = std::vector<uint32_t>(32, NONE);
+
+    uint32_t mask() const { return uint32_t(slots.size() / 2 - 1); }
+
+    uint32_t packed(const Eigen::Vector3i& brick) const {
+        const Eigen::Vector3i at = brick - low;
+        if ((at.array() < 0).any() || (at.array() > 1022).any()) return NONE;
+        return uint32_t(at.x()) | uint32_t(at.y()) << 10 | uint32_t(at.z()) << 20;
+    }
+
+    uint32_t slotOf(uint32_t key) const {
+        uint32_t h = key * 0x9E3779B1u;
+        for (h ^= h >> 16;; ++h) {
+            const uint32_t slot = 2 * (h & mask());
+            if (slots[slot] == key || slots[slot] == NONE) return slot;
+        }
+    }
+
+    uint32_t add(uint32_t key) {
+        uint32_t slot = slotOf(key);
+        if (slots[slot] == key) return slots[slot + 1];
+        keys.push_back(key);
+        slots[slot] = key;
+        slots[slot + 1] = uint32_t(keys.size() - 1);
+        if (keys.size() * 4 > slots.size()) {
+            slots.assign(slots.size() * 2, NONE);
+            for (uint32_t i = 0; i < keys.size(); ++i) {
+                slot = slotOf(keys[i]);
+                slots[slot] = keys[i];
+                slots[slot + 1] = i;
+            }
+        }
+        return uint32_t(keys.size() - 1);
+    }
+};
+
+struct BrickDetails {
+    struct Normals {
+        uint32_t table, tableMask, nodes, items, count;
+    };
+    struct Colors {
+        uint32_t table, tableMask, nodes, nodeCount, sources, stride, rounds;
+        std::vector<std::array<uint32_t, 4>> kinds;
+    };
+    std::vector<uint32_t> words;
+    std::vector<Normals> normals;
+    std::vector<Colors> colors;
+    std::vector<std::pair<uint32_t, uint32_t>> targets;
+    uint32_t banks = 0;
+
+    template<typename U>
+    uint32_t append(const std::vector<U>& data) {
+        const uint32_t at = uint32_t(words.size());
+        words.resize(at + data.size() * sizeof(U) / sizeof(uint32_t));
+        std::memcpy(words.data() + at, data.data(), data.size() * sizeof(U));
+        return at;
+    }
+};
+
 ///@brief One level of a region as the GPU gets it. Made when it is loaded and not kept
 struct BrickLevel {
     std::vector<GPUBrick> bricks;
@@ -152,11 +217,28 @@ struct BrickLevel {
     std::vector<uint32_t> matWords;
     ///@property Where each brick's palette data starts, and the end of the last one's
     std::vector<uint32_t> matAt;
+    BrickDetails details;
 
     size_t bytes() const { return bricks.size() * BRICK_GPU_BYTES + matWords.size() * sizeof(uint32_t); }
+
+    size_t bytesInRam() const { return bytes() + aabbs.size() * sizeof(GPUAabb) + (matAt.size() + details.words.size() + 2 * details.targets.size()) * sizeof(uint32_t); }
+
+    void lift() {
+        for (const std::pair<uint32_t, uint32_t>& t : details.targets) details.words[t.first] -= infos[t.second].detailOffset;
+        for (size_t k = 0; k < bricks.size(); ++k)
+            if (infos[k].detailOffset != BRICK_NO_DETAIL) infos[k].detailOffset -= bricks[k].data;
+    }
 };
 
 static constexpr uint32_t MATERIAL_WORDS = sizeof(GPUMaterial) / sizeof(uint32_t);
+
+struct BrickDetailPush {
+    uint64_t job = 0, scratch = 0, out = 0;
+    uint32_t outBase = 0, outUnits = 0;
+    uint32_t mode = 0, first = 0, count = 0;
+    uint32_t table = 0, tableMask = 0, nodes = 0, nodeCount = 0, items = 0, stride = 0;
+    uint32_t kind = 0, look = 0, links = 0, near = 0, nearNext = 0;
+};
 
 struct BrickPaletteRange {
     uint32_t at = 0;
@@ -225,222 +307,6 @@ struct BrickGPUData {
     BrickSurroundings touched;
 };
 
-static constexpr int NORMAL_MARGIN = BRICK_DIM;
-static constexpr int NORMAL_WINDOW = BRICK_DIM + 2 * NORMAL_MARGIN;
-static constexpr float NORMAL_RADII[2] = {7.5f, 4.5f};
-static constexpr uint32_t NORMAL_NONE = 0xFFFFu;
-static constexpr int NORMAL_STEPS = 63;
-static constexpr int NORMAL_MIDDLES = 8;
-static constexpr float NORMAL_FIRST_MIDDLE = -1.75f;
-static constexpr float NORMAL_STEP_FACE = 0.35f;
-static constexpr float NORMAL_LIFT = 1.5f;
-static constexpr uint32_t BRICK_NO_DETAIL = 0xFFFFFFFFu;
-
-///@brief Smooth objects with one voxel size, shaded as one surface
-using SmoothBody = std::vector<const BrickObject*>;
-
-///@brief The voxels in and around a brick, one row of bits along x per (y, z)
-struct NormalWindow {
-    uint32_t rows[NORMAL_WINDOW][NORMAL_WINDOW] = {};
-
-    NormalWindow(const BrickObject& obj, const BrickKey& key, const SmoothBody& body) {
-        for (const BrickObject* other : body) {
-            const Eigen::Vector3d shift = (obj.start - other->start) / double(obj.voxelSize);
-            const int lo[3] = {key.x * BRICK_DIM - NORMAL_MARGIN + int(std::lround(shift.x())),
-                               key.y * BRICK_DIM - NORMAL_MARGIN + int(std::lround(shift.y())),
-                               key.z * BRICK_DIM - NORMAL_MARGIN + int(std::lround(shift.z()))};
-            BrickKey first, last;
-            first.x = std::max(BrickObject::floorDiv(lo[0]), other->keyMin.x);
-            first.y = std::max(BrickObject::floorDiv(lo[1]), other->keyMin.y);
-            first.z = std::max(BrickObject::floorDiv(lo[2]), other->keyMin.z);
-            last.x = std::min(BrickObject::floorDiv(lo[0] + NORMAL_WINDOW - 1), other->keyMax.x);
-            last.y = std::min(BrickObject::floorDiv(lo[1] + NORMAL_WINDOW - 1), other->keyMax.y);
-            last.z = std::min(BrickObject::floorDiv(lo[2] + NORMAL_WINDOW - 1), other->keyMax.z);
-            for (int z = first.z; z <= last.z; ++z)
-                for (int y = first.y; y <= last.y; ++y)
-                    for (int x = first.x; x <= last.x; ++x)
-                        if (const Brick* b = other->findBrick(BrickKey{x, y, z}))
-                            add(*b, x * BRICK_DIM - lo[0], y * BRICK_DIM - lo[1], z * BRICK_DIM - lo[2]);
-        }
-    }
-
-    bool filled(const Eigen::Vector3i& at) const { return (rows[at.z()][at.y()] >> at.x()) & 1u; }
-
-    void add(const Brick& b, int atX, int atY, int atZ) {
-        for (int z = std::max(0, -atZ); z < BRICK_DIM && z + atZ < NORMAL_WINDOW; ++z)
-            for (int y = std::max(0, -atY); y < BRICK_DIM && y + atY < NORMAL_WINDOW; ++y) {
-                const uint32_t bits = uint32_t(b.occ[z] >> (y * BRICK_DIM)) & 0xFFu;
-                rows[z + atZ][y + atY] |= atX >= 0 ? bits << atX : bits >> -atX;
-            }
-    }
-};
-
-///@brief Count, sum of x and sum of x^2 of the bits in a byte
-struct ByteMoments {
-    uint8_t count[256] = {}, sum[256] = {}, squares[256] = {};
-    constexpr ByteMoments() {
-        for (int v = 0; v < 256; ++v)
-            for (int x = 0; x < 8; ++x)
-                if ((v >> x) & 1) {
-                    ++count[v];
-                    sum[v] += uint8_t(x);
-                    squares[v] += uint8_t(x * x);
-                }
-    }
-};
-static constexpr ByteMoments BYTE_MOMENTS;
-
-///@brief How many of the 8 cells around a point, `off` from a corner between cells, are filled
-inline int filledAround(const NormalWindow& w, const Eigen::Vector3i& corner, const Vec3& off) {
-    const Eigen::Vector3i at = corner + off.array().round().matrix().cast<int>();
-    int filled = 0;
-    for (int z = -1; z < 1; ++z)
-        for (int y = -1; y < 1; ++y) filled += std::popcount((w.rows[at.z() + z][at.y() + y] >> (at.x() - 1)) & 3u);
-    return filled;
-}
-
-inline bool surfaceDirection(const NormalWindow& w, const Eigen::Vector3i& c, float radius, Vec3& n, float& middle) {
-    const int reach = int(radius + 0.5f);
-    float count = 0.0f;
-    Vec3 sum = Vec3::Zero();
-    Eigen::Matrix3f squares = Eigen::Matrix3f::Zero();
-    for (int z = -reach; z < reach; ++z)
-        for (int y = -reach; y < reach; ++y) {
-            const float dz = float(z) + 0.5f, dy = float(y) + 0.5f;
-            const float left = radius * radius - dz * dz - dy * dy;
-            if (left <= 0.0f) continue;
-            const int half = int(std::sqrt(left) + 0.5f);
-            if (half == 0) continue;
-            const uint32_t bits = (w.rows[c.z() + z][c.y() + y] >> (c.x() - half)) & ((1u << (2 * half)) - 1u);
-            if (bits == 0u) continue;
-            const uint32_t a = bits & 0xFFu, b = bits >> 8;
-            const float k = float(BYTE_MOMENTS.count[a] + BYTE_MOMENTS.count[b]);
-            const float sx = float(BYTE_MOMENTS.sum[a] + BYTE_MOMENTS.sum[b] + 8 * BYTE_MOMENTS.count[b]);
-            const float sxx = float(BYTE_MOMENTS.squares[a] + BYTE_MOMENTS.squares[b] + 16 * BYTE_MOMENTS.sum[b] + 64 * BYTE_MOMENTS.count[b]);
-            const float from = 0.5f - float(half);
-            const float x1 = sx + from * k;
-            count += k;
-            sum += Vec3(x1, k * dy, k * dz);
-            squares(0, 0) += sxx + 2.0f * from * sx + from * from * k;
-            squares(1, 0) += x1 * dy;
-            squares(2, 0) += x1 * dz;
-            squares(1, 1) += k * dy * dy;
-            squares(2, 1) += k * dy * dz;
-            squares(2, 2) += k * dz * dz;
-        }
-    if (count < 4.0f) return false;
-    const Vec3 mean = sum / count;
-    Eigen::Matrix3f spread = squares / count - mean * mean.transpose();
-    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> axes;
-    axes.computeDirect(spread);
-    if (axes.eigenvalues()[0] < 0.5f * axes.eigenvalues()[1]) {
-        n = axes.eigenvectors().col(0);
-        middle = n.dot(mean);
-        return true;
-    }
-    if (radius > NORMAL_RADII[1] || mean.norm() < 0.3f) return false;
-    n = mean.normalized();
-    middle = n.dot(mean);
-    return filledAround(w, c, n * 1.5f) != filledAround(w, c, n * -1.5f);
-}
-
-inline float openSide(const NormalWindow& w, const Eigen::Vector3i& open, const Vec3& n) {
-    float side = 0.0f;
-    for (int z = -2; z <= 2; ++z)
-        for (int y = -2; y <= 2; ++y)
-            for (uint32_t bits = (w.rows[open.z() + z][open.y() + y] >> (open.x() - 2)) & 0x1Fu; bits; bits &= bits - 1u)
-                side -= n.x() * float(std::countr_zero(bits) - 2) + n.y() * float(y) + n.z() * float(z);
-    return side;
-}
-
-inline int surfaceMiddle(const NormalWindow& w, const Eigen::Vector3i& c, const Vec3& n, float guess, bool& unsure) {
-    int wrong[NORMAL_MIDDLES] = {};
-    for (int i = 0; i < 8; ++i) {
-        const Eigen::Vector3i at = c + Eigen::Vector3i(i & 1, (i >> 1) & 1, i >> 2) - Eigen::Vector3i::Ones();
-        if (!w.filled(at)) continue;
-        for (int f = 0; f < 6; ++f) {
-            if (std::abs(n[f >> 1]) >= NORMAL_STEP_FACE) continue;
-            Eigen::Vector3i open = at;
-            open[f >> 1] += (f & 1) ? 1 : -1;
-            if (w.filled(open)) continue;
-            const float side = openSide(w, open, n);
-            const float along = n.dot((open - c).cast<float>() + Vec3::Constant(0.5f));
-            for (int m = 0; m < NORMAL_MIDDLES; ++m) wrong[m] += (along > NORMAL_FIRST_MIDDLE + 0.5f * float(m)) != (side > 0.0f);
-        }
-    }
-    const float start = (guess - NORMAL_FIRST_MIDDLE) * 2.0f;
-    int best = 0;
-    for (int m = 1; m < NORMAL_MIDDLES; ++m)
-        if (wrong[m] < wrong[best] || (wrong[m] == wrong[best] && std::abs(float(m) - start) < std::abs(float(best) - start))) best = m;
-    unsure = wrong[best] > 0;
-    return best;
-}
-
-inline bool pointsIntoNextBrick(const NormalWindow& w, const Eigen::Vector3i& c, const Vec3& axis, int middle, float smoothness) {
-    for (int i = 0; i < 8; ++i) {
-        const Eigen::Vector3i at = c + Eigen::Vector3i(i & 1, (i >> 1) & 1, i >> 2) - Eigen::Vector3i::Ones();
-        if (!w.filled(at)) continue;
-        for (int f = 0; f < 6; ++f) {
-            const Eigen::Vector3i face = Eigen::Vector3i::Unit(f >> 1) * ((f & 1) ? 1 : -1);
-            if (w.filled(at + face)) continue;
-            float along = axis.dot(face.cast<float>());
-            if (std::abs(along) < NORMAL_STEP_FACE) along = axis.dot((at + face - c).cast<float>() + Vec3::Constant(0.5f)) - NORMAL_FIRST_MIDDLE - 0.5f * float(middle);
-            const Vec3 n = along < 0.0f ? Vec3(-axis) : axis;
-            const Vec3 to = (face.cast<float>() * (1.0f - smoothness) + n * smoothness).normalized() * NORMAL_LIFT + face.cast<float>() * 0.5f;
-            const Eigen::Vector3i above = at + (to.array() + 0.5f).floor().matrix().cast<int>();
-            const Eigen::Array3i inBrick = above.array() - NORMAL_MARGIN;
-            if ((inBrick < 0 || inBrick >= BRICK_DIM).any() && w.filled(above)) return true;
-        }
-    }
-    return false;
-}
-
-inline uint32_t packAxis(Vec3& n) {
-    if (n.z() < 0.0f) n = -n;
-    n /= n.cwiseAbs().sum();
-    const float half = 0.5f * float(NORMAL_STEPS - 1);
-    const int u = int(std::lround((n.x() + n.y() + 1.0f) * half)), v = int(std::lround((n.x() - n.y() + 1.0f) * half));
-    const float a = float(u) / half - 1.0f, b = float(v) / half - 1.0f;
-    n = Vec3(0.5f * (a + b), 0.5f * (a - b), 1.0f - std::max(std::abs(a), std::abs(b))).normalized();
-    return uint32_t(u * NORMAL_STEPS + v);
-}
-
-inline void brickSmoothNormals(const BrickObject& obj, const Brick& b, const SmoothBody& body, std::vector<uint32_t>& words) {
-    if (b.count == 0) return;
-    if (words.empty()) words.push_back(0u);
-    words[0] |= uint32_t(std::lround(obj.smoothness * 255.0f));
-    const NormalWindow w(obj, b.key, body);
-    uint32_t cell = 0;
-    for (int z = 0; z < BRICK_DIM; z += 2)
-        for (int y = 0; y < BRICK_DIM; y += 2)
-            for (int x = 0; x < BRICK_DIM; x += 2) {
-                const Eigen::Vector3i c = Eigen::Vector3i(x, y, z) + Eigen::Vector3i::Constant(NORMAL_MARGIN + 1);
-                uint32_t inside = 0u, around = ~0u;
-                for (int k = -2; k < 2; ++k)
-                    for (int j = -2; j < 2; ++j) {
-                        const uint32_t bits = w.rows[c.z() + k][c.y() + j] >> (c.x() - 2);
-                        around &= bits;
-                    }
-                for (int k = 0; k < 2; ++k) inside |= uint32_t(b.occ[z + k] >> (y * BRICK_DIM + x)) & 0x303u;
-                if (inside == 0u) continue;
-                Vec3 n;
-                float middle;
-                uint32_t packed = NORMAL_NONE;
-                if ((around & 0xFu) != 0xFu
-                    && (surfaceDirection(w, c, NORMAL_RADII[0], n, middle) || surfaceDirection(w, c, NORMAL_RADII[1], n, middle))) {
-                    if (n.z() < 0.0f) middle = -middle;
-                    const uint32_t axis = packAxis(n);
-                    bool unsure;
-                    const int divide = surfaceMiddle(w, c, n, middle, unsure);
-                    unsure = unsure || pointsIntoNextBrick(w, c, n, divide, obj.smoothness);
-                    packed = (axis * NORMAL_MIDDLES + uint32_t(divide)) * 2u + uint32_t(unsure);
-                }
-                if ((cell & 1u) == 0u) words.push_back(NORMAL_NONE << 16);
-                words.back() = (cell & 1u) ? (words.back() & 0xFFFFu) | (packed << 16) : (words.back() | packed);
-                ++cell;
-            }
-}
-
 inline int32_t brickFloorDiv(int32_t a, int32_t b) {
     return a >= 0 ? a / b : -((-a + b - 1) / b);
 }
@@ -465,122 +331,7 @@ inline uint32_t blendPart(const PaletteEntry& p, const GPUMaterial& m, BlendKind
     return parts[int(kind)];
 }
 
-struct BlendSource {
-    Vec3 at = Vec3::Zero();
-    std::array<Eigen::Vector4f, BLEND_KINDS> look = {Eigen::Vector4f::Zero(), Eigen::Vector4f::Zero(), Eigen::Vector4f::Zero(), Eigen::Vector4f::Zero()};
-    float count = 0.0f;
-};
-
-static constexpr int BLEND_NEAREST = 6;
 static constexpr uint32_t BLEND_CORNERS = 8;
-
-struct BlendNearest {
-    uint32_t source[BLEND_NEAREST];
-    float distance[BLEND_NEAREST];
-    int count = 0;
-
-    bool add(uint32_t s, float d) {
-        int at = 0;
-        while (at < count && source[at] != s) ++at;
-        if (at < count) {
-            if (d >= distance[at] - 1e-3f) return false;
-        } else {
-            if (count == BLEND_NEAREST && d >= distance[count - 1] - 1e-3f) return false;
-            if (count < BLEND_NEAREST) ++count;
-            at = count - 1;
-        }
-        for (; at > 0 && distance[at - 1] > d; --at) {
-            source[at] = source[at - 1];
-            distance[at] = distance[at - 1];
-        }
-        source[at] = s;
-        distance[at] = d;
-        return true;
-    }
-
-    Eigen::Vector4f mix(const std::vector<BlendSource>& sources, BlendKind kind) const {
-        const float reach = count == BLEND_NEAREST ? distance[count - 1] + 0.5f : std::numeric_limits<float>::infinity();
-        Eigen::Vector4f sum = Eigen::Vector4f::Zero();
-        float total = 0.0f;
-        for (int i = 0; i < count; ++i) {
-            const float root = 1.0f / (distance[i] + 0.5f) - 1.0f / reach;
-            const float weight = root * root + 1e-12f;
-            sum += sources[source[i]].look[int(kind)] * weight;
-            total += weight;
-        }
-        return sum / total;
-    }
-};
-
-inline Vec3 brickCenter(const BrickKey& k) {
-    return (Vec3(float(k.x), float(k.y), float(k.z)) + Vec3::Constant(0.5f)) * float(BRICK_DIM);
-}
-
-using BrickNeighbors = std::array<uint32_t, 27>;
-
-inline std::vector<BlendNearest> spreadBlendSources(const std::vector<Vec3>& centers, const std::vector<BrickNeighbors>& neighbors,
-                                                     const std::vector<BlendSource>& sources, const std::vector<uint8_t>& wanted) {
-    const uint32_t count = uint32_t(centers.size());
-    std::vector<BlendNearest> nearest(count);
-    std::vector<uint32_t> changed, reached, with;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (sources[i].count == 0.0f) continue;
-        nearest[i].add(i, (centers[i] - sources[i].at).norm());
-        changed.push_back(i);
-    }
-    with = changed;
-    if (with.empty()) return nearest;
-    std::vector<uint32_t> round(count, 0u);
-    std::vector<BlendNearest> next;
-    std::vector<uint8_t> grew;
-    for (uint32_t r = 1; !changed.empty(); ++r) {
-        reached.clear();
-        for (uint32_t i : changed)
-            for (uint32_t n : neighbors[i])
-                if (n != UINT32_MAX && round[n] != r) {
-                    round[n] = r;
-                    reached.push_back(n);
-                }
-        next.resize(reached.size());
-        grew.assign(reached.size(), 0u);
-        #pragma omp parallel for schedule(dynamic, 256)
-        for (size_t k = 0; k < reached.size(); ++k) {
-            next[k] = nearest[reached[k]];
-            const Vec3 center = centers[reached[k]];
-            for (uint32_t n : neighbors[reached[k]]) {
-                if (n == UINT32_MAX || n == reached[k]) continue;
-                const float step = (centers[n] - center).norm();
-                for (int s = 0; s < nearest[n].count; ++s) {
-                    const uint32_t from = nearest[n].source[s];
-                    const float d = from == n ? (sources[n].at - center).norm() : nearest[n].distance[s] + step;
-                    if (next[k].add(from, d)) grew[k] = 1u;
-                }
-            }
-        }
-        changed.clear();
-        for (size_t k = 0; k < reached.size(); ++k) {
-            if (!grew[k]) continue;
-            nearest[reached[k]] = next[k];
-            changed.push_back(reached[k]);
-        }
-    }
-    std::vector<uint32_t> part;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!wanted[i] || nearest[i].count > 0) continue;
-        BlendNearest straight;
-        for (uint32_t s : with) straight.add(s, (sources[s].at - centers[i]).norm());
-        part.assign(1, i);
-        nearest[i] = straight;
-        for (size_t k = 0; k < part.size(); ++k)
-            for (uint32_t n : neighbors[part[k]])
-                if (n != UINT32_MAX && nearest[n].count == 0) {
-                    for (int s = 0; s < straight.count; ++s)
-                        nearest[n].add(straight.source[s], (sources[straight.source[s]].at - centers[n]).norm());
-                    part.push_back(n);
-                }
-    }
-    return nearest;
-}
 
 inline std::array<uint32_t, BLEND_KINDS> brickBlendedGroups(const BrickObject& obj, bool& follows) {
     std::array<uint32_t, BLEND_KINDS> blended{};
@@ -613,100 +364,165 @@ inline void brickBlendHeader(uint32_t kinds, std::vector<uint32_t>& words) {
     if (kinds >> 16) words.push_back(kinds >> 16);
 }
 
-///@brief Works out the blended colors and materials of some bricks of an object
-///@param part The bricks to look for colors in, the ones to work out first
-///@param inner How many of them to work out
-///@param reach How far around those the part goes, in voxels
-///@param out Receives them, by place in part
-///@return Whether colors from further away could not have changed anything
-inline bool brickBlendColors(const BrickObject& obj, const std::vector<uint32_t>& part, size_t inner, float reach, std::vector<std::vector<uint32_t>>& out) {
+struct BlendSet {
+    bool material;
+    int group;
+    std::vector<int> kinds;
+};
+
+inline std::vector<BlendSet> brickBlendSets(const BrickObject& obj) {
     bool follows;
     const std::array<uint32_t, BLEND_KINDS> blended = brickBlendedGroups(obj, follows);
-    const size_t count = part.size();
-    bool enough = true;
-    std::unordered_map<uint32_t, uint32_t> placeOf(count * 2);
-    std::vector<Vec3> centers(count);
-    for (size_t i = 0; i < count; ++i) {
-        placeOf.emplace(part[i], uint32_t(i));
-        centers[i] = brickCenter(obj.bricks[part[i]].key);
+    std::vector<BlendSet> sets;
+    for (int group = 0; group < COLOR_GROUPS; ++group) {
+        BlendSet color{false, group, {}}, material{true, group, {}};
+        if ((blended[0] >> group) & 1u) color.kinds.push_back(0);
+        for (int k = 1; k < BLEND_KINDS; ++k)
+            if ((blended[k] >> group) & 1u) (follows && !color.kinds.empty() ? color : material).kinds.push_back(k);
+        if (!color.kinds.empty()) sets.push_back(color);
+        if (!material.kinds.empty()) sets.push_back(material);
     }
-    std::vector<BrickNeighbors> neighbors(count);
-    #pragma omp parallel for schedule(dynamic, 256)
-    for (size_t i = 0; i < count; ++i)
-        for (int n = 0; n < 27; ++n) {
-            const BrickKey& k = obj.bricks[part[i]].key;
-            const uint32_t at = obj.indexOf(BrickKey{k.x + n % 3 - 1, k.y + (n / 3) % 3 - 1, k.z + n / 9 - 1});
-            const std::unordered_map<uint32_t, uint32_t>::const_iterator known = at == INVALID_IDX ? placeOf.end() : placeOf.find(at);
-            neighbors[i][n] = known == placeOf.end() ? UINT32_MAX : known->second;
-        }
-    std::vector<uint8_t> wanted(count);
-    std::vector<BlendSource> sources(count);
-    std::vector<BlendNearest> nearest;
-    std::vector<std::array<std::vector<uint32_t>, BLEND_KINDS>> corners(inner);
-    std::vector<uint32_t> kinds(inner, 0u);
-    for (int step = 0; step < BLEND_KINDS * COLOR_GROUPS; ++step) {
-        const int group = step / BLEND_KINDS, k = step % BLEND_KINDS;
-        const bool material = k > 0;
-        if (!((blended[k] >> group) & 1u)) continue;
-        const bool known = material && ((follows && ((blended[0] >> group) & 1u)) || (k > 1 && ((blended[1] >> group) & 1u)) || (k > 2 && ((blended[2] >> group) & 1u)));
-        #pragma omp parallel for schedule(dynamic, 256) if(!known)
-        for (size_t i = 0; i < (known ? 0 : count); ++i) {
-            const Brick& b = obj.bricks[part[i]];
-            BlendSource source;
-            wanted[i] = 0u;
-            for (int w = 0; w < BRICK_OCC_WORDS; ++w)
-                for (uint64_t bits = b.occ[w]; bits != 0u; bits &= bits - 1u) {
-                    const int cell = w * 64 + std::countr_zero(bits);
-                    const PaletteEntry& p = obj.palette[b.matAt(cell)];
-                    if ((material ? materialGroupOf(p.flags) : colorGroupOf(p.flags)) != group) continue;
-                    const ColorRole role = material ? materialRoleOf(p.flags) : colorRoleOf(p.flags);
-                    if (role == ColorRole::BLENDED) wanted[i] = 1u;
-                    if (role != ColorRole::SPREADS) continue;
-                    source.at += Vec3(float(cell % BRICK_DIM), float((cell / BRICK_DIM) % BRICK_DIM), float(cell / (BRICK_DIM * BRICK_DIM)));
-                    const GPUMaterial& m = obj.materials[obj.materialOf[b.matAt(cell)]];
-                    for (int n = 0; n < BLEND_KINDS; ++n) source.look[n] += unpackBlend(blendPart(p, m, BlendKind(n)), BlendKind(n));
-                    source.count += 1.0f;
-                }
-            if (source.count > 0.0f) {
-                source.at = source.at / source.count + centers[i] - Vec3::Constant(0.5f * BRICK_DIM - 0.5f);
-                for (Eigen::Vector4f& v : source.look) v /= source.count;
-            }
-            sources[i] = source;
-        }
-        if (!known) nearest = spreadBlendSources(centers, neighbors, sources, wanted);
-        for (size_t i = 0; i < inner && enough; ++i)
-            if (wanted[i] && (nearest[i].count < BLEND_NEAREST || nearest[i].distance[BLEND_NEAREST - 1] > reach)) enough = false;
-        #pragma omp parallel for schedule(dynamic, 256)
-        for (size_t i = 0; i < inner; ++i) {
-            if (!wanted[i] || nearest[i].count == 0) continue;
-            kinds[i] |= 1u << (k * COLOR_GROUPS + group);
-            for (uint32_t c = 0; c < BLEND_CORNERS; ++c) {
-                const int cx = c & 1, cy = (c >> 1) & 1, cz = c >> 2;
-                const Vec3 corner = centers[i] + (Vec3(float(cx), float(cy), float(cz)) - Vec3::Constant(0.5f)) * float(BRICK_DIM);
-                BlendNearest around;
-                for (int n = 0; n < 8; ++n) {
-                    const uint32_t b = neighbors[i][(cx + (n & 1)) + 3 * (cy + ((n >> 1) & 1)) + 9 * (cz + (n >> 2))];
-                    if (b == UINT32_MAX) continue;
-                    for (int s = 0; s < nearest[b].count; ++s) {
-                        const uint32_t from = nearest[b].source[s];
-                        const float straight = (sources[from].at - centers[b]).norm();
-                        const float detour = nearest[b].distance[s] / std::max(straight, 1e-3f);
-                        around.add(from, (sources[from].at - corner).norm() * std::max(detour, 1.0f));
-                    }
-                }
-                corners[i][k].push_back(packBlend(around.mix(sources, BlendKind(k)), BlendKind(k)));
-            }
-        }
-    }
-    for (size_t i = 0; i < inner; ++i) {
-        if (kinds[i] == 0u) continue;
-        brickBlendHeader(kinds[i], out[i]);
-        for (const std::vector<uint32_t>& c : corners[i]) out[i].insert(out[i].end(), c.begin(), c.end());
-    }
-    return enough;
+    return sets;
 }
 
-inline std::vector<std::vector<uint32_t>> brickOwnColors(const BrickObject& obj, const std::vector<uint32_t>& bricks, std::vector<uint32_t>& lacking) {
+inline std::vector<uint32_t> brickSpreadColors(const BrickObject& obj, const std::vector<uint32_t>& part, const std::vector<uint32_t>& places, uint32_t rounds, BrickDetails& details) {
+    constexpr uint32_t HAS_SOURCE = 1u << 30;
+    const std::vector<BlendSet> sets = brickBlendSets(obj);
+    const size_t inner = places.size();
+    std::vector<uint32_t> kinds(inner, 0u);
+    BrickTable table;
+    table.low.setConstant(INT32_MAX);
+    for (uint32_t i : part) table.low = table.low.cwiseMin(Eigen::Vector3i(obj.bricks[i].key.x, obj.bricks[i].key.y, obj.bricks[i].key.z));
+    for (uint32_t i : part) table.add(table.packed(Eigen::Vector3i(obj.bricks[i].key.x, obj.bricks[i].key.y, obj.bricks[i].key.z)));
+    struct Look {
+        uint32_t gives = 0, takes = 0;
+        std::array<Eigen::Vector4f, BLEND_KINDS> parts;
+    };
+    std::vector<Look> looks(obj.palette.size());
+    for (size_t p = 1; p < std::min(looks.size(), obj.materialOf.size()); ++p) {
+        const PaletteEntry& e = obj.palette[p];
+        if (e == PaletteEntry{}) continue;
+        for (size_t s = 0; s < sets.size(); ++s) {
+            if ((sets[s].material ? materialGroupOf(e.flags) : colorGroupOf(e.flags)) != sets[s].group) continue;
+            const ColorRole role = sets[s].material ? materialRoleOf(e.flags) : colorRoleOf(e.flags);
+            looks[p].gives |= uint32_t(role == ColorRole::SPREADS) << s;
+            looks[p].takes |= uint32_t(role == ColorRole::BLENDED) << s;
+        }
+        for (int k = 0; k < BLEND_KINDS; ++k) looks[p].parts[k] = unpackBlend(blendPart(e, obj.materials[obj.materialOf[p]], BlendKind(k)), BlendKind(k));
+    }
+    std::vector<std::vector<uint32_t>> sources(sets.size());
+    for (size_t s = 0; s < sets.size(); ++s) sources[s].assign(part.size() * (1 + sets[s].kinds.size()), 0u);
+    std::vector<uint32_t> takes(part.size(), 0u);
+    #pragma omp parallel for schedule(dynamic, 256)
+    for (size_t i = 0; i < part.size(); ++i) {
+        const Brick& b = obj.bricks[part[i]];
+        std::array<Eigen::Vector4i, BRICK_PALETTE_MAX + 1> sums;
+        std::array<uint8_t, BRICK_PALETTE_MAX + 1> used;
+        std::bitset<BRICK_PALETTE_MAX + 1> has;
+        int count = 0;
+        for (int w = 0; w < BRICK_OCC_WORDS; ++w)
+            for (uint64_t bits = b.occ[w]; bits != 0u; bits &= bits - 1u) {
+                const int cell = std::countr_zero(bits);
+                const uint8_t p = b.matAt(w * 64 + cell);
+                if (!has[p]) {
+                    has[p] = true;
+                    sums[p].setZero();
+                    used[count++] = p;
+                }
+                sums[p] += Eigen::Vector4i(cell % BRICK_DIM, cell / BRICK_DIM, w, 1);
+            }
+        for (int u = 0; u < count; ++u) takes[i] |= looks[used[u]].takes;
+        for (size_t s = 0; s < sets.size(); ++s) {
+            Eigen::Vector4f at = Eigen::Vector4f::Zero();
+            std::array<Eigen::Vector4f, BLEND_KINDS> mean;
+            mean.fill(Eigen::Vector4f::Zero());
+            for (int u = 0; u < count; ++u) {
+                const Look& look = looks[used[u]];
+                if (!((look.gives >> s) & 1u)) continue;
+                at += sums[used[u]].cast<float>();
+                for (int k : sets[s].kinds) mean[k] += look.parts[k] * float(sums[used[u]].w());
+            }
+            if (at.w() == 0.0f) continue;
+            uint32_t* const to = &sources[s][i * (1 + sets[s].kinds.size())];
+            const Eigen::Vector3i place = ((at.head<3>() / at.w() + Vec3::Constant(0.5f)) * (1023.0f / BRICK_DIM)).array().round().matrix().cast<int>();
+            to[0] = uint32_t(place.x()) | uint32_t(place.y()) << 10 | uint32_t(place.z()) << 20 | HAS_SOURCE;
+            for (size_t k = 0; k < sets[s].kinds.size(); ++k) to[1 + k] = packBlend(mean[sets[s].kinds[k]] / at.w(), BlendKind(sets[s].kinds[k]));
+        }
+    }
+    uint32_t any = 0u;
+    for (size_t s = 0; s < sets.size(); ++s)
+        for (size_t i = 0; i < sources[s].size() && !((any >> s) & 1u); i += 1 + sets[s].kinds.size()) any |= uint32_t(sources[s][i] != 0u) << s;
+    for (size_t i = 0; i < inner; ++i)
+        for (uint32_t left = takes[i] & any; left != 0u; left &= left - 1u)
+            for (int k : sets[std::countr_zero(left)].kinds) kinds[i] |= 1u << (k * COLOR_GROUPS + sets[std::countr_zero(left)].group);
+    const uint32_t slots = details.append(table.slots), nodes = details.append(table.keys);
+    for (size_t s = 0; s < sets.size(); ++s) {
+        BrickDetails::Colors job{slots, table.mask(), nodes, uint32_t(part.size()), 0, uint32_t(1 + sets[s].kinds.size()), rounds, {}};
+        for (size_t k = 0; k < sets[s].kinds.size(); ++k) {
+            const uint32_t kind = uint32_t(sets[s].kinds[k] * COLOR_GROUPS + sets[s].group), list = uint32_t(details.words.size());
+            for (size_t i = 0; i < inner; ++i) {
+                if (!((kinds[i] >> kind) & 1u)) continue;
+                details.words.push_back(uint32_t(i));
+                details.targets.push_back({uint32_t(details.words.size()), places[i]});
+                details.words.push_back((kinds[i] >> 16 ? 2u : 1u) + BLEND_CORNERS * uint32_t(std::popcount(kinds[i] & ((1u << kind) - 1u))));
+            }
+            const uint32_t count = (uint32_t(details.words.size()) - list) / 2;
+            if (count > 0) job.kinds.push_back({uint32_t(sets[s].kinds[k]), uint32_t(1 + k), list, count});
+        }
+        if (job.kinds.empty()) continue;
+        job.sources = details.append(sources[s]);
+        details.colors.push_back(std::move(job));
+    }
+    return kinds;
+}
+
+struct SmoothWindow {
+    const BrickObject* lattice;
+    Eigen::Vector3i low, high;
+    BrickTable table;
+    std::vector<std::array<uint64_t, BRICK_OCC_WORDS>> occ;
+
+    SmoothWindow(const BrickObject& obj, const BrickRegion& reg) : lattice(&obj) {
+        constexpr int MARGIN = 2;
+        const Eigen::Vector3d from = (worldMeters(reg.offset) - obj.start) / double(obj.voxelSize * BRICK_DIM);
+        low = from.array().floor().matrix().cast<int>() - Eigen::Vector3i::Constant(MARGIN);
+        high = (from.array() + double(reg.size / (obj.voxelSize * BRICK_DIM))).ceil().matrix().cast<int>() + Eigen::Vector3i::Constant(MARGIN);
+        table.low = low - Eigen::Vector3i::Constant(MARGIN);
+    }
+
+    Eigen::Vector3i cellOf(const BrickObject& obj, const BrickKey& k) const {
+        const Eigen::Vector3d shift = (obj.start - lattice->start) / double(lattice->voxelSize);
+        return BrickObject::firstCell(k) + shift.array().round().matrix().cast<int>();
+    }
+
+    std::array<uint64_t, BRICK_OCC_WORDS>& at(const Eigen::Vector3i& brick) {
+        const uint32_t node = table.add(table.packed(brick));
+        if (node == occ.size()) occ.push_back({});
+        return occ[node];
+    }
+
+    void add(const BrickObject& obj, const Brick& b) {
+        const Eigen::Vector3i cell = cellOf(obj, b.key),
+                              in(cell.x() & 7, cell.y() & 7, cell.z() & 7), brick = (cell - in) / BRICK_DIM;
+        if ((brick.array() < low.array()).any() || (brick.array() > high.array()).any()) return;
+        if (in.isZero()) {
+            std::array<uint64_t, BRICK_OCC_WORDS>& to = at(brick);
+            for (int z = 0; z < BRICK_DIM; ++z) to[z] |= b.occ[z];
+            return;
+        }
+        for (int z = 0; z < BRICK_DIM; ++z)
+            for (int y = 0; y < BRICK_DIM; ++y) {
+                const uint64_t row = (b.occ[z] >> (y * BRICK_DIM) & 0xFFu) << in.x();
+                const int toY = y + in.y(), toZ = z + in.z();
+                for (int x = 0; x < 2; ++x) {
+                    const uint64_t part = row >> (x * BRICK_DIM) & 0xFFu;
+                    if (part != 0u) at(brick + Eigen::Vector3i(x, toY >> 3, toZ >> 3))[toZ & 7] |= part << ((toY & 7) * BRICK_DIM);
+                }
+            }
+    }
+};
+
+inline std::vector<std::vector<uint32_t>> brickOwnColors(const BrickObject& obj, const std::vector<uint32_t>& bricks) {
     constexpr int KINDS = BLEND_KINDS * COLOR_GROUPS;
     bool follows;
     const std::array<uint32_t, BLEND_KINDS> blended = brickBlendedGroups(obj, follows);
@@ -744,7 +560,7 @@ inline std::vector<std::vector<uint32_t>> brickOwnColors(const BrickObject& obj,
         }
         uint32_t mean(int kind) const { return packBlend(sums[kind] / counts[kind], BlendKind(kind / COLOR_GROUPS)); }
     };
-    constexpr std::array<int, 4> WIDER{1, 2, 4, 6};
+    constexpr std::array<int, 5> WIDER{1, 2, 4, 6, 31};
     std::array<std::unordered_map<BrickKey, Means, BrickKeyHash>, WIDER.size()> cells;
     std::vector<uint32_t> needs(bricks.size(), 0u);
     std::vector<Means> own(bricks.size());
@@ -774,7 +590,6 @@ inline std::vector<std::vector<uint32_t>> brickOwnColors(const BrickObject& obj,
         const BrickKey& k = obj.bricks[bricks[i]].key;
         uint32_t kinds = needs[i] & own[i].has;
         std::vector<uint32_t> means;
-        bool all = true;
         for (uint32_t left = needs[i]; left != 0u; left &= left - 1u) {
             const int kind = std::countr_zero(left);
             if ((own[i].has >> kind) & 1u) {
@@ -786,12 +601,10 @@ inline std::vector<std::vector<uint32_t>> brickOwnColors(const BrickObject& obj,
                 const Means& wide = cells[w].at(BrickKey{k.x >> WIDER[w], k.y >> WIDER[w], k.z >> WIDER[w]});
                 if ((wide.has >> kind) & 1u) cell = &wide;
             }
-            all = all && cell;
             if (!cell) continue;
             kinds |= 1u << kind;
             means.push_back(cell->mean(kind));
         }
-        if (!all) lacking.push_back(uint32_t(i));
         if (kinds == 0u) continue;
         brickBlendHeader(kinds, out[i]);
         for (uint32_t mean : means) out[i].insert(out[i].end(), BLEND_CORNERS, mean);
@@ -860,13 +673,6 @@ inline bool sameSmoothBody(const BrickObject& a, const BrickObject& b) {
     return b.smoothness > 0.0f && std::abs(a.voxelSize - b.voxelSize) < 1e-3f * a.voxelSize;
 }
 
-inline SmoothBody smoothBodyOf(const std::unordered_map<int, BrickObject>& objects, const BrickObject& obj) {
-    SmoothBody body;
-    for (const std::pair<const int, BrickObject>& o : objects)
-        if (o.first == obj.objectId || sameSmoothBody(obj, o.second)) body.push_back(&o.second);
-    return body;
-}
-
 ///@brief Writes a brick's occupancy words (level 0, then the coarse levels) and works out each
 ///       occupied coarse cell's palette entry (the one most of its voxels use)
 ///@param occOut BRICK_OCC_STRIDE words of occupancy bits
@@ -880,22 +686,25 @@ inline void brickWriteOcc(const Brick& b, uint32_t* occOut, uint8_t coarse[73]) 
     uint32_t& occL1lo = occOut[BRICK_OCC_WORDS * 2];
     uint32_t& occL1hi = occOut[BRICK_OCC_WORDS * 2 + 1];
     uint32_t& occL23 = occOut[BRICK_OCC_WORDS * 2 + 2];   // bits 0..7 level 2, bit 8 level 3
+    uint16_t counts[256] = {};
     for (uint32_t level = 1; level <= BRICK_LOD_LEVELS; ++level) {
         const int dim = BRICK_DIM >> level;
         const int span = 1 << level;
         for (int cz = 0; cz < dim; ++cz)
         for (int cy = 0; cy < dim; ++cy)
         for (int cx = 0; cx < dim; ++cx) {
-            uint16_t counts[256] = {};
-            uint8_t best = BRICK_EMPTY;
+            uint8_t best = BRICK_EMPTY, met[BRICK_VOXELS];
             uint16_t bestCount = 0;
+            int found = 0;
             for (int z = cz * span; z < (cz + 1) * span; ++z)
             for (int y = cy * span; y < (cy + 1) * span; ++y)
             for (int x = cx * span; x < (cx + 1) * span; ++x) {
                 if (!b.get(x, y, z)) continue;
                 const uint8_t p = b.matAt(x, y, z);
+                met[found++] = p;
                 if (++counts[p] > bestCount) { bestCount = counts[p]; best = p; }
             }
+            for (int i = 0; i < found; ++i) counts[met[i]] = 0;
             const uint32_t cell = uint32_t(cx + cy * dim + cz * dim * dim);
             coarse[BRICK_LOD_BYTE_BASE[level] - BRICK_VOXELS + cell] = best;
             if (bestCount == 0) continue;
@@ -1176,10 +985,7 @@ struct BrickToWrite {
     const BrickObject* obj;
     const Brick* brick;
     uint32_t paletteAt;
-    ///@property Its blended colors
-    const std::vector<uint32_t>* colors;
-    ///@property What its normals are smoothed with, if they are
-    const SmoothBody* body;
+    std::vector<uint32_t> detail;
 };
 
 ///@brief Writes one brick of a level, with its palette data at the end of words
@@ -1196,10 +1002,8 @@ inline void brickWriteSlot(BrickLevel& out, size_t k, const BrickToWrite& w, con
     const uint32_t code = brickEncodePalette(b, occ, coarse, scratch, single);
     const uint32_t detailAt = static_cast<uint32_t>(scratch.size());
     words.insert(words.end(), scratch.begin(), scratch.end());
-    scratch = *w.colors;
-    if (w.body) brickSmoothNormals(obj, b, *w.body, scratch);
-    words.insert(words.end(), scratch.begin(), scratch.end());
-    info = GPUBrickInfo{uint32_t(obj.objectId), w.paletteAt, scratch.empty() ? BRICK_NO_DETAIL : detailAt, frame};
+    words.insert(words.end(), w.detail.begin(), w.detail.end());
+    info = GPUBrickInfo{uint32_t(obj.objectId), w.paletteAt, w.detail.empty() ? BRICK_NO_DETAIL : detailAt, frame};
     const Eigen::Vector3d origin = obj.start - worldMeters(offset);
     const float pitch = obj.voxelSize;
     const Vec3 base = brickMinAt(origin, pitch, b);
@@ -1262,9 +1066,6 @@ inline std::unordered_map<int, BrickObject> brickFarObjects(const BrickWorld& wo
             for (uint32_t m : o->second) majority.push_back(brickMajorityPalette(obj.bricks[m]));
             brickBuildFar(obj.bricks, o->second, majority, level - BRICK_STREAMED + 1, far.bricks);
         }
-        if (far.smoothness <= 0.0f) continue;
-        for (const Brick& b : far.bricks) far.extendBounds(b.key);
-        far.lookup.rebuild(far.bricks);
     }
     return objects;
 }
@@ -1449,6 +1250,8 @@ inline BrickGPUData brickFlatten(BrickWorld& world) {
     return g;
 }
 
+using SmoothBody = std::vector<const BrickObject*>;
+
 ///@brief The objects a region's smooth objects can be smoothed with
 inline SmoothBody brickBodyIn(const BrickWorld& world, const BrickRegion& reg, const BrickObject& obj) {
     SmoothBody body;
@@ -1462,11 +1265,9 @@ inline SmoothBody brickBodyIn(const BrickWorld& world, const BrickRegion& reg, c
     return body;
 }
 
-///@brief Blended colors of an object's bricks in a region
-///@param bricks Its bricks there
-inline std::vector<std::vector<uint32_t>> brickColorsIn(const BrickWorld& world, const BrickGPUData& g, const BrickObject& obj, const std::vector<uint32_t>& bricks, bool all) {
-    constexpr int REACHES[] = {12, 64};
-    std::vector<std::vector<uint32_t>> colors(bricks.size());
+inline std::vector<uint32_t> brickColorsIn(const BrickWorld& world, const BrickGPUData& g, const BrickObject& obj, const std::vector<uint32_t>& bricks, const std::vector<uint32_t>& places, bool all, BrickDetails& details) {
+    constexpr int NEAR = 12, FAR = 64;
+    constexpr size_t FEW = 2000;
     Eigen::Vector3i lo = Eigen::Vector3i::Constant(INT32_MAX), hi = Eigen::Vector3i::Constant(INT32_MIN);
     for (uint32_t i : bricks) {
         const Eigen::Vector3i k(obj.bricks[i].key.x, obj.bricks[i].key.y, obj.bricks[i].key.z);
@@ -1476,34 +1277,48 @@ inline std::vector<std::vector<uint32_t>> brickColorsIn(const BrickWorld& world,
     const BrickRegionKey here = brickRegionKeyOf(g, obj, obj.bricks[bricks[0]].key);
     std::unordered_set<uint32_t> known;
     if (!all) known.insert(bricks.begin(), bricks.end());
-    for (int reach : REACHES) {
-        std::vector<uint32_t> part = bricks;
-        for (int n = 0; n < 27; ++n) {
-            const BrickRegionKey key{here.owner, here.size, here.x + n % 3 - 1, here.y + n / 3 % 3 - 1, here.z + n / 9 - 1};
-            const std::map<BrickRegionKey, uint32_t>::const_iterator at = g.regionOf.find(key);
-            if ((all && n == 13) || at == g.regionOf.end()) continue;
-            for (const std::pair<int, uint32_t>& m : g.regions[at->second].members) {
-                if (m.first != obj.objectId) continue;
-                const Eigen::Vector3i k(obj.bricks[m.second].key.x, obj.bricks[m.second].key.y, obj.bricks[m.second].key.z);
-                if ((k.array() < lo.array() - reach).any() || (k.array() > hi.array() + reach).any() || (n == 13 && known.contains(m.second))) continue;
-                part.push_back(m.second);
-            }
+    std::vector<uint32_t> part = bricks, beyond;
+    for (int n = 0; n < 27; ++n) {
+        const BrickRegionKey key{here.owner, here.size, here.x + n % 3 - 1, here.y + n / 3 % 3 - 1, here.z + n / 9 - 1};
+        const std::map<BrickRegionKey, uint32_t>::const_iterator at = g.regionOf.find(key);
+        if ((all && n == 13) || at == g.regionOf.end()) continue;
+        for (const std::pair<int, uint32_t>& m : g.regions[at->second].members) {
+            if (m.first != obj.objectId) continue;
+            const Eigen::Vector3i k(obj.bricks[m.second].key.x, obj.bricks[m.second].key.y, obj.bricks[m.second].key.z);
+            const int away = (lo - k).cwiseMax(k - hi).maxCoeff();
+            if (away > FAR || (n == 13 && known.contains(m.second))) continue;
+            (away <= NEAR ? part : beyond).push_back(m.second);
         }
-        for (std::vector<uint32_t>& c : colors) c.clear();
-        if (brickBlendColors(obj, part, bricks.size(), float((reach - 2) * BRICK_DIM), colors)) break;
     }
-    return colors;
+    const bool few = part.size() < FEW;
+    if (few) part.insert(part.end(), beyond.begin(), beyond.end());
+    return brickSpreadColors(obj, part, places, few ? FAR : NEAR, details);
 }
 
-inline std::vector<std::vector<uint32_t>> brickFarDetails(const BrickWorld& world, const BrickGPUData& g, const BrickObject& obj, const std::vector<uint32_t>& bricks, size_t inner) {
-    std::vector<uint32_t> lacking, others;
-    std::vector<std::vector<uint32_t>> details = brickOwnColors(obj, bricks, lacking);
-    while (!lacking.empty() && lacking.back() >= inner) lacking.pop_back();
-    if (lacking.empty()) return details;
-    for (uint32_t i : lacking) others.push_back(bricks[i]);
-    std::vector<std::vector<uint32_t>> found = brickColorsIn(world, g, obj, others, false);
-    for (size_t i = 0; i < lacking.size(); ++i) details[lacking[i]] = std::move(found[i]);
-    return details;
+inline void brickSmoothLevel(const BrickRegion& reg, std::vector<BrickToWrite>& list, std::vector<SmoothWindow>& windows, BrickDetails& details) {
+    for (SmoothWindow& window : windows) {
+        BrickDetails::Normals job{details.append(window.table.slots), window.table.mask(), details.append(window.occ), uint32_t(details.words.size()), 0};
+        for (uint32_t k = 0; k < list.size(); ++k) {
+            const BrickObject& obj = *list[k].obj;
+            if (obj.smoothness <= 0.0f || !sameSmoothBody(*window.lattice, obj)) continue;
+            std::vector<uint32_t>& detail = list[k].detail;
+            if (detail.empty()) detail.push_back(0u);
+            const uint32_t smoothness = uint32_t(std::lround(obj.smoothness * 255.0f));
+            detail[0] |= smoothness;
+            uint64_t cells = 0u;
+            for (int z = 0; z < BRICK_DIM; ++z)
+                for (uint64_t bits = list[k].brick->occ[z]; bits != 0u; bits &= bits - 1u) {
+                    const int cell = std::countr_zero(bits);
+                    cells |= uint64_t(1) << ((cell % BRICK_DIM >> 1) + (cell / BRICK_DIM >> 1) * 4 + (z >> 1) * 16);
+                }
+            const Eigen::Vector3i at = window.cellOf(obj, list[k].brick->key) - window.table.low * BRICK_DIM;
+            details.words.insert(details.words.end(), {uint32_t(at.x()) | uint32_t(at.y()) << 16, uint32_t(at.z()) | smoothness << 16, uint32_t(cells), uint32_t(cells >> 32), uint32_t(detail.size())});
+            details.targets.push_back({uint32_t(details.words.size() - 1), k});
+            detail.resize(detail.size() + (std::popcount(cells) + 1) / 2, 0u);
+            ++job.count;
+        }
+        if (job.count > 0) details.normals.push_back(job);
+    }
 }
 
 inline std::map<int, std::vector<uint32_t>> brickBricksAround(const BrickWorld& world, const BrickGPUData& g, const BrickRegion& reg, const std::map<int, std::vector<uint32_t>>& bricks) {
@@ -1535,25 +1350,76 @@ inline void brickBuildRegion(const BrickWorld& world, const BrickGPUData& g, uin
                              const std::vector<std::pair<int, uint32_t>>* some = nullptr) {
     const BrickRegion& reg = g.regions[r];
     const std::vector<std::pair<int, uint32_t>>& members = some ? *some : reg.members;
-    std::map<int, std::vector<uint32_t>> bricks;
-    std::map<int, std::vector<std::vector<uint32_t>>> colors;
-    std::map<int, SmoothBody> bodies;
-    for (const std::pair<int, uint32_t>& m : members) bricks[m.first].push_back(m.second);
-    for (const std::pair<const int, std::vector<uint32_t>>& o : bricks) {
-        const BrickObject& obj = world.objects.at(o.first);
-        colors[o.first].resize(o.second.size());
-        if (obj.blends() && (wanted & 1u)) colors[o.first] = brickColorsIn(world, g, obj, o.second, !some);
-        if (obj.smoothness > 0.0f && (wanted & 1u)) bodies[o.first] = brickBodyIn(world, reg, obj);
-    }
+    std::map<int, std::vector<uint32_t>> bricks, places;
     std::vector<BrickToWrite> list;
+    std::vector<SmoothWindow> windows;
+    for (uint32_t k = 0; k < members.size(); ++k) {
+        bricks[members[k].first].push_back(members[k].second);
+        if (wanted & 1u) places[members[k].first].push_back(k);
+    }
     if (wanted & 1u) {
-        std::map<int, size_t> next;
+        const BrickObject* obj = nullptr;
+        uint32_t palette = 0;
         list.reserve(members.size());
         for (const std::pair<int, uint32_t>& m : members) {
-            const BrickObject& obj = world.objects.at(m.first);
-            list.push_back({&obj, &obj.bricks[m.second], g.paletteRanges.at(m.first).at, &colors.at(m.first)[next[m.first]++],
-                            obj.smoothness > 0.0f ? &bodies.at(m.first) : nullptr});
+            if (!obj || obj->objectId != m.first) {
+                obj = &world.objects.at(m.first);
+                palette = g.paletteRanges.at(m.first).at;
+            }
+            list.push_back({obj, &obj->bricks[m.second], palette, {}});
         }
+        for (const std::pair<const int, std::vector<uint32_t>>& o : bricks) {
+            const BrickObject& of = world.objects.at(o.first);
+            if (!of.blends()) continue;
+            const std::vector<uint32_t>& at = places.at(o.first);
+            const std::vector<uint32_t> kinds = brickColorsIn(world, g, of, o.second, at, !some, out[0].details);
+            for (size_t i = 0; i < kinds.size(); ++i) {
+                if (kinds[i] == 0u) continue;
+                std::vector<uint32_t>& detail = list[at[i]].detail;
+                brickBlendHeader(kinds[i], detail);
+                detail.resize(detail.size() + std::popcount(kinds[i]) * BLEND_CORNERS, 0u);
+            }
+        }
+        for (const std::pair<const int, std::vector<uint32_t>>& o : bricks) {
+            const BrickObject& of = world.objects.at(o.first);
+            bool known = of.smoothness <= 0.0f;
+            for (const SmoothWindow& w : windows) known = known || sameSmoothBody(*w.lattice, of);
+            if (!known) windows.emplace_back(of, reg);
+        }
+        for (SmoothWindow& window : windows) {
+            if (some) {
+                const SmoothBody body = brickBodyIn(world, reg, *window.lattice);
+                std::unordered_set<const Brick*> added;
+                for (const std::pair<int, uint32_t>& m : members) {
+                    const BrickObject& of = world.objects.at(m.first);
+                    if (of.smoothness <= 0.0f || !sameSmoothBody(*window.lattice, of)) continue;
+                    for (const BrickObject* other : body) {
+                        const Eigen::Vector3i cell = BrickObject::firstCell(of.bricks[m.second].key) + ((of.start - other->start) / double(of.voxelSize)).array().round().matrix().cast<int>();
+                        for (int n = 0; n < 64; ++n) {
+                            const Eigen::Vector3i near = cell + Eigen::Vector3i(n % 4 - 1, n / 4 % 4 - 1, n / 16 - 1) * BRICK_DIM;
+                            const Brick* const b = other->findBrick(BrickObject::keyOf(near));
+                            if (b && added.insert(b).second) window.add(*other, *b);
+                        }
+                    }
+                }
+                continue;
+            }
+            const BrickRegionKey here = brickRegionKeyOf(g, *window.lattice, window.lattice->bricks[bricks.at(window.lattice->objectId)[0]].key);
+            for (int n = 0; n < 27; ++n) {
+                const std::map<BrickRegionKey, uint32_t>::const_iterator at = g.regionOf.find(BrickRegionKey{here.owner, here.size, here.x + n % 3 - 1, here.y + n / 3 % 3 - 1, here.z + n / 9 - 1});
+                if (at == g.regionOf.end()) continue;
+                const BrickObject* of = nullptr;
+                bool same = false;
+                for (const std::pair<int, uint32_t>& m : g.regions[at->second].members) {
+                    if (!of || of->objectId != m.first) {
+                        of = &world.objects.at(m.first);
+                        same = sameSmoothBody(*window.lattice, *of);
+                    }
+                    if (same) window.add(*of, of->bricks[m.second]);
+                }
+            }
+        }
+        brickSmoothLevel(reg, list, windows, out[0].details);
         brickEmit(out[0], list, reg.offset, reg.index, 0);
     }
     if (!(wanted & ~1u)) return;
@@ -1563,22 +1429,28 @@ inline void brickBuildRegion(const BrickWorld& world, const BrickGPUData& g, uin
         std::vector<uint32_t>& with = all[o.first];
         with.insert(with.begin(), o.second.begin(), o.second.end());
         const BrickObject& obj = world.objects.at(o.first);
-        if (obj.blends()) details[o.first] = brickFarDetails(world, g, obj, with, o.second.size());
+        if (obj.blends()) details[o.first] = brickOwnColors(obj, with);
     }
     for (const std::pair<const int, std::vector<uint32_t>>& o : all)
         if (world.objects.at(o.first).smoothness > 0.0f) smooth.insert(o);
     for (uint32_t level = 1; level < BRICK_LEVELS; ++level) {
         if (!((wanted >> level) & 1u)) continue;
         const std::unordered_map<int, BrickObject> objects = brickFarObjects(world, bricks, level), body = brickFarObjects(world, smooth, level);
-        std::map<int, SmoothBody> farBodies;
-        std::map<int, BrickColors> farColors;
         list.clear();
+        windows.clear();
         for (const std::pair<const int, std::vector<uint32_t>>& o : bricks) {
             const BrickObject& far = objects.at(o.first);
-            if (far.smoothness > 0.0f) farBodies[o.first] = smoothBodyOf(body, far);
-            BrickColors& of = farColors[o.first] = brickFarColors(world.objects.at(o.first), all.at(o.first), o.second.size(), details[o.first], level);
-            for (const Brick& fb : far.bricks) list.push_back({&far, &fb, g.paletteRanges.at(o.first).at, &of[fb.key], far.smoothness > 0.0f ? &farBodies.at(o.first) : nullptr});
+            bool known = far.smoothness <= 0.0f;
+            for (const SmoothWindow& w : windows) known = known || sameSmoothBody(*w.lattice, far);
+            if (!known) windows.emplace_back(far, reg);
+            BrickColors of = brickFarColors(world.objects.at(o.first), all.at(o.first), o.second.size(), details[o.first], level);
+            for (const Brick& fb : far.bricks) list.push_back({&far, &fb, g.paletteRanges.at(o.first).at, std::move(of[fb.key])});
         }
+        for (SmoothWindow& window : windows)
+            for (const std::pair<const int, BrickObject>& o : body)
+                if (sameSmoothBody(*window.lattice, o.second) || o.first == window.lattice->objectId)
+                    for (const Brick& b : o.second.bricks) window.add(o.second, b);
+        brickSmoothLevel(reg, list, windows, out[level].details);
         brickEmit(out[level], list, reg.offset, reg.index, brickFarMark(level));
     }
 }
@@ -2159,6 +2031,8 @@ struct GpuContext {
     ComputeLayout outputTemporalLayout;
     ComputeLayout wcResolveLayout;
     VkPipeline wcResolvePipeline = VK_NULL_HANDLE;
+    ComputeLayout brickDetailLayout;
+    VkPipeline brickNormalsPipe = VK_NULL_HANDLE, brickColorsPipe = VK_NULL_HANDLE;
     GpuBuffer wcTouchedBuffer;
     GpuBuffer wcParamsBuffer[GPU_FRAME_SLOTS];
     ComputeLayout wfLayout;
@@ -3248,6 +3122,7 @@ struct GpuContext {
         blendLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 7 + sizeof(float) * 2);
         outputTemporalLayout = makeComputeLayout(9, SSBO, {}, sizeof(float) * 32);
         wcResolveLayout = makeComputeLayout(3, SSBO, {}, 0);
+        brickDetailLayout = makeComputeLayout(0, SSBO, {}, sizeof(BrickDetailPush));
         presentLayout = makeComputeLayout(2, SSBO, {}, sizeof(uint32_t) * 3);
         packLayout = makeComputeLayout(3, SSBO, {}, sizeof(uint32_t) * 2);
         displayLayout = makeComputeLayout(2, SSBO, {{1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}, sizeof(uint32_t) * 4);
@@ -3274,6 +3149,8 @@ struct GpuContext {
             {&detailAccumPipeline, &detailAccumLayout, "./bin/detail_accum.spv"},
             {&outputTemporalPipeline, &outputTemporalLayout, "./bin/output_temporal.spv"},
             {&wcResolvePipeline, &wcResolveLayout, "./bin/wc_resolve.spv"},
+            {&brickNormalsPipe, &brickDetailLayout, "./bin/brick_normals.spv"},
+            {&brickColorsPipe, &brickDetailLayout, "./bin/brick_colors.spv"},
             {&svgfReprojectPipe, &svgfReprojectLayout, "./bin/svgf_reproject.spv"},
             {&svgfMomentsPipe, &svgfMomentsLayout, "./bin/svgf_moments.spv"}
         });

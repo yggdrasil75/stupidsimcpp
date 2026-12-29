@@ -1,0 +1,188 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "brick_detail.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint MODE_LINK = 0u;
+const uint MODE_START = 1u;
+const uint MODE_SPREAD = 2u;
+const uint MODE_REST = 3u;
+const int NEAREST = 6;
+const uint NEAR_WORDS = 12u;
+const uint KIND_ABSORPTION = 2u;
+const uint KIND_REFRACTION = 3u;
+const uint HAS_SOURCE = 1u << 30u;
+
+struct Near {
+    uint source[NEAREST];
+    float far[NEAREST];
+    int count;
+    bool grew;
+};
+
+uint scratch(uint i) { return Words(pc.scratchAddress).at[i]; }
+
+vec3 centerOf(uint node) {
+    uint key = job(pc.nodes + node);
+    return (vec3(uvec3(key, key >> 10u, key >> 20u) & 1023u) + 0.5) * 8.0;
+}
+
+bool hasSource(uint node) { return (job(pc.items + node * pc.stride) & HAS_SOURCE) != 0u; }
+
+vec3 sourceAt(uint node) {
+    uint at = job(pc.items + node * pc.stride);
+    return centerOf(node) + (vec3(uvec3(at, at >> 10u, at >> 20u) & 1023u) / 1023.0 - 0.5) * 8.0;
+}
+
+Near nothing() {
+    Near n;
+    for (int i = 0; i < NEAREST; ++i) {
+        n.source[i] = NONE;
+        n.far[i] = 0.0;
+    }
+    n.count = 0;
+    n.grew = false;
+    return n;
+}
+
+void add(inout Near n, uint source, float far) {
+    int at = 0;
+    while (at < n.count && n.source[at] != source) ++at;
+    if (at < n.count) {
+        if (far >= n.far[at] - 1e-3) return;
+    } else {
+        if (n.count == NEAREST && far >= n.far[NEAREST - 1] - 1e-3) return;
+        n.count = min(n.count + 1, NEAREST);
+        at = n.count - 1;
+    }
+    for (; at > 0 && n.far[at - 1] > far; --at) {
+        n.source[at] = n.source[at - 1];
+        n.far[at] = n.far[at - 1];
+    }
+    n.source[at] = source;
+    n.far[at] = far;
+}
+
+Near load(uint from, uint node) {
+    Near n = nothing();
+    uint at = from + node * NEAR_WORDS;
+    for (int i = 0; i < NEAREST; ++i) {
+        n.source[i] = scratch(at + uint(i));
+        if (n.source[i] == NONE) break;
+        n.far[i] = uintBitsToFloat(scratch(at + uint(NEAREST + i)));
+        n.count = i + 1;
+    }
+    return n;
+}
+
+void store(uint to, uint node, Near n) {
+    uint at = to + node * NEAR_WORDS;
+    for (int i = 0; i < NEAREST; ++i) {
+        Words(pc.scratchAddress).at[at + uint(i)] = i < n.count ? n.source[i] : NONE;
+        Words(pc.scratchAddress).at[at + uint(NEAREST + i)] = floatBitsToUint(n.far[i]);
+    }
+}
+
+void link(uint node) {
+    uint key = job(pc.nodes + node);
+    ivec3 brick = ivec3(uvec3(key, key >> 10u, key >> 20u) & 1023u);
+    for (int n = 0; n < 27; ++n)
+        Words(pc.scratchAddress).at[pc.links + node * 27u + uint(n)] = findNode(brick + ivec3(n % 3, n / 3 % 3, n / 9) - 1);
+}
+
+void spread(uint node) {
+    Near mine = load(pc.near, node);
+    if (mine.count == NEAREST && mine.far[NEAREST - 1] <= 8.0 * float(pc.first)) {
+        store(pc.nearNext, node, mine);
+        return;
+    }
+    vec3 center = centerOf(node);
+    for (int k = 0; k < 27; ++k) {
+        uint other = scratch(pc.links + node * 27u + uint(k));
+        if (other == NONE || other == node) continue;
+        float step = 8.0 * length(vec3(k % 3, k / 3 % 3, k / 9) - 1.0);
+        for (int s = 0; s < NEAREST; ++s) {
+            uint from = scratch(pc.near + other * NEAR_WORDS + uint(s));
+            if (from == NONE) break;
+            add(mine, from, from == other ? length(sourceAt(from) - center) : uintBitsToFloat(scratch(pc.near + other * NEAR_WORDS + uint(NEAREST + s))) + step);
+        }
+    }
+    store(pc.nearNext, node, mine);
+}
+
+void rest(uint node) {
+    if (scratch(pc.near + node * NEAR_WORDS) != NONE) return;
+    vec3 center = centerOf(node);
+    Near n = nothing();
+    for (uint s = 0u; s < pc.nodeCount; ++s)
+        if (hasSource(s)) add(n, s, length(sourceAt(s) - center));
+    store(pc.near, node, n);
+}
+
+vec3 unpackRGB9E5(uint c) { return c == 0u ? vec3(0.0) : vec3(uvec3(c, c >> 9u, c >> 18u) & 0x1FFu) * exp2(float(int(c >> 27u) - 24)); }
+
+uint packRGB9E5(vec3 c) {
+    c = max(c, vec3(0.0));
+    float most = max(c.x, max(c.y, c.z));
+    if (most <= 0.0) return 0u;
+    int e;
+    frexp(most, e);
+    e = clamp(e, -15, 16);
+    uvec3 v = uvec3(clamp(c * exp2(float(9 - e)) + 0.5, 0.0, 511.0));
+    return v.x | v.y << 9u | v.z << 18u | uint(e + 15) << 27u;
+}
+
+vec4 unpackLook(uint v) {
+    if (pc.kind == KIND_ABSORPTION) return vec4(unpackRGB9E5(v), 1.0);
+    if (pc.kind == KIND_REFRACTION) return vec4(float(v & 0x7FFu) / 2047.0, float((v >> 11u) & 0x7FFu) / 2047.0, float(v >> 22u) / 1023.0, 1.0);
+    return unpackUnorm4x8(v);
+}
+
+uint packLook(vec4 v) {
+    if (pc.kind == KIND_ABSORPTION) return packRGB9E5(v.rgb);
+    if (pc.kind != KIND_REFRACTION) return packUnorm4x8(v);
+    uvec3 u = uvec3(clamp(v.rgb, 0.0, 1.0) * vec3(2047.0, 2047.0, 1023.0) + 0.5);
+    return u.x | u.y << 11u | u.z << 22u;
+}
+
+void mixCorner(uint item, int c) {
+    uint node = job(pc.first + item * 2u);
+    ivec3 side = ivec3(c & 1, (c >> 1) & 1, c >> 2);
+    vec3 corner = centerOf(node) + (vec3(side) - 0.5) * 8.0;
+    Near around = nothing();
+    for (int n = 0; n < 8; ++n) {
+        ivec3 at = side + ivec3(n & 1, (n >> 1) & 1, n >> 2);
+        uint other = scratch(pc.links + node * 27u + uint(at.x + 3 * at.y + 9 * at.z));
+        if (other == NONE) continue;
+        Near near = load(pc.near, other);
+        vec3 center = centerOf(other);
+        for (int s = 0; s < near.count; ++s) {
+            vec3 from = sourceAt(near.source[s]);
+            float detour = near.far[s] / max(length(from - center), 1e-3);
+            add(around, near.source[s], length(from - corner) * max(detour, 1.0));
+        }
+    }
+    float reach = around.count == NEAREST ? 1.0 / (around.far[NEAREST - 1] + 0.5) : 0.0;
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    for (int i = 0; i < around.count; ++i) {
+        float root = 1.0 / (around.far[i] + 0.5) - reach, weight = root * root + 1e-12;
+        sum += unpackLook(job(pc.items + around.source[i] * pc.stride + pc.look)) * weight;
+        total += weight;
+    }
+    writeDetail(job(pc.first + item * 2u + 1u) + uint(c), packLook(sum / max(total, 1e-20)));
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.count) return;
+    if (pc.mode == MODE_LINK) link(id);
+    else if (pc.mode == MODE_START) {
+        Near n = nothing();
+        if (hasSource(id)) add(n, id, length(sourceAt(id) - centerOf(id)));
+        store(pc.near, id, n);
+    } else if (pc.mode == MODE_SPREAD) spread(id);
+    else if (pc.mode == MODE_REST) rest(id);
+    else mixCorner(id / 8u, int(id % 8u));
+}

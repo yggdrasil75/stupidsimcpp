@@ -917,8 +917,8 @@ void Octree<T>::showAwayLoads() {
         const size_t index = size_t(made.region) * BRICK_LEVELS + reg.wants;
         if (reg.version == load.version && made.wanted == 1u << reg.wants && !vkCtx.brickSlots[index].loaded) {
             bool full = false;
-            vkCtx.loadBrickLevels(brickGpu_, {{index, &made.levels[reg.wants]}}, full);
             sent += made.levels[reg.wants].bytes();
+            vkCtx.loadBrickLevels(brickGpu_, {{index, &made.levels[reg.wants]}}, full);
         }
         awayLoads_.erase(awayLoads_.begin() + i);
     }
@@ -1304,6 +1304,7 @@ void Octree<T>::placeRegions() {
 template<typename T>
 void Octree<T>::selectRegions(const Camera& cam) {
     constexpr float LOOK_AHEAD = 30.0f, SMOOTHING = 0.2f;
+    constexpr size_t KEPT_SHARE = 8;
     TreeUse use(gate_);
     const Eigen::Vector3d at = viewCell_.template cast<double>() * WORLD_CELL + cam.origin.exact();
     const Vec3 moved = (at - selectedFrom_).template cast<float>();
@@ -1311,12 +1312,13 @@ void Octree<T>::selectRegions(const Camera& cam) {
     cameraMotion_ = moved.norm() > cutDistance_ ? Vec3(Vec3::Zero()) : Vec3(cameraMotion_ + SMOOTHING * (moved - cameraMotion_));
     selectedFrom_ = at;
     const Vec3 ahead = cam.origin + LOOK_AHEAD * cameraMotion_;
+    vkCtx.brickKeepLimit = memoryLimit_ / KEPT_SHARE;
     showAwayLoads();
     vkCtx.selectBrickRegions(brickWorld_, brickGpu_, cam.origin, ahead, lodMinDistance_, brickMemoryBudget_, brickLoadLimit_);
     if (offloadedNodes_ == 0) return;
     std::vector<std::pair<float, uint32_t>> waiting;
     for (const BrickRegion& reg : brickGpu_.regions)
-        if (reg.waiting && !reg.away.empty()) waiting.push_back({reg.box.exteriorDistance(reg.view.toLocal(cam.origin)), reg.index});
+        if (reg.waiting && !reg.away.empty() && !vkCtx.isKept(reg, reg.wants) && !vkCtx.brickSlots[size_t(reg.index) * BRICK_LEVELS + reg.wants].loaded) waiting.push_back({reg.box.exteriorDistance(reg.view.toLocal(cam.origin)), reg.index});
     if (waiting.empty()) return;
     std::sort(waiting.begin(), waiting.end());
     std::vector<uint32_t> now, later;

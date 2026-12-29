@@ -1,0 +1,221 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "brick_detail.glsl"
+
+layout(local_size_x = 64) in;
+
+const int MARGIN = 8;
+const int WINDOW = 24;
+const float RADII[2] = float[2](7.5, 4.5);
+const uint NORMAL_NONE = 0xFFFFu;
+const int STEPS = 63;
+const int MIDDLES = 8;
+const float FIRST_MIDDLE = -1.75;
+const float STEP_FACE = 0.35;
+const float LIFT = 1.5;
+
+shared uint around[64];
+shared uint rows[WINDOW * WINDOW];
+shared uint found[64];
+
+uint rowAt(int y, int z) { return rows[z * WINDOW + y]; }
+bool filled(ivec3 p) { return ((rowAt(p.y, p.z) >> uint(p.x)) & 1u) != 0u; }
+
+int filledAround(ivec3 corner, vec3 off) {
+    ivec3 p = corner + ivec3(sign(off) * floor(abs(off) + 0.5));
+    int n = 0;
+    for (int z = -1; z < 1; ++z)
+        for (int y = -1; y < 1; ++y) n += bitCount((rowAt(p.y + y, p.z + z) >> uint(p.x - 1)) & 3u);
+    return n;
+}
+
+float sumOfPlaces(uint bits) {
+    return float(bitCount(bits & 0xAAAAu) + 2 * bitCount(bits & 0xCCCCu) + 4 * bitCount(bits & 0xF0F0u) + 8 * bitCount(bits & 0xFF00u));
+}
+
+float sumOfSquares(uint bits) {
+    return float(bitCount(bits & 0xAAAAu) + 4 * bitCount(bits & 0xCCCCu) + 16 * bitCount(bits & 0xF0F0u) + 64 * bitCount(bits & 0xFF00u)
+               + 4 * bitCount(bits & 0x8888u) + 8 * bitCount(bits & 0xA0A0u) + 16 * bitCount(bits & 0xAA00u)
+               + 16 * bitCount(bits & 0xC0C0u) + 32 * bitCount(bits & 0xCC00u) + 64 * bitCount(bits & 0xF000u));
+}
+
+bool flattest(vec3 diagonal, vec3 off, out vec3 axis) {
+    float mean = (diagonal.x + diagonal.y + diagonal.z) / 3.0;
+    vec3 d = diagonal - mean;
+    float p = sqrt(max((dot(d, d) + 2.0 * dot(off, off)) / 6.0, 0.0));
+    axis = vec3(0.0, 0.0, 1.0);
+    if (p < 1e-6) return false;
+    vec3 b = d / p, o = off / p;
+    float det = b.x * (b.y * b.z - o.z * o.z) - o.x * (o.x * b.z - o.z * o.y) + o.y * (o.x * o.z - b.y * o.y);
+    float angle = acos(clamp(0.5 * det, -1.0, 1.0)) / 3.0;
+    float most = mean + 2.0 * p * cos(angle), least = mean + 2.0 * p * cos(angle + 2.0943951023931953);
+    float middle = 3.0 * mean - most - least;
+    vec3 r0 = vec3(diagonal.x - least, off.x, off.y), r1 = vec3(off.x, diagonal.y - least, off.z), r2 = vec3(off.y, off.z, diagonal.z - least);
+    vec3 c0 = cross(r0, r1), c1 = cross(r0, r2), c2 = cross(r1, r2);
+    float l0 = dot(c0, c0), l1 = dot(c1, c1), l2 = dot(c2, c2);
+    vec3 best = l0 >= l1 && l0 >= l2 ? c0 : l1 >= l2 ? c1 : c2;
+    float l = max(l0, max(l1, l2));
+    if (l <= 0.0) return false;
+    axis = best / sqrt(l);
+    return least < 0.5 * middle;
+}
+
+bool surfaceDirection(ivec3 c, float radius, out vec3 n, out float middle) {
+    int reach = int(radius + 0.5);
+    float count = 0.0;
+    vec3 sum = vec3(0.0), squares = vec3(0.0), mixed = vec3(0.0);
+    for (int z = -reach; z < reach; ++z)
+        for (int y = -reach; y < reach; ++y) {
+            vec2 d = vec2(float(y), float(z)) + 0.5;
+            float left = radius * radius - dot(d, d);
+            if (left <= 0.0) continue;
+            int wide = int(sqrt(left) + 0.5);
+            if (wide == 0) continue;
+            uint bits = (rowAt(c.y + y, c.z + z) >> uint(c.x - wide)) & ((1u << uint(2 * wide)) - 1u);
+            if (bits == 0u) continue;
+            float k = float(bitCount(bits)), sx = sumOfPlaces(bits), from = 0.5 - float(wide), x = sx + from * k;
+            count += k;
+            sum += vec3(x, k * d);
+            squares += vec3(sumOfSquares(bits) + 2.0 * from * sx + from * from * k, k * d * d);
+            mixed += vec3(x * d, k * d.x * d.y);
+        }
+    n = vec3(0.0, 0.0, 1.0);
+    middle = 0.0;
+    if (count < 4.0) return false;
+    vec3 mean = sum / count;
+    if (flattest(squares / count - mean * mean, mixed / count - mean.xxy * mean.yzz, n)) {
+        middle = dot(n, mean);
+        return true;
+    }
+    if (radius > RADII[1] || length(mean) < 0.3) return false;
+    n = normalize(mean);
+    middle = dot(n, mean);
+    return filledAround(c, n * 1.5) != filledAround(c, n * -1.5);
+}
+
+float openSide(ivec3 open, vec3 n) {
+    float side = 0.0;
+    for (int z = -2; z <= 2; ++z)
+        for (int y = -2; y <= 2; ++y) {
+            uint bits = (rowAt(open.y + y, open.z + z) >> uint(open.x - 2)) & 0x1Fu;
+            float k = float(bitCount(bits));
+            side -= n.x * (sumOfPlaces(bits) - 2.0 * k) + k * (n.y * float(y) + n.z * float(z));
+        }
+    return side;
+}
+
+ivec3 faceOf(int f) {
+    ivec3 face = ivec3(0);
+    face[f >> 1] = (f & 1) != 0 ? 1 : -1;
+    return face;
+}
+
+int surfaceMiddle(ivec3 c, vec3 n, float guess, out bool unsure) {
+    int wrong[MIDDLES];
+    for (int m = 0; m < MIDDLES; ++m) wrong[m] = 0;
+    for (int i = 0; i < 8; ++i) {
+        ivec3 at = c + ivec3(i & 1, (i >> 1) & 1, i >> 2) - 1;
+        if (!filled(at)) continue;
+        for (int f = 0; f < 6; ++f) {
+            if (abs(n[f >> 1]) >= STEP_FACE) continue;
+            ivec3 open = at + faceOf(f);
+            if (filled(open)) continue;
+            bool outside = openSide(open, n) > 0.0;
+            float along = dot(n, vec3(open - c) + 0.5);
+            for (int m = 0; m < MIDDLES; ++m) wrong[m] += int((along > FIRST_MIDDLE + 0.5 * float(m)) != outside);
+        }
+    }
+    float start = (guess - FIRST_MIDDLE) * 2.0;
+    int best = 0;
+    for (int m = 1; m < MIDDLES; ++m)
+        if (wrong[m] < wrong[best] || (wrong[m] == wrong[best] && abs(float(m) - start) < abs(float(best) - start))) best = m;
+    unsure = wrong[best] > 0;
+    return best;
+}
+
+bool pointsIntoNextBrick(ivec3 c, vec3 axis, int middle, float smoothness) {
+    for (int i = 0; i < 8; ++i) {
+        ivec3 at = c + ivec3(i & 1, (i >> 1) & 1, i >> 2) - 1;
+        if (!filled(at)) continue;
+        for (int f = 0; f < 6; ++f) {
+            ivec3 face = faceOf(f);
+            if (filled(at + face)) continue;
+            float along = dot(axis, vec3(face));
+            if (abs(along) < STEP_FACE) along = dot(axis, vec3(at + face - c) + 0.5) - FIRST_MIDDLE - 0.5 * float(middle);
+            vec3 n = along < 0.0 ? -axis : axis;
+            vec3 to = normalize(vec3(face) * (1.0 - smoothness) + n * smoothness) * LIFT + vec3(face) * 0.5;
+            ivec3 above = at + ivec3(floor(to + 0.5));
+            ivec3 inBrick = above - MARGIN;
+            if ((any(lessThan(inBrick, ivec3(0))) || any(greaterThanEqual(inBrick, ivec3(8)))) && filled(above)) return true;
+        }
+    }
+    return false;
+}
+
+uint packAxis(inout vec3 n) {
+    if (n.z < 0.0) n = -n;
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    float wide = 0.5 * float(STEPS - 1);
+    vec2 at = floor((vec2(n.x + n.y, n.x - n.y) + 1.0) * wide + 0.5);
+    vec2 a = at / wide - 1.0;
+    n = normalize(vec3(0.5 * (a.x + a.y), 0.5 * (a.x - a.y), 1.0 - max(abs(a.x), abs(a.y))));
+    return uint(at.x) * uint(STEPS) + uint(at.y);
+}
+
+uint normalAt(ivec3 cell, float smoothness) {
+    ivec3 c = cell * 2 + MARGIN + 1;
+    uint everywhere = 0xFu;
+    for (int z = -2; z < 2; ++z)
+        for (int y = -2; y < 2; ++y) everywhere &= rowAt(c.y + y, c.z + z) >> uint(c.x - 2);
+    if (everywhere == 0xFu) return NORMAL_NONE;
+    vec3 n;
+    float middle;
+    if (!surfaceDirection(c, RADII[0], n, middle) && !surfaceDirection(c, RADII[1], n, middle)) return NORMAL_NONE;
+    if (n.z < 0.0) middle = -middle;
+    uint axis = packAxis(n);
+    bool unsure;
+    int divide = surfaceMiddle(c, n, middle, unsure);
+    unsure = unsure || pointsIntoNextBrick(c, n, divide, smoothness);
+    return (axis * uint(MIDDLES) + uint(divide)) * 2u + uint(unsure);
+}
+
+uint rankOf(uvec2 mask, uint cell) {
+    return cell < 32u ? uint(bitCount(mask.x & ((1u << cell) - 1u))) : uint(bitCount(mask.x) + bitCount(mask.y & ((1u << (cell - 32u)) - 1u)));
+}
+
+bool holds(uvec2 mask, uint cell) { return ((mask[cell >> 5u] >> (cell & 31u)) & 1u) != 0u; }
+
+void main() {
+    uint item = pc.items + (pc.first + gl_WorkGroupID.x) * 5u, id = gl_LocalInvocationIndex;
+    uint xy = job(item), z = job(item + 1u);
+    ivec3 low = ivec3(int(xy & 0xFFFFu), int(xy >> 16u), int(z & 0xFFFFu)) - MARGIN;
+    ivec3 brick = low >> 3, shift = low & 7;
+    around[id] = findNode(brick + ivec3(id & 3u, (id >> 2u) & 3u, id >> 4u));
+    memoryBarrierShared();
+    barrier();
+    for (uint r = id; r < uint(WINDOW * WINDOW); r += 64u) {
+        ivec2 yz = ivec2(int(r) % WINDOW, int(r) / WINDOW) + shift.yz;
+        uint bits = 0u;
+        for (int x = 0; x < 4; ++x) {
+            uint node = around[x + (yz.x >> 3) * 4 + (yz.y >> 3) * 16];
+            if (node == NONE) continue;
+            uint row = (job(pc.nodes + node * 16u + uint(yz.y & 7) * 2u + uint((yz.x & 7) >> 2)) >> uint((yz.x & 3) * 8)) & 0xFFu;
+            int to = x * 8 - shift.x;
+            bits |= to >= 0 ? row << uint(to) : row >> uint(-to);
+        }
+        rows[r] = bits & 0xFFFFFFu;
+    }
+    memoryBarrierShared();
+    barrier();
+    uvec2 mask = uvec2(job(item + 2u), job(item + 3u));
+    float smoothness = float(z >> 16u) / 255.0;
+    found[id] = holds(mask, id) ? normalAt(ivec3(id & 3u, (id >> 2u) & 3u, id >> 4u), smoothness) : NORMAL_NONE;
+    memoryBarrierShared();
+    barrier();
+    if (!holds(mask, id)) return;
+    uint rank = rankOf(mask, id);
+    if ((rank & 1u) != 0u) return;
+    uint next = id + 1u;
+    while (next < 64u && !holds(mask, next)) ++next;
+    writeDetail(job(item + 4u) + (rank >> 1u), found[id] | (next < 64u ? found[next] : NORMAL_NONE) << 16u);
+}

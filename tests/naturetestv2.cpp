@@ -437,7 +437,7 @@ int main() {
     finishSection(writer);
 
     startSection("Lands Video");
-    {
+    if (!lands.empty()) {
         ScopedFunctionTimer timer("Lands Video");
         constexpr float SECONDS = 6.0f, TURN = 0.5f;
         const int each = int(cfg::fps * SECONDS), total = each * int(lands.size());
