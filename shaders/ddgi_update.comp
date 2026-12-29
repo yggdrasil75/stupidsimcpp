@@ -97,10 +97,10 @@ void main() {
             }
         }
 
+        if (hitResult == 1) dist = t;
         if (hitResult != 1) {
             radiance = sampleSkybox(dir);
-        } else {
-            dist = t;
+        } else if (murk != vec3(0.0)) {
             VoxelLook look;
             GPURenderData hp = brickPoint(hitId, look);
             vec4 albedo = averageColor(hitId.brick, look, probePos + dir * t);

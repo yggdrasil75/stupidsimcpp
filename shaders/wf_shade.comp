@@ -240,24 +240,16 @@ void main() {
         if (pBack > 0.0) pBack /= pBack + dot(albedo.rgb, vec3(0.2126, 0.7152, 0.0722));
         float pfront = pdiff * (1.0 - pBack);
 
-        // From bounce 1 on, a diffuse hit ends in the DDGI probes, and their irradiance already
-        // holds this point's direct light (ddgi_update samples the light voxels and sky lights at
-        // every probe hit). Sampling the lights here as well counted direct light twice and cost
-        // most of the shading and shadow rays, so these hits leave light sampling to the probes;
-        // their specular and transmitted paths go on and pick up lights they hit unweighted.
-        // Where the probes have nothing yet (first frames), the hit samples the lights as before
         bool probeVertex = (cam.ddgiEnabled != 0.0) && (bounce >= 1) && extentIsReusable(hitData.extent);
-        vec3 probeE = vec3(0.0), probeBack = vec3(0.0);
+        vec3 probeE = vec3(0.0);
         if (probeVertex) {
             probeE = ddgiIrradianceAt(hitPoint, offsetNorm, dir);
             if (dot(probeE, probeE) <= 0.0) probeVertex = false;
-            else if (pBack > 0.0) probeBack = ddgiIrradianceAt(hitPoint - offsetNorm * hitData.size, -offsetNorm, dir);
         }
 
-        // lights whose reach covers this point (light grid); none: no light sampling, no shadow ray
-        uvec2 lightCell = lightCellAt(hitPoint);
-        bool neeDone = (lightCell.y > 0u && entering == 1 && !isEmissive && (pspec + pdiff) > 0.001)
-                       && !probeVertex;
+        bool samplesLights = entering == 1 && !isEmissive && !probeVertex && (pspec + pdiff) > 0.001;
+        uvec2 lightCell = samplesLights ? lightCellAt(hitPoint) : uvec2(0u);
+        bool neeDone = lightCell.y > 0u;
 
         ShadowRay shadowRay;
         shadowRay.contrib = vec3(0.0);
@@ -432,13 +424,8 @@ void main() {
             }
         }
 
-        // light from the sky: one shadow ray per hit, toward a lit sky body (sun, moon) or into the
-        // sky drawn in proportion to its light, chosen by how much each brings. Sky samples are
-        // weighted against the BSDF's (balance heuristic); wf_extend weights a BSDF ray that
-        // escapes to the sky the other way
-        bool skyVertex = entering == 1 && !isEmissive && (pspec + pdiff) > 0.001 && !probeVertex;
-        bool skySampled = skyVertex && skyImpEnabled();
-        if (skyVertex && (cam.skyLightCount > 0 || skySampled)) {
+        bool skySampled = samplesLights && skyImpEnabled();
+        if (samplesLights && (cam.skyLightCount > 0 || skySampled)) {
             float pBody = skyBodyChance();
             bool pickBody = !skySampled || nextFloat(rng) < pBody;
             vec3 L;
@@ -514,6 +501,7 @@ void main() {
             lastBounceSpecular = true;
         } else if (r_type < pspec + pdiff) {
             if (probeVertex) {
+                vec3 probeBack = pBack > 0.0 ? ddgiIrradianceAt(hitPoint - offsetNorm * hitData.size, -offsetNorm, dir) : vec3(0.0);
                 radiance += throughput * (albedo.rgb * (vec3(1.0) - F) * opacity * probeE + through * probeBack) / (PI * pdiff);
                 p.rad.xyz = radiance;
                 p.u0.y = rng;

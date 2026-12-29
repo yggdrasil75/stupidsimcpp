@@ -296,8 +296,11 @@ vec3 ddgiIrradianceIn(ProbeGrid g, vec3 p, vec3 n, vec3 viewDir) {
 
         float ndl = dot(n, dirToProbe);
         w *= max(0.0, (ndl + 1.0) * 0.5);
+        if (w < 1e-4) continue;
+        int probe = ddgiProbeIndex(g, c);
+        if (ddgiIrradiance[probe * cam.ddgiIrrRes * cam.ddgiIrrRes].a != ddgiProbeKey(g, c)) continue;
 
-        vec2 md = ddgiSampleDepth(ddgiProbeIndex(g, c), -dirToProbe);
+        vec2 md = ddgiSampleDepth(probe, -dirToProbe);
         float mean = md.x;
         float variance = abs(md.x * md.x - md.y);
         if (dist > mean) {
@@ -308,8 +311,7 @@ vec3 ddgiIrradianceIn(ProbeGrid g, vec3 p, vec3 n, vec3 viewDir) {
         }
 
         if (w < 1e-4) continue;
-        if (ddgiIrradiance[ddgiProbeIndex(g, c) * cam.ddgiIrrRes * cam.ddgiIrrRes].a != ddgiProbeKey(g, c)) continue;
-        sum += ddgiSampleIrradiance(ddgiProbeIndex(g, c), n) * w;
+        sum += ddgiSampleIrradiance(probe, n) * w;
         wSum += w;
     }
 
@@ -1396,9 +1398,10 @@ vec3 mediumLight(vec3 ro, vec3 rd, MediumEnd stretch, int medium, inout uint rng
 }
 
 vec3 lightVoxelAt(vec3 at, vec3 n, float gap, inout uint rng) {
-    if (cam.emissiveCount <= 0) return vec3(0.0);
-    int li = int(nextFloat(rng) * float(cam.emissiveCount)) % cam.emissiveCount;
-    uint lightIdx = emissiveIndices[li];
+    uvec2 cell = lightCellAt(at);
+    if (cell.y == 0u) return vec3(0.0);
+    LightCluster lc = lightClusters[lightGrid[cell.x + min(uint(nextFloat(rng) * float(cell.y)), cell.y - 1u)]];
+    uint lightIdx = emissiveIndices[lc.first + min(uint(nextFloat(rng) * float(lc.count)), lc.count - 1u)];
     if (lightIdx >= uint(points.length())) return vec3(0.0);
     GPURenderData lp = points[lightIdx];
     vec3 lpos, lnrm;
@@ -1415,7 +1418,7 @@ vec3 lightVoxelAt(vec3 at, vec3 n, float gap, inout uint rng) {
     float sT;
     if (voxelTraverse(at + n * gap, L, safe_invDir(L), dL - 2.0 * smallStep(lpos, lp.size), sIdx, sT) == 1) return vec3(0.0);
     vec3 Le = unpackAlbedo(lp.color).rgb * unpackRGB9E5(lp.chromaticity);
-    return Le * geometryTerm(ndl, cosAtLight, d2) * (float(cam.emissiveCount) * larea) / PI;
+    return Le * geometryTerm(ndl, cosAtLight, d2) * (float(cell.y) * float(lc.count) * larea) / PI;
 }
 
 #endif

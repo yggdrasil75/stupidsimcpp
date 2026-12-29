@@ -1154,10 +1154,8 @@ static void fillLightCells(const std::vector<GPULightCluster>& clusters, const s
             fillLightCells(clusters, inside, corner, cell / float(LIGHT_GRID_SPLIT), Eigen::Vector3i::Constant(LIGHT_GRID_SPLIT), depth + 1, grid);
             continue;
         }
-        if (l.size() > LIGHT_GRID_CELL_CAP) {
-            std::partial_sort(l.begin(), l.begin() + LIGHT_GRID_CELL_CAP, l.end(), strongerLightEntry);
-            l.resize(LIGHT_GRID_CELL_CAP);
-        }
+        std::partial_sort(l.begin(), l.begin() + std::min<size_t>(l.size(), LIGHT_GRID_CELL_CAP), l.end(), strongerLightEntry);
+        if (l.size() > LIGHT_GRID_CELL_CAP) l.resize(LIGHT_GRID_CELL_CAP);
         grid[first + i * 2] = uint32_t(grid.size());
         grid[first + i * 2 + 1] = uint32_t(l.size());
         for (const std::pair<float, uint32_t>& e : l) grid.push_back(e.second);
