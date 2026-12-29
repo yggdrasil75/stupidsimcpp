@@ -900,13 +900,14 @@ struct GridObject_ {
     std::array<uint32_t, COLOR_GROUPS> noise{};
     std::array<uint32_t, COLOR_GROUPS> materialNoise{};
     std::atomic<bool> placed{false};
+    bool moves = false;
 
     mutable std::shared_mutex objMutex;
 
     explicit GridObject_(int id) : id(id), objectFlags(OBJ_ALLOW_PARTIAL_UNLOAD_BIT) {}
     GridObject_(const GridObject_& o) : id(o.id), objectFlags(o.objectFlags), splitPolicy(o.splitPolicy), origin(o.origin), turn(o.turn),
             center(o.center), renderMaterials(o.renderMaterials), renderMatMap(o.renderMatMap), spareMaterials(o.spareMaterials), physicsMaterials(o.physicsMaterials), physicsMatMap(o.physicsMatMap), extent(o.extent), noise(o.noise), materialNoise(o.materialNoise),
-            placed(o.placed.load()), smallestVoxel(o.smallestVoxel.load()), smallestSinceScan(o.smallestSinceScan.load()),
+            placed(o.placed.load()), moves(o.moves), smallestVoxel(o.smallestVoxel.load()), smallestSinceScan(o.smallestSinceScan.load()),
             voxelSizeStale(o.voxelSizeStale.load()) {
         for (const std::pair<const int, SubObject_<T>>& s : o.subObjects) {
             SubObject_<T>& mine = subObjects.emplace(s.first, s.second).first->second;

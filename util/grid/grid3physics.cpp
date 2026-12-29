@@ -516,8 +516,9 @@ void Octree<T>::endPhysicsFrame(PhysicsFrameContext& ctx) {
         }
         g = gEnd;
     }
+    for (const auto& rc : relocs) brickHideVoxel(*rc.node, rc.oldLocal);
     for (const auto& rc : relocs) {
-        brickMoveVoxel(*rc.node, rc.oldLocal);
+        brickShowVoxel(*rc.node);
         rc.node->object->growExtent(*rc.node);
     }
     _tRelocate.stop();
@@ -755,8 +756,9 @@ void Octree<T>::stepRigidLattice(
         }
         g = gEnd;
     }
+    for (const auto& rc : rrelocs) brickHideVoxel(*moves[rc.idx].node, moves[rc.idx].oldLocal);
     for (const auto& rc : rrelocs) {
-        brickMoveVoxel(*moves[rc.idx].node, moves[rc.idx].oldLocal);
+        brickShowVoxel(*moves[rc.idx].node);
         moves[rc.idx].node->object->growExtent(*moves[rc.idx].node);
     }
     _tRRelocate.stop();
@@ -853,8 +855,7 @@ void Octree<T>::resolveFracture(int objectId,
         Fragment_<T>& frag = fragments[i];
 
         if (frag.nodes.size() < minFragment || policy == SplitPolicy::DISSOLVE) {
-            std::unordered_set<std::shared_ptr<NodeData>> doomed(frag.nodes.begin(), frag.nodes.end());
-            size -= removeSpecificNodesBatchRecursive(root_, doomed);
+            removeVoxels(frag.nodes);
             continue;
         }
 
@@ -903,6 +904,8 @@ void Octree<T>::reassignFragment(const std::vector<std::shared_ptr<NodeData>>& f
         dst->origin = src->origin;
         dst->turn = src->turn;
         dst->placed.store(true);
+        dst->noise = src->noise;
+        dst->materialNoise = src->materialNoise;
     }
 
     Vec3 center = Vec3::Zero();
@@ -916,10 +919,12 @@ void Octree<T>::reassignFragment(const std::vector<std::shared_ptr<NodeData>>& f
     }
 
     for (const auto& n : frag) {
+        brickHideVoxel(*n, n->local);
+        if (src) src->noteVoxelRemoved(n->size);
         n->setObject(dst.get());
-        dst->growExtent(*n);
+        dst->noteVoxel(*n);
     }
-    bricksDirty_ = true;   // voxels changed object, which changes brick grouping
+    for (const auto& n : frag) brickShowVoxel(*n);
 }
 
 }

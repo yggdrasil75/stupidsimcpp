@@ -436,10 +436,10 @@ struct PlantsimParticle {
         serializeDerived(out);
     }
 
-    virtual void serializeDerived(std::ofstream& out) const = 0;
-    virtual void deserializeDerived(std::ifstream& in) = 0;
+    virtual void serializeDerived(std::ostream& out) const = 0;
+    virtual void deserializeDerived(std::istream& in) = 0;
 
-    void deserializeBase(std::ifstream& in) {
+    void deserializeBase(std::istream& in) {
         in.read(reinterpret_cast<char*>(&energy), sizeof(energy));
         in.read(reinterpret_cast<char*>(&velocity.x()), sizeof(float) * 3);
         in.read(reinterpret_cast<char*>(&timeOutOfBounds), sizeof(timeOutOfBounds));
@@ -457,12 +457,12 @@ struct AirParticle : public PlantsimParticle {
 
     AirParticle(float c = 400.0f, float t = 20.0f) : PlantsimParticle(ParticleType::AIR, 0.0f), co2(c), temperature(t), oxygen(21.0f) {}
         
-    void serializeDerived(std::ofstream& out) const override {
+    void serializeDerived(std::ostream& out) const override {
         out.write(reinterpret_cast<const char*>(&co2), sizeof(co2));
         out.write(reinterpret_cast<const char*>(&temperature), sizeof(temperature));
         out.write(reinterpret_cast<const char*>(&oxygen), sizeof(oxygen));
     }
-    void deserializeDerived(std::ifstream& in) override {
+    void deserializeDerived(std::istream& in) override {
         in.read(reinterpret_cast<char*>(&co2), sizeof(co2));
         in.read(reinterpret_cast<char*>(&temperature), sizeof(temperature));
         in.read(reinterpret_cast<char*>(&oxygen), sizeof(oxygen));
@@ -486,7 +486,7 @@ struct DirtParticle : public PlantsimParticle {
           carbon(c), magnesium(mg), hydration(0.0f), temperature(20.0f) {
           }
 
-    void serializeDerived(std::ofstream& out) const override {
+    void serializeDerived(std::ostream& out) const override {
         out.write(reinterpret_cast<const char*>(&nitrogen), sizeof(nitrogen));
         out.write(reinterpret_cast<const char*>(&phosphorus), sizeof(phosphorus));
         out.write(reinterpret_cast<const char*>(&potassium), sizeof(potassium));
@@ -496,7 +496,7 @@ struct DirtParticle : public PlantsimParticle {
         out.write(reinterpret_cast<const char*>(&temperature), sizeof(temperature));
         out.write(reinterpret_cast<const char*>(&impermeable), sizeof(impermeable));
     }
-    void deserializeDerived(std::ifstream& in) override {
+    void deserializeDerived(std::istream& in) override {
         in.read(reinterpret_cast<char*>(&nitrogen), sizeof(nitrogen));
         in.read(reinterpret_cast<char*>(&phosphorus), sizeof(phosphorus));
         in.read(reinterpret_cast<char*>(&potassium), sizeof(potassium));
@@ -533,7 +533,7 @@ struct PlantParticle : public PlantsimParticle {
         : PlantsimParticle(ParticleType::PLANT, 10.0f), part(p), dna(d), seedPos(sp), growthDir(gd), branchDepth(bd) {
         }
 
-    void serializeDerived(std::ofstream& out) const override {
+    void serializeDerived(std::ostream& out) const override {
         out.write(reinterpret_cast<const char*>(&part), sizeof(part));
         out.write(reinterpret_cast<const char*>(&seedPos.x()), sizeof(float) * 3);
         out.write(reinterpret_cast<const char*>(&growthDir.x()), sizeof(float) * 3);
@@ -559,7 +559,7 @@ struct PlantParticle : public PlantsimParticle {
         if (hasDna) dna->serialize(out);
     }
 
-    void deserializeDerived(std::ifstream& in) override {
+    void deserializeDerived(std::istream& in) override {
         in.read(reinterpret_cast<char*>(&part), sizeof(part));
         in.read(reinterpret_cast<char*>(&seedPos.x()), sizeof(float) * 3);
         in.read(reinterpret_cast<char*>(&growthDir.x()), sizeof(float) * 3);
@@ -597,12 +597,12 @@ struct WaterParticle : public PlantsimParticle {
     WaterParticle() : PlantsimParticle(ParticleType::WATER, 5.0f) {
     }
     
-    void serializeDerived(std::ofstream& out) const override {
+    void serializeDerived(std::ostream& out) const override {
         out.write(reinterpret_cast<const char*>(&splashCount), sizeof(splashCount));
         out.write(reinterpret_cast<const char*>(&size), sizeof(size));
         out.write(reinterpret_cast<const char*>(&absorbCooldown), sizeof(absorbCooldown));
     }
-    void deserializeDerived(std::ifstream& in) override {
+    void deserializeDerived(std::istream& in) override {
         in.read(reinterpret_cast<char*>(&splashCount), sizeof(splashCount));
         in.read(reinterpret_cast<char*>(&size), sizeof(size));
         in.read(reinterpret_cast<char*>(&absorbCooldown), sizeof(absorbCooldown));
@@ -614,10 +614,10 @@ struct SnowParticle : public PlantsimParticle {
     SnowParticle() : PlantsimParticle(ParticleType::SNOW, 2.0f) {
     }
 
-    void serializeDerived(std::ofstream& out) const override {
+    void serializeDerived(std::ostream& out) const override {
         out.write(reinterpret_cast<const char*>(&meltProgress), sizeof(meltProgress));
     }
-    void deserializeDerived(std::ifstream& in) override {
+    void deserializeDerived(std::istream& in) override {
         in.read(reinterpret_cast<char*>(&meltProgress), sizeof(meltProgress));
     }
 };

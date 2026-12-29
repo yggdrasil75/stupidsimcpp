@@ -593,7 +593,7 @@ private:
         writer_ = BrickWriter();
         if (hasLights(places)) storedLights_[storedPlace(*nodeAt(idx))] = lightsOf(places);
         std::vector<std::pair<int, BrickKey>>& stored = storedRegions_[storedPlace(*nodeAt(idx))];
-        const std::map<float, float> sizes = brickRegionSizes(brickWorld_);
+        const std::map<float, float> sizes = bricksUploaded_ && !bricksDirty_ ? brickGpu_.regionSizes : brickRegionSizes(brickWorld_);
         std::set<std::pair<int, std::array<int, 3>>> parts;
         std::pair<int, std::array<int, 3>> last{INT32_MIN, {}};
         std::unordered_map<BrickObject*, std::array<uint8_t, BRICK_PALETTE_MAX + 1>> colors;
@@ -1733,7 +1733,13 @@ private:
         }
     }
 
-    void turnBricks(GridObject& object, BrickObject& bricks, const Eigen::Quaternionf& by, const Eigen::Vector3d& pivot) {
+    void moveFrame(GridObject& object, const Eigen::Quaternionf& by, const Eigen::Vector3d& pivot, const WorldPoint& shift) {
+        u_lock lock(object.objMutex);
+        if (!by.vec().isZero(0.0f)) object.rotate(by, pivot);
+        object.origin += shift;
+    }
+
+    void turnBricks(GridObject& object, BrickObject& bricks, const Eigen::Quaternionf& by, const Eigen::Vector3d& pivot, const WorldPoint& shift) {
         const bool shown = bricksUploaded_ && !bricksDirty_, before = bricks.turned;
         writer_ = BrickWriter();
         std::vector<uint32_t> places;
@@ -1743,13 +1749,10 @@ private:
             places.push_back(b.place);
         }
         if (shown) brickMoves_.push_back(object.extent);
-        const bool leaves = !before || (by * object.turn).normalized().vec().isZero(0.0f);
+        const bool leaves = !before || (!object.moves && (by * object.turn).normalized().vec().isZero(0.0f));
         if (shown && leaves) brickForget(brickGpu_, bricks);
         if (!before) bricks.start -= worldMeters(object.origin);
-        {
-            u_lock lock(object.objMutex);
-            object.rotate(by, pivot);
-        }
+        moveFrame(object, by, pivot, shift);
         copyObject(object, bricks);
         if (!bricks.turned) bricks.start += worldMeters(object.origin);
         WorldBox extent;
@@ -2480,7 +2483,13 @@ private:
         }
         Brick& b = obj.bricks[writer_.brick];
         const Eigen::Vector3i in = cell - BrickObject::firstCell(key);
-        if (b.get(in.x(), in.y(), in.z())) return false;
+        if (b.get(in.x(), in.y(), in.z())) {
+            const int i = Brick::idx(in.x(), in.y(), in.z());
+            if (!b.isCompacted(i) || (writer_.object->toLocal(pos.exact()) - obj.latticeCenter(cell)).cwiseAbs().maxCoeff() > obj.voxelSize * SAME_PLACE) return false;
+            const bool hides = colorRoleOf(colorBits) == ColorRole::BLENDED && colorRoleOf(obj.palette[b.matAt(i)].flags) != ColorRole::BLENDED;
+            if (!hides && b.set(in.x(), in.y(), in.z(), pal)) obj.noteChange(writer_.brick);
+            return true;
+        }
         b.set(in.x(), in.y(), in.z(), pal);
         obj.noteChange(writer_.brick);
         ++obj.voxelCount;
@@ -3448,6 +3457,7 @@ public:
             return true;
         }
         auto obj = getOrCreateObject(objectId);
+        if (objectId >= 0) clearPlace(*obj, pos, size);
         obj->placeNear(pos);
         makeRoomFor(use, *obj, rmat);
         const uint8_t rIdx = obj->getOrAddRenderMaterial(rmat);
@@ -3732,7 +3742,7 @@ public:
     bool serializeObject(std::ofstream& out, int id) {
         TreeUse use(gate_);
         std::vector<std::shared_ptr<NodeData>> nodes;
-        collectNodesByObjectId(id, nodes);
+        collectNodesByObjectId(id, nodes, true);
         auto obj = getObject(id);
         if (!obj || nodes.empty()) return false;
 
@@ -3755,7 +3765,7 @@ public:
         uint32_t numVox = static_cast<uint32_t>(nodes.size());
         writeVal(out, numVox);
         for (const auto& pt : nodes) {
-            writeVec3(out, pt->position() - center);
+            writeVec3(out, Vec3(pt->local - obj->center));
             writeVal(out, pt->size);
             writeVec4(out, pt->color());
             writeVal(out, pt->flags.load(std::memory_order_relaxed));
@@ -3764,6 +3774,9 @@ public:
             PhysicsMaterial_ pmat = obj->getPhysicsMaterial(pt->physMatIdx);
             writeVal(out, pmat);
         }
+        writeVal(out, obj->turn);
+        writeVal(out, obj->noise);
+        writeVal(out, obj->materialNoise);
         return true;
     }
 
@@ -3771,7 +3784,6 @@ public:
     ///@param newObjectId Target id, or -1 to auto-assign.
     int deserializeObject(std::ifstream& in, const ExactPosition& placeAt, int newObjectId = -1) {
         TreeUse use(gate_);
-        bricksDirty_ = true;
         uint32_t omagic = 0;
         readVal(in, omagic);
         if (omagic != 0x6f626a31) {
@@ -3787,6 +3799,7 @@ public:
         (void)origCenter;
 
         auto obj = getOrCreateObject(newObjectId);
+        const bool isNew = !obj->placed.load();
         obj->setCenter(placeAt);
         int assignedId = obj->id;
         {
@@ -3795,43 +3808,58 @@ public:
             obj->objectFlags = oflags;
         }
 
-        uint32_t numVox = 0;
-        readVal(in, numVox);
-        for (uint32_t i = 0; i < numVox; ++i) {
-            Vec3 relPos;
+        struct SavedVoxel {
+            Vec3 local;
             float size;
             Eigen::Vector4f color;
-            uint16_t f;
-            RenderMaterial rmat;
-            PhysicsMaterial_ pmat;
-            readVec3(in, relPos);
-            readVal(in, size);
-            readVec4(in, color);
-            readVal(in, f);
-            readVal(in, rmat);
-            readVal(in, pmat);
+            uint16_t flags;
+            RenderMaterial look;
+            PhysicsMaterial_ body;
+        };
+        uint32_t numVox = 0;
+        readVal(in, numVox);
+        std::vector<SavedVoxel> voxels;
+        for (uint32_t i = 0; i < numVox && in; ++i) {
+            SavedVoxel& v = voxels.emplace_back();
+            readVec3(in, v.local);
+            readVal(in, v.size);
+            readVec4(in, v.color);
+            readVal(in, v.flags);
+            readVal(in, v.look);
+            readVal(in, v.body);
+        }
+        Eigen::Quaternionf turn = Eigen::Quaternionf::Identity();
+        std::array<uint32_t, COLOR_GROUPS> noise{}, materialNoise{};
+        readVal(in, turn);
+        readVal(in, noise);
+        readVal(in, materialNoise);
+        if (!in) turn.setIdentity();
+        if (in && isNew) {
+            u_lock objLock(obj->objMutex);
+            obj->turn = turn;
+            obj->center = obj->toLocal(placeAt.exact());
+            obj->noise = noise;
+            obj->materialNoise = materialNoise;
+        }
 
-            makeRoomFor(use, *obj, rmat);
-            const uint8_t rIdx = obj->getOrAddRenderMaterial(rmat);
-            uint16_t pIdx = obj->getOrAddPhysicsMaterial(pmat);
-            const ExactPosition worldPos = placeAt + relPos;
-
-            bool visible = (f & VISIBLE_BIT) != 0;
-            bool active  = (f & ACTIVE_BIT) != 0;
-            bool staticb = pmat.type == BodyType::STATIC;
-
+        for (const SavedVoxel& v : voxels) {
+            makeRoomFor(use, *obj, v.look);
+            const uint8_t rIdx = obj->getOrAddRenderMaterial(v.look);
+            const uint16_t pIdx = obj->getOrAddPhysicsMaterial(v.body);
+            const ExactPosition worldPos(placeAt.exact() + Vec3(turn * v.local).template cast<double>());
+            const bool rests = v.body.type == BodyType::STATIC;
             auto pointData = std::make_shared<NodeData>(
-                T{}, obj.get(), worldPos, visible, color, size, active, rIdx, pIdx, staticb);
-            pointData->setColorBits(f & (COLOR_BITS | MATERIAL_BITS));
-            if (insertRecursive(root_, pointData)) {
-                this->size++;
-                obj->noteVoxel(*pointData);
-                if (pmat.type != BodyType::STATIC) {
-                    std::lock_guard<std::mutex> lock(physicsMutex_);
-                    activePhysicsNodes_.push_back(pointData);
-                }
-                if (pmat.type == BodyType::RIGID) bondRigidVoxel(pointData);
+                T{}, obj.get(), worldPos, (v.flags & VISIBLE_BIT) != 0, v.color, v.size, (v.flags & ACTIVE_BIT) != 0, rIdx, pIdx, rests);
+            pointData->setColorBits(v.flags & (COLOR_BITS | MATERIAL_BITS));
+            if (!insertRecursive(root_, pointData)) continue;
+            this->size++;
+            obj->noteVoxel(*pointData);
+            brickMoveVoxel(*pointData, pointData->local);
+            if (!rests) {
+                std::lock_guard<std::mutex> lock(physicsMutex_);
+                activePhysicsNodes_.push_back(pointData);
             }
+            if (v.body.type == BodyType::RIGID) bondRigidVoxel(pointData);
         }
         return assignedId;
     }
@@ -4323,21 +4351,21 @@ public:
         return pt->physMatIdx;
     }
     
-    void collectObjectRecursive(uint32_t idx, const WorldBox& bounds, int id, std::vector<std::shared_ptr<NodeData>>& results) {
+    void collectObjectRecursive(uint32_t idx, const WorldBox& bounds, int id, std::vector<std::shared_ptr<NodeData>>& results, bool inactive = false) {
         const OctreeNode* node = nodeAt(idx);
         if (!node || !node->bounds().intersects(bounds)) return;
         ensureLoaded(idx, false);
         node = nodeAt(idx);
         for (const std::shared_ptr<NodeData>& pt : pointsView(idx))
-            if (pt && pt->objectId() == id && pt->isActive()) results.push_back(pt);
+            if (pt && pt->objectId() == id && (inactive || pt->isActive())) results.push_back(pt);
         if (node->isLeaf()) return;
         for (int i = 0; i < 8; ++i)
-            if (node->hasChild(i)) collectObjectRecursive(node->firstChild + i, bounds, id, results);
+            if (node->hasChild(i)) collectObjectRecursive(node->firstChild + i, bounds, id, results, inactive);
     }
 
     ///@brief Lists an object's voxels, all in the tree so they can be changed
     ///@return A node with all of them below it
-    uint32_t collectNodesByObjectId(int id, std::vector<std::shared_ptr<NodeData>>& results) {
+    uint32_t collectNodesByObjectId(int id, std::vector<std::shared_ptr<NodeData>>& results, bool inactive = false) {
         TreeUse use(gate_);
         auto obj = getObject(id);
         if (!obj) return INVALID_IDX;
@@ -4351,7 +4379,7 @@ public:
         takeOutObject(id);
         obj->inUse.store(true, std::memory_order_relaxed);
         const uint32_t commonNode = markCommonNode(bounds);
-        collectObjectRecursive(commonNode, bounds, id, results);
+        collectObjectRecursive(commonNode, bounds, id, results, inactive);
         return commonNode;
     }
 
@@ -4359,7 +4387,8 @@ public:
         TreeUse use(gate_);
         const std::shared_ptr<GridObject> obj = getObject(objectId);
         if (!obj) return false;
-        if ((mat.chromaticity | obj->getRenderMaterial(uint8_t(index)).chromaticity) != 0u) loadObject(objectId);
+        const uint32_t glowed = obj->getRenderMaterial(uint8_t(index)).chromaticity;
+        if ((mat.chromaticity | glowed) != 0u) loadObject(objectId);
         {
             u_lock lock(obj->objMutex);
             if (index >= obj->renderMaterials.size()) return false;
@@ -4370,7 +4399,9 @@ public:
         }
         if (root_ != INVALID_IDX && !obj->extent.isEmpty()) invalidateNodeLODRecursive(root_, obj->extent);
         writer_ = BrickWriter();
-        bricksDirty_ = true;
+        const std::unordered_map<int, BrickObject>::const_iterator of = brickWorld_.objects.find(objectId);
+        const bool inBricks = of != brickWorld_.objects.end() && (of->second.blends() || (glowed == 0u) != (mat.chromaticity == 0u));
+        changeLook(*obj, inBricks);
         return true;
     }
     
@@ -4380,41 +4411,66 @@ public:
         {
             u_lock lock(obj->objMutex);
             if (index >= obj->physicsMaterials.size()) return false;
-            obj->physicsMaterialIndex.erase(obj->physicsMaterials[index]);
+            obj->physicsMatMap.erase(obj->physicsMaterials[index]);
             obj->physicsMaterials[index] = pmat;
-            obj->physicsMaterialIndex[pmat] = index;
+            obj->physicsMatMap[pmat] = index;
         }
         writer_ = BrickWriter();
         markPhysicsCollidersDirty();
         return true;
     }
 
-    ///@brief Turns an object about a pivot. Its voxels stay as they are in its own coordinates
-    bool rotateObject(int objectId, const Eigen::Matrix3f& rotation, const ExactPosition& pivot) {
+    bool staysInWorld(const GridObject& object, const std::vector<std::shared_ptr<NodeData>>& nodes, const BrickObject* bricks,
+                      const Eigen::Quaternionf& by, const Eigen::Vector3d& pivot, const WorldPoint& shift) const {
+        const Eigen::AlignedBox3d world(worldMeters(limits_.min()), worldMeters(limits_.max()));
+        const Eigen::Quaterniond turn = by.cast<double>().normalized();
+        const Eigen::Vector3d move = worldMeters(shift);
+        for (const std::shared_ptr<NodeData>& n : nodes)
+            if (!world.contains(pivot + turn * (object.toWorld(n->local) - pivot) + move)) return false;
+        if (!bricks) return true;
+        for (const Brick& b : bricks->bricks) {
+            if (b.place == INVALID_IDX) continue;
+            const Eigen::Vector3d middle = pivot + turn * (object.toWorld(bricks->latticeCenter(BrickObject::firstCell(b.key) + Eigen::Vector3i::Constant(BRICK_DIM / 2))) - pivot) + move;
+            const Eigen::Vector3d reach = Eigen::Vector3d::Constant(double(bricks->voxelSize) * BRICK_DIM);
+            if (world.contains(Eigen::AlignedBox3d(middle - reach, middle + reach))) continue;
+            for (int w = 0; w < BRICK_OCC_WORDS; ++w)
+                for (uint64_t bits = b.compacted(w); bits != 0u; bits &= bits - 1u)
+                    if (!world.contains(pivot + turn * (object.toWorld(bricks->voxelMiddle(b, w * 64 + std::countr_zero(bits))) - pivot) + move)) return false;
+        }
+        return true;
+    }
+
+    bool placeObject(int objectId, const Eigen::Quaternionf& by, const Eigen::Vector3d& pivot, const WorldPoint& shift) {
         TreeUse use(gate_);
         const std::shared_ptr<GridObject> obj = getObject(objectId);
         if (root_ == INVALID_IDX || !obj || obj->extent.isEmpty()) return false;
         loadObject(objectId);
-        obj->turnedAt = std::chrono::steady_clock::now();
         std::vector<std::shared_ptr<NodeData>> nodes;
-        collectObjectRecursive(getHighestCommonNode(obj->extent), obj->extent, objectId, nodes);
-        const std::unordered_map<int, BrickObject>::iterator bricks = brickWorld_.objects.find(objectId);
-        if (nodes.empty() && bricks != brickWorld_.objects.end()) {
-            turnBricks(*obj, bricks->second, Eigen::Quaternionf(rotation), pivot.exact());
-            return true;
-        }
-        nodes.clear();
-        bricksDirty_ = true;
-        const uint32_t start = collectNodesByObjectId(objectId, nodes);
-        if (nodes.empty()) return false;
-        size -= removeObjectBatchRecursive(start, objectId);
-        {
-            u_lock lock(obj->objMutex);
-            obj->rotate(Eigen::Quaternionf(rotation), pivot.exact());
-            obj->extent = getNodesBounds(nodes);
-        }
-        for (const std::shared_ptr<NodeData>& n : nodes) size += insertRecursive(root_, n);
+        const uint32_t start = markCommonNode(obj->extent);
+        collectObjectRecursive(start, obj->extent, objectId, nodes, true);
+        const std::unordered_map<int, BrickObject>::iterator of = brickWorld_.objects.find(objectId);
+        BrickObject* bricks = of == brickWorld_.objects.end() ? nullptr : &of->second;
+        if ((nodes.empty() && !bricks) || !staysInWorld(*obj, nodes, bricks, by, pivot, shift)) return false;
+        obj->turnedAt = std::chrono::steady_clock::now();
+        obj->moves = obj->moves || by.vec().isZero(0.0f);
+        if (!nodes.empty()) removeObjectBatchRecursive(start, objectId);
+        if (bricks) turnBricks(*obj, *bricks, by, pivot, shift);
+        else moveFrame(*obj, by, pivot, shift);
+        for (const std::shared_ptr<NodeData>& n : nodes) insertRecursive(root_, n);
+        u_lock lock(obj->objMutex);
+        if (!bricks) obj->extent.setEmpty();
+        if (!nodes.empty()) obj->extent.extend(getNodesBounds(nodes));
         return true;
+    }
+
+    bool rotateObject(int objectId, const Eigen::Matrix3f& rotation, const ExactPosition& pivot) {
+        const Eigen::Quaternionf by(rotation);
+        if (by.vec().isZero(0.0f)) return getObject(objectId) != nullptr;
+        return placeObject(objectId, by, pivot.exact(), WorldPoint::Zero());
+    }
+
+    bool moveObject(int objectId, const Vec3& by) {
+        return placeObject(objectId, Eigen::Quaternionf::Identity(), Eigen::Vector3d::Zero(), worldPoint(by.cast<double>()));
     }
 
     bool rotateObjectCenter(int objectId, const Eigen::Matrix3f& rotation) {
@@ -4425,46 +4481,55 @@ public:
 
     bool subdivideObject(int objectId) {
         TreeUse use(gate_);
-        bricksDirty_ = true;
         if (root_ == INVALID_IDX) return false;
         std::vector<std::shared_ptr<NodeData>> nodes;
-        uint32_t oldStart = collectNodesByObjectId(objectId, nodes);
+        const uint32_t oldStart = collectNodesByObjectId(objectId, nodes, true);
         if (nodes.empty()) return false;
+        const std::shared_ptr<GridObject> object = getObject(objectId);
 
-        size_t removed = removeObjectBatchRecursive(oldStart, objectId);
-        size -= removed;
+        size -= removeObjectBatchRecursive(oldStart, objectId);
+        object->forgetVoxelSizes();
 
-        const std::shared_ptr<GridObject> sizeRecord = getObject(objectId);
-        size_t added = 0;
-        for (auto& n : nodes) {
-            float newSize = n->size * 0.5f;
-            float offset = newSize * 0.5f;
-            
+        std::vector<std::shared_ptr<NodeData>> children;
+        children.reserve(nodes.size() * 8);
+        for (const std::shared_ptr<NodeData>& n : nodes) {
+            const float offset = n->size * 0.25f;
+            clearBondsOf(n);
             for (int i = 0; i < 8; ++i) {
-                auto childNode = std::make_shared<NodeData>(*n);
-                childNode->local += Vec3((i & 1) ? offset : -offset, (i & 2) ? offset : -offset, (i & 4) ? offset : -offset);
-                childNode->size = newSize;
-
-                if (insertRecursive(oldStart, childNode)) {
-                    added++;
-                    if (sizeRecord) sizeRecord->noteVoxel(*childNode);
+                const std::shared_ptr<NodeData> child = std::make_shared<NodeData>(*n);
+                child->local += Vec3((i & 1) ? offset : -offset, (i & 2) ? offset : -offset, (i & 4) ? offset : -offset);
+                child->size = n->size * 0.5f;
+                if (!child->physics.empty()) {
+                    child->physics->bondHead = INVALID_IDX;
+                    child->physics->bondsBuilt = false;
                 }
+                if (!insertRecursive(root_, child)) continue;
+                object->noteVoxel(*child);
+                children.push_back(child);
             }
         }
-        size += added;
+        size += children.size();
+        for (const std::shared_ptr<NodeData>& child : children) {
+            const BodyType type = object->getPhysicsMaterial(child->physMatIdx).type;
+            if (type == BodyType::STATIC) continue;
+            {
+                std::lock_guard<std::mutex> lock(physicsMutex_);
+                activePhysicsNodes_.push_back(child);
+            }
+            if (type == BodyType::RIGID) bondRigidVoxel(child);
+        }
+        remakeBricks(*object, children);
         return true;
     }
 
     bool smoothObject(int objectId) {
         TreeUse use(gate_);
-        bricksDirty_ = true;
         if (!subdivideObject(objectId)) return false;
 
         std::vector<std::shared_ptr<NodeData>> nodes;
         collectNodesByObjectId(objectId, nodes);
 
-        std::unordered_set<std::shared_ptr<NodeData>> toRemove;
-        std::vector<std::shared_ptr<NodeData>> toRemoveVec;
+        std::vector<std::shared_ptr<NodeData>> toRemove;
         
         for (auto& n : nodes) {
             int exposedFaces = 0;
@@ -4482,20 +4547,10 @@ public:
                 }
             }
             
-            if (exposedFaces >= 3) {
-                toRemove.insert(n);
-                toRemoveVec.push_back(n);
-            }
+            if (exposedFaces >= 3) toRemove.push_back(n);
         }
 
-        if (!toRemoveVec.empty()) {
-            const uint32_t start = markCommonNode(getNodesBounds(toRemoveVec));
-            size_t removed = removeSpecificNodesBatchRecursive(start, toRemove);
-            size -= removed;
-            const std::shared_ptr<GridObject> sizeRecord = getObject(objectId);
-            if (sizeRecord) for (const auto& n : toRemoveVec) sizeRecord->noteVoxelRemoved(n->size);
-        }
-        
+        removeVoxels(toRemove);
         return true;
     }
 
@@ -4594,11 +4649,14 @@ public:
         readVal(in, size);
         brickWorld_.objectPitch[id] = size;
         BrickObject& obj = brickWorld_.object(id);
-        copyObject(*getOrCreateObject(id), obj);
+        const std::shared_ptr<GridObject> object = getOrCreateObject(id);
         readVal(in, obj.originSet);
         readVal(in, obj.base);
         readVal(in, obj.origin);
         readVal(in, obj.start);
+        const Eigen::Vector3d own = obj.origin.template cast<double>() - obj.base.template cast<double>() * double(size), origin = worldMeters(object->origin);
+        object->moves = !object->turned() && (obj.start - own).norm() < (obj.start - own - origin).norm();
+        copyObject(*object, obj);
         readVal(in, obj.keyMin);
         readVal(in, obj.keyMax);
         readVal(in, obj.compacted);
@@ -4830,17 +4888,51 @@ public:
         return pos.allFinite() && limits_.contains(worldPoint(pos.exact()));
     }
 
-    bool remove(const ExactPosition& pos, float tolerance = EPSILON) {
+    bool takeAway(const std::shared_ptr<NodeData>& voxel) {
+        if (!removeRecursive(root_, voxel->place(), voxel)) return false;
+        size--;
+        brickHideVoxel(*voxel, voxel->local);
+        brickUncover(*voxel, voxel->local);
+        voxel->object->noteVoxelRemoved(voxel->size);
+        return true;
+    }
+
+    bool remove(const ExactPosition& pos, float tolerance = EPSILON, int objectId = -2) {
         TreeUse use(gate_);
-        auto pt = find(pos, -2, tolerance);
-        if (!pt) return false;
-        if (removeRecursive(root_, pt->place(), pt)) {
-            size--;
-            brickMoveVoxel(*pt, pt->local, false);
-            pt->object->noteVoxelRemoved(pt->size);
-            return true;
+        const std::shared_ptr<NodeData> pt = find(pos, objectId, tolerance);
+        return pt && takeAway(pt);
+    }
+
+    size_t removeVoxels(const std::vector<std::shared_ptr<NodeData>>& voxels) {
+        if (voxels.empty()) return 0;
+        TreeUse use(gate_);
+        const size_t removed = removeSpecificNodesBatchRecursive(markCommonNode(getNodesBounds(voxels)), {voxels.begin(), voxels.end()});
+        size -= removed;
+        for (const std::shared_ptr<NodeData>& voxel : voxels) {
+            brickHideVoxel(*voxel, voxel->local);
+            voxel->object->noteVoxelRemoved(voxel->size);
         }
-        return false;
+        for (const std::shared_ptr<NodeData>& voxel : voxels) brickUncover(*voxel, voxel->local);
+        return removed;
+    }
+
+    void clearPlace(const GridObject& object, const ExactPosition& pos, float voxelSize) {
+        const float tolerance = voxelSize * SAME_PLACE;
+        std::shared_ptr<NodeData> there = findRecursive(root_, worldBox(pos, tolerance), pos, object.id, tolerance);
+        if (!there) {
+            const std::unordered_map<int, BrickObject>::iterator of = brickWorld_.objects.find(object.id);
+            if (of == brickWorld_.objects.end() || !of->second.originSet) return;
+            const BrickObject& obj = of->second;
+            const Vec3 local = object.toLocal(pos.exact());
+            const Eigen::Vector3i cell = obj.toLattice(local);
+            const uint32_t brick = obj.indexOf(BrickObject::keyOf(cell));
+            if (brick == INVALID_IDX || (local - obj.latticeCenter(cell)).cwiseAbs().maxCoeff() > obj.voxelSize * SAME_PLACE) return;
+            const Eigen::Vector3i in = cell - BrickObject::firstCell(obj.bricks[brick].key);
+            const int i = Brick::idx(in.x(), in.y(), in.z());
+            if (!obj.bricks[brick].isCompacted(i)) return;
+            there = takeOut(obj.bricks[brick].place, i);
+        }
+        takeAway(there);
     }
 
     std::vector<std::shared_ptr<NodeData>> findInRadius(const ExactPosition& center, float radius, int objectid = -1) {
@@ -4983,43 +5075,41 @@ public:
         return res;
     }
 
-    bool move(const ExactPosition& pos, const ExactPosition& newPos) {
+    size_t moveVoxels(const std::vector<std::pair<std::shared_ptr<NodeData>, ExactPosition>>& moves) {
         TreeUse use(gate_);
-        auto pointData = find(pos);
-        if (!pointData) return false;
-
-        removeRecursive(root_, pointData->place(), pointData);
-        const Vec3 before = pointData->local;
-        pointData->setPosition(newPos);
-        const bool res = insertRecursive(root_, pointData);
-        brickMoveVoxel(*pointData, before, res);
-
-        if (res) {
-            pointData->object->growExtent(*pointData);
-            return true;
+        std::vector<Vec3> before;
+        before.reserve(moves.size());
+        for (const std::pair<std::shared_ptr<NodeData>, ExactPosition>& m : moves) {
+            before.push_back(m.first->local);
+            removeRecursive(root_, m.first->place(), m.first);
+            brickHideVoxel(*m.first, m.first->local);
         }
-        size--;
-        return false;
+        size_t kept = 0;
+        for (const std::pair<std::shared_ptr<NodeData>, ExactPosition>& m : moves) {
+            m.first->setPosition(m.second);
+            if (!insertRecursive(root_, m.first)) {
+                size--;
+                continue;
+            }
+            m.first->object->growExtent(*m.first);
+            brickShowVoxel(*m.first);
+            ++kept;
+        }
+        for (size_t i = 0; i < moves.size(); ++i) brickUncover(*moves[i].first, before[i]);
+        return kept;
+    }
+
+    bool move(const std::shared_ptr<NodeData>& voxel, const ExactPosition& newPos) {
+        return voxel && moveVoxels({{voxel, newPos}}) == 1;
+    }
+
+    bool move(const ExactPosition& pos, const ExactPosition& newPos, int objectId = -2) {
+        TreeUse use(gate_);
+        return move(find(pos, objectId), newPos);
     }
 
     void queuedmove(const ExactPosition pos, const ExactPosition newPos) {
-        enqueueTask([this, pos, newPos]() {
-            auto pointData = find(pos);
-            if (!pointData) return;
-
-            removeRecursive(root_, pointData->place(), pointData);
-            const Vec3 before = pointData->local;
-            pointData->setPosition(newPos);
-            const bool res = insertRecursive(root_, pointData);
-            brickMoveVoxel(*pointData, before, res);
-
-            if (res) {
-                pointData->object->growExtent(*pointData);
-                return;
-            }
-            size--;
-            return;
-        });
+        enqueueTask([this, pos, newPos]() { move(pos, newPos); });
     }
 
     void queuedupdate(const ExactPosition pos, const ExactPosition newPos, const T newData) {
@@ -5183,8 +5273,10 @@ public:
 
     ///@param amount How round an object is shaded: 0 shows every voxel's faces, 1 only its overall shape
     void setObjectSmoothness(int objectId, float amount) {
-        getOrCreateObject(objectId)->setSmoothness(amount);
-        bricksDirty_ = true;
+        TreeUse use(gate_);
+        const std::shared_ptr<GridObject> object = getOrCreateObject(objectId);
+        object->setSmoothness(amount);
+        changeLook(*object, true);
     }
 
     float objectSmoothness(int objectId) const {
@@ -5197,10 +5289,12 @@ public:
     ///@param size Width of the variations, 0 for one voxel
     ///@param group Color group it applies to, -1 for all
     void setObjectNoise(int objectId, const Vec3& range, float size = 0.0f, int group = -1) {
-        std::array<uint32_t, COLOR_GROUPS>& noise = getOrCreateObject(objectId)->noise;
+        TreeUse use(gate_);
+        const std::shared_ptr<GridObject> object = getOrCreateObject(objectId);
+        std::array<uint32_t, COLOR_GROUPS>& noise = object->noise;
         if (group < 0) noise.fill(packNoise(range, size));
         else noise[size_t(group) % COLOR_GROUPS] = packNoise(range, size);
-        bricksDirty_ = true;
+        changeLook(*object, false);
     }
 
     ///@brief Varies how rough, metallic and velvety an object is, as setObjectNoise does for its colors
@@ -5208,10 +5302,12 @@ public:
     ///@param size Width of the variations, 0 to follow the noise of the color
     ///@param group Material group it applies to, -1 for all
     void setObjectMaterialNoise(int objectId, const Vec3& range, float size = 0.0f, int group = -1) {
-        std::array<uint32_t, COLOR_GROUPS>& noise = getOrCreateObject(objectId)->materialNoise;
+        TreeUse use(gate_);
+        const std::shared_ptr<GridObject> object = getOrCreateObject(objectId);
+        std::array<uint32_t, COLOR_GROUPS>& noise = object->materialNoise;
         if (group < 0) noise.fill(packMaterialNoise(range, size));
         else noise[size_t(group) % COLOR_GROUPS] = packMaterialNoise(range, size);
-        bricksDirty_ = true;
+        changeLook(*object, false);
     }
 
     void setMaterialByObjectId(int objectId, float emittance, float roughness, float metallic) {
@@ -5226,7 +5322,7 @@ public:
             mat.metallic = metallic;
             makeRoomFor(use, *n->object, mat);
             n->renderMatIdx = n->object->getOrAddRenderMaterial(mat);
-            invalidateLODForPoint(n);
+            brickRefreshVoxel(n);
         }
     }
 
@@ -5510,6 +5606,8 @@ private:
     Vec3 cameraMotion_ = Vec3::Zero();
     bool viewMoved_ = false;
     std::vector<WorldBox> brickMoves_;
+    std::set<int> remadeAway_;
+    void remakeAway(std::set<uint32_t> regions);
     ///@property The view cell the world's light voxels were listed in
     Eigen::Vector3i lightCell_ = Eigen::Vector3i::Zero();
     ///@brief The camera relative to the view cell, which moves along with it
@@ -5569,7 +5667,7 @@ private:
     static void copyObject(const GridObject& from, BrickObject& obj) {
         obj.objectOrigin = from.origin;
         obj.turn = from.turn.toRotationMatrix();
-        obj.turned = from.turned();
+        obj.turned = from.turned() || from.moves;
         obj.smoothness = from.smoothness();
         obj.noise = from.noise;
         obj.materialNoise = from.materialNoise;
@@ -5585,30 +5683,71 @@ private:
         }
     }
 
-    ///@brief Has the bricks show a voxel of the tree that is new, moved or looks different. The GPU gets it with the next frame
-    ///@param oldLocal Where it was, from its object's origin
-    ///@param isThere False for a voxel that is gone from there
-    void brickMoveVoxel(const NodeData& node, const Vec3& oldLocal, bool isThere = true) {
+    void remakeBricks(GridObject& object, const std::vector<std::shared_ptr<NodeData>>& nodes) {
+        removeBricks(object.id);
+        brickWorld_.objectPitch[object.id] = object.smallestVoxel.load();
+        for (const std::shared_ptr<NodeData>& n : nodes) brickShowVoxel(*n);
+    }
+
+    void changeLook(const GridObject& object, bool inBricks) {
+        const std::unordered_map<int, BrickObject>::iterator of = brickWorld_.objects.find(object.id);
+        if (!bricksUploaded_ || bricksDirty_ || of == brickWorld_.objects.end()) return;
+        copyObject(object, of->second);
+        of->second.colorsUploaded = 0;
+        if (!object.extent.isEmpty()) brickMoves_.push_back(object.extent);
+        if (!inBricks) return;
+        for (uint32_t i = 0; i < of->second.bricks.size(); ++i)
+            if (!of->second.bricks[i].empty()) of->second.noteChange(i);
+        for (BrickRegion& reg : brickGpu_.regions)
+            for (size_t i = 0; i < reg.members.size() && reg.inOrder; ++i) reg.inOrder = reg.members[i].first != object.id;
+        if (offloadedNodes_ > 0) remadeAway_.insert(object.id);
+    }
+
+    void loadAround(const NodeData& node, const BrickObject& obj) {
+        if (offloadedNodes_ == 0) return;
+        const WorldBox box = node.box();
+        const WorldPoint slack = WorldPoint::Constant(int(obj.voxelSize * BRICK_DIM * WORLD_UNITS));
+        loadWithin(root_, WorldBox(box.min() - slack, box.max() + slack));
+    }
+
+    void brickHideVoxel(const NodeData& node, const Vec3& local) {
         if (!bricksUploaded_ || bricksDirty_) return;
+        const std::unordered_map<int, BrickObject>::iterator of = brickWorld_.objects.find(node.objectId());
+        if (of == brickWorld_.objects.end() || !of->second.originSet) return;
+        loadAround(node, of->second);
+        brickRasterizeVoxel(of->second, VoxelSource{local, node.size, node.rgba, node.renderMatIdx, node.physMatIdx}, BRICK_EMPTY);
+    }
+
+    void brickShowVoxel(const NodeData& node) {
+        if (!bricksUploaded_ || bricksDirty_ || !node.isActive() || !node.isVisible()) return;
         BrickObject& obj = brickWorld_.object(node.objectId());
         if (!obj.originSet) {
-            obj.voxelSize = node.size;
+            const float smallest = node.object->smallestVoxel.load();
+            obj.voxelSize = smallest > 0.0f ? std::min(smallest, node.size) : node.size;
             copyObject(*node.object, obj);
         }
         if (node.size < obj.voxelSize * 0.999f) {
-            bricksDirty_ = true;
+            lowerVoxelSize(node.object->smallestVoxel, node.size);
+            std::vector<std::shared_ptr<NodeData>> nodes;
+            collectNodesByObjectId(node.objectId(), nodes, true);
+            remakeBricks(*node.object, nodes);
             return;
         }
-        if (offloadedNodes_ > 0) {
-            const WorldBox box = node.box();
-            const WorldPoint slack = WorldPoint::Constant(int(obj.voxelSize * BRICK_DIM * WORLD_UNITS));
-            loadWithin(root_, WorldBox(box.min() - slack, box.max() + slack));
-        }
-        VoxelSource v{oldLocal, node.size, node.rgba, node.renderMatIdx, node.physMatIdx};
-        brickRasterizeVoxel(obj, v, BRICK_EMPTY);
-        if (!isThere || !node.isActive() || !node.isVisible()) return;
-        v.local = node.local;
-        brickRasterizeVoxel(obj, v, obj.paletteIndex(lookOf(node)));
+        loadAround(node, obj);
+        brickRasterizeVoxel(obj, VoxelSource{node.local, node.size, node.rgba, node.renderMatIdx, node.physMatIdx}, obj.paletteIndex(lookOf(node)));
+    }
+
+    void brickUncover(const NodeData& gone, const Vec3& local) {
+        if (!bricksUploaded_ || bricksDirty_) return;
+        const ExactPosition at(gone.object->toWorld(local));
+        std::vector<std::shared_ptr<NodeData>> left;
+        searchNodeRecursive(root_, worldBox(at, gone.size), at, gone.size * gone.size, gone.objectId(), left);
+        for (const std::shared_ptr<NodeData>& voxel : left) brickShowVoxel(*voxel);
+    }
+
+    void brickMoveVoxel(const NodeData& node, const Vec3& oldLocal, bool isThere = true) {
+        brickHideVoxel(node, oldLocal);
+        if (isThere) brickShowVoxel(node);
     }
 
 public:

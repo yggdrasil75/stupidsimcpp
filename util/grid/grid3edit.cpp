@@ -49,7 +49,7 @@ template<typename T>
 bool Octree<T>::removeVoxelAtPixel(const Camera& cam, int px, int py, int width, int height) {
     RayHit hit;
     if (!raycastFromCamera(cam, px, py, width, height, hit)) return false;
-    return remove(hit.node->position(), hit.node->size * 0.25f);
+    return remove(hit.node->position(), hit.node->size * 0.25f, hit.node->objectId());
 }
 
 template<typename T>
@@ -68,28 +68,24 @@ bool Octree<T>::chamferObject(int objectId) {
 template<typename T>
 bool Octree<T>::bevelObject(int objectId, int layers) {
     if (root_ == INVALID_IDX || layers < 1) return false;
+    TreeUse use(gate_);
     bool any = false;
     for (int pass = 0; pass < layers; ++pass) {
         std::vector<std::shared_ptr<NodeData>> nodes;
         collectNodesByObjectId(objectId, nodes);
         if (nodes.empty()) break;
 
-        std::unordered_set<std::shared_ptr<NodeData>> toRemove;
-        std::vector<std::shared_ptr<NodeData>> toRemoveVec;
+        std::vector<std::shared_ptr<NodeData>> toRemove;
         for (auto& n : nodes) {
             int exposed = 0;
             for (const auto& d : kFaceDirs) {
                 auto nb = find(n->position() + n->object->fromOrigin(d * n->size), objectId, n->size * 0.25f);
                 if (!nb || !nb->isActive()) exposed++;
             }
-            if (exposed >= 2) {
-                toRemove.insert(n);
-                toRemoveVec.push_back(n);
-            }
+            if (exposed >= 2) toRemove.push_back(n);
         }
-        if (toRemoveVec.empty()) break;
-        const uint32_t start = markCommonNode(getNodesBounds(toRemoveVec));
-        size -= removeSpecificNodesBatchRecursive(start, toRemove);
+        if (toRemove.empty()) break;
+        removeVoxels(toRemove);
         any = true;
     }
     return any;
@@ -175,18 +171,10 @@ bool Octree<T>::flattenSurface(const Camera& cam, int px, int py, int width, int
     auto nodes = findInRadius(hit.node->position(), radius, hit.node->objectId());
     if (nodes.empty()) return false;
 
-    std::unordered_set<std::shared_ptr<NodeData>> toRemove;
-    std::vector<std::shared_ptr<NodeData>> toRemoveVec;
-    for (auto& n : nodes) {
-        if (normal.dot(n->position() - planePoint) > n->size * 0.5f) {
-            toRemove.insert(n);
-            toRemoveVec.push_back(n);
-        }
-    }
-    if (toRemoveVec.empty()) return false;
-    const uint32_t start = markCommonNode(getNodesBounds(toRemoveVec));
-    size -= removeSpecificNodesBatchRecursive(start, toRemove);
-    return true;
+    std::vector<std::shared_ptr<NodeData>> toRemove;
+    for (auto& n : nodes)
+        if (normal.dot(n->position() - planePoint) > n->size * 0.5f) toRemove.push_back(n);
+    return removeVoxels(toRemove) > 0;
 }
 
 }

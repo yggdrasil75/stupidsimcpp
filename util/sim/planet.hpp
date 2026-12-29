@@ -29,12 +29,12 @@
 
 // Generic binary helpers for trivial structures and fixed-size Eigen Vectors
 template <typename T>
-inline void writeBin(std::ofstream& os, const T& val) {
+inline void writeBin(std::ostream& os, const T& val) {
     os.write(reinterpret_cast<const char*>(&val), sizeof(T));
 }
 
 template <typename T>
-inline void readBin(std::ifstream& is, T& val) {
+inline void readBin(std::istream& is, T& val) {
     is.read(reinterpret_cast<char*>(&val), sizeof(T));
 }
 
@@ -453,6 +453,7 @@ public:
 
     inline void _applyNoise(std::function<float(const Eigen::Vector3f&)> noiseFunc) {
         std::vector<v3> newPos(config.surfaceNodes.size());
+        std::vector<std::pair<std::shared_ptr<Grid::Octree<Particle>::NodeData>, ExactPosition>> moves;
         grid.waitForIdle();
         for (int i = 0; i < config.surfaceNodes.size(); i++) {
             v3 pos = config.surfaceNodes[i];
@@ -463,19 +464,16 @@ public:
                 continue;
             }
             Particle p = node->data;
-            Eigen::Vector3f oldPos = p.currentPos;
             float displacementValue = noiseFunc(p.altPos->originalPos);
             p.noiseDisplacement = displacementValue;
             Eigen::Vector3f normal = p.altPos->originalPos.normalized();
             p.altPos->noisePos = (p.altPos->originalPos + (normal * displacementValue * config.noiseStrength));
             p.currentPos = p.altPos->noisePos;
             newPos[i] = p.currentPos;
-            grid.move(oldPos, p.currentPos);
-            // grid.update(p.currentPos, p);
-            grid.updateData(p.currentPos, p);
-            // grid.queuedupdate(oldPos, p.currentPos, p);
-            // grid.queuedupdate(p.currentPos, p);
+            node->data = p;
+            moves.push_back({node, p.currentPos});
         }
+        grid.moveVoxels(moves);
         config.surfaceNodes = newPos;
         std::cout << "applied noise" << std::endl;
     }
@@ -1079,6 +1077,7 @@ public:
 
         grid.waitForIdle();
         std::vector<v3> newPos(config.surfaceNodes.size());
+        std::vector<std::pair<std::shared_ptr<Grid::Octree<Particle>::NodeData>, ExactPosition>> moves;
         for (int i = 0; i < config.surfaceNodes.size(); i++) {
             v3 pos = config.surfaceNodes[i];
             auto node = grid.find(pos, -2, config.voxelSize * 0.5f);
@@ -1087,12 +1086,12 @@ public:
                 continue;
             }
             Particle p = node->data;
-            Eigen::Vector3f oldPos = p.currentPos;
             p.currentPos = p.altPos->tectonicPos;
             newPos[i] = p.currentPos;
-            grid.updateData(oldPos, p);
-            grid.move(oldPos, p.currentPos);
+            node->data = p;
+            moves.push_back({node, p.currentPos});
         }
+        grid.moveVoxels(moves);
         config.surfaceNodes = newPos;
         std::cout << "Finalize apply results completed." << std::endl;
     }
@@ -1438,15 +1437,15 @@ public:
         float affectRadius = astRadius * 1.5f;
         auto affected = grid.findInRadius(impactCenter, affectRadius);
         
-        std::vector<v3> toRemove;
-        std::vector<std::tuple<v3, Particle, v3>> toUpdate;
+        std::vector<NodeType> toRemove;
+        std::vector<std::pair<NodeType, ExactPosition>> toMove;
         
         for (auto& n : affected) {
             if (!n->isActive()) continue;
             
             float dist = (n->position() - impactCenter).norm();
             if (dist < astRadius) {
-                toRemove.push_back(n->position());
+                toRemove.push_back(n);
             } else {
                 Particle p = n->data;
                 float falloff = 1.0f - ((dist - astRadius) / (affectRadius - astRadius));
@@ -1464,16 +1463,14 @@ public:
                 v3 pushDir = (n->position() - impactCenter).normalized();
                 p.currentPos = n->position() + pushDir * (falloff * config.voxelSize * 2.0f);
                 
-                toUpdate.push_back({n->position(), p, newCol});
+                n->data = p;
+                n->setRgb(newCol);
+                toMove.push_back({n, p.currentPos});
             }
         }
         
-        for (auto& pos : toRemove) grid.remove(pos, config.voxelSize);
-        for (auto& up : toUpdate) {
-            grid.move(std::get<0>(up), std::get<1>(up).currentPos);
-            grid.updateData(std::get<1>(up).currentPos, std::get<1>(up));
-            grid.setColor(std::get<1>(up).currentPos, std::get<2>(up));
-        }
+        grid.removeVoxels(toRemove);
+        grid.moveVoxels(toMove);
         
         impactHistory.push_back({targetPos, affectRadius});
         std::cout << "  - Direct Impact processed. Radius: " << astRadius << std::endl;
@@ -1492,14 +1489,14 @@ public:
             
             auto affected = grid.findInRadius(currentPos, affectRadius);
             
-            std::vector<v3> toRemove;
+            std::vector<NodeType> toRemove;
             std::vector<std::tuple<v3, Particle, v3>> toUpdate;
             
             for (auto& n : affected) {
                 if (!n->isActive()) continue;
                 float dist = (n->position() - currentPos).norm();
                 if (dist < currentRadius) {
-                    toRemove.push_back(n->position());
+                    toRemove.push_back(n);
                 } else {
                     Particle p = n->data;
                     float falloff = 1.0f - ((dist - currentRadius) / (affectRadius - currentRadius));
@@ -1516,7 +1513,7 @@ public:
                 }
             }
             
-            for (auto& pos : toRemove) grid.remove(pos, config.voxelSize);
+            grid.removeVoxels(toRemove);
             for (auto& up : toUpdate) {
                 grid.updateData(std::get<0>(up), std::get<1>(up));
                 grid.setColor(std::get<0>(up), std::get<2>(up));
@@ -1542,14 +1539,14 @@ public:
             
             auto affected = grid.findInRadius(fragPos, fragRadius * 1.5f);
             
-            std::vector<v3> toRemove;
+            std::vector<NodeType> toRemove;
             std::vector<std::tuple<v3, Particle, v3>> toUpdate;
             
             for (auto& n : affected) {
                 if (!n->isActive()) continue;
                 float dist = (n->position() - fragPos).norm();
                 if (dist < fragRadius) {
-                    toRemove.push_back(n->position());
+                    toRemove.push_back(n);
                 } else {
                     Particle p = n->data;
                     float falloff = 1.0f - ((dist - fragRadius) / (fragRadius * 0.5f));
@@ -1565,7 +1562,7 @@ public:
                 }
             }
             
-            for (auto& pos : toRemove) grid.remove(pos, config.voxelSize);
+            grid.removeVoxels(toRemove);
             for (auto& up : toUpdate) {
                 grid.updateData(std::get<0>(up), std::get<1>(up));
                 grid.setColor(std::get<0>(up), std::get<2>(up));
@@ -1633,7 +1630,7 @@ public:
         TIME_FUNCTION;
         auto allNodes = grid.findInRadius(config.center, config.radius * 1.5f);
         
-        std::vector<std::pair<std::shared_ptr<Grid::Octree<Particle>::NodeData>, v3>> smoothMoves;
+        std::vector<std::pair<std::shared_ptr<Grid::Octree<Particle>::NodeData>, ExactPosition>> smoothMoves;
         
         for (auto& n : allNodes) {
             if (!n->isActive() || n->objectId() == config.numPlates) continue;
@@ -1656,11 +1653,8 @@ public:
             }
         }
         
-        for (auto& m : smoothMoves) {
-            v3 oldP = m.first->position();
-            m.first->data.currentPos = m.second;
-            grid.move(oldP, m.second);
-        }
+        for (auto& m : smoothMoves) m.first->data.currentPos = v3(m.second);
+        grid.moveVoxels(smoothMoves);
         grid.optimize();
         std::cout << "Applied Quick Smoothing to " << smoothMoves.size() << " surface nodes." << std::endl;
     }
@@ -1758,13 +1752,16 @@ public:
         }
 
         std::vector<v3> newPos(config.surfaceNodes.size());
+        std::vector<std::pair<std::shared_ptr<Grid::Octree<Particle>::NodeData>, ExactPosition>> moves;
         for (int i = 0; i < config.surfaceNodes.size(); i++) {
-            v3 oldP = config.surfaceNodes[i];
-            Particle p = surfData[i];
+            const Particle& p = surfData[i];
             newPos[i] = p.currentPos;
-            grid.move(oldP, p.currentPos);
-            grid.updateData(p.currentPos, p);
+            auto node = grid.find(config.surfaceNodes[i]);
+            if (!node) continue;
+            node->data = p;
+            moves.push_back({node, p.currentPos});
         }
+        grid.moveVoxels(moves);
         config.surfaceNodes = newPos;
         grid.optimize();
         std::cout << "Erosion completed." << std::endl;

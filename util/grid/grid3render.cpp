@@ -781,7 +781,7 @@ bool Octree<T>::finishPalette(BrickGPUData& g) {
             const bool blends = materialRoleOf(flags) == ColorRole::BLENDED;
             const float rough = (blends ? smoothest[group] : float(m.materialProps & 0xFFu) / 255.0f) - std::abs(float(int8_t(noise))) / 127.0f;
             const float metal = (blends ? shiniest[group] : float((m.materialProps >> 8) & 0xFFu) / 255.0f) + std::abs(float(int8_t(noise >> 8))) / 127.0f;
-            if ((flags & PALETTE_FLAG_STATIC) && (p.colorRGBA8 >> 24) >= 243u && rough >= 0.246f && (metal <= 0.5f || rough >= 0.497f)) flags |= PALETTE_FLAG_REUSE;
+            if ((flags & PALETTE_FLAG_STATIC) && (p.colorRGBA8 >> 24) >= 242u && rough >= 0.246f && (metal <= 0.5f || rough >= 0.497f)) flags |= PALETTE_FLAG_REUSE;
             if (m.chromaticity != 0u) flags |= PALETTE_FLAG_GLOWS;
             if ((obj.noise[colorGroupOf(flags)] & 0xFFFFFFu) != 0u) flags |= PALETTE_FLAG_NOISE;
             if ((noise & 0xFFFFFFu) != 0u) flags |= PALETTE_FLAG_MATERIAL_NOISE;
@@ -1344,31 +1344,30 @@ void Octree<T>::uploadBrickChanges() {
     TreeUse use(gate_);
     bool lights = false, colors = false;
     for (std::pair<const int, BrickObject>& o : brickWorld_.objects) {
-        if (o.second.changed.empty()) continue;
+        if (o.second.changed.empty() && o.second.colorsUploaded == o.second.palette.size()) continue;
         const std::shared_ptr<GridObject> object = getObject(o.first);
         if (object && !lights) {
             s_lock lock(object->objMutex);
             lights = canEmit(o.second, object->renderMaterials);
         }
         const std::unordered_map<int, BrickPaletteRange>::const_iterator range = brickGpu_.paletteRanges.find(o.first);
-        if (range == brickGpu_.paletteRanges.end()) brickPlacePalette(brickGpu_, o.second, true);
-        else if (o.second.palette.size() > range->second.room) bricksDirty_ = true;
+        const bool tooSmall = range != brickGpu_.paletteRanges.end() && o.second.palette.size() > range->second.room;
         colors = colors || range == brickGpu_.paletteRanges.end() || o.second.palette.size() != o.second.colorsUploaded;
+        if (range == brickGpu_.paletteRanges.end() || tooSmall) brickPlacePalette(brickGpu_, o.second, true);
+        if (tooSmall) {
+            for (uint32_t i = 0; i < o.second.bricks.size(); ++i)
+                if (!o.second.bricks[i].empty()) o.second.noteChange(i);
+            remadeAway_.insert(o.first);
+        }
+        if (o.second.colorsUploaded == 0)
+            for (const GPURenderData& l : brickLightPoints_) lights = lights || l.objectId == o.first;
         o.second.colorsUploaded = o.second.palette.size();
     }
     if (!brickGpu_.emptied.empty())
         for (const GPURenderData& l : brickLightPoints_) lights = lights || !brickWorld_.objects.contains(l.objectId);
-    if (lights || colors) {
-        const std::map<float, float> sizes = brickRegionSizes(brickWorld_);
-        for (const std::pair<const float, float>& s : sizes) {
-            const std::map<float, float>::iterator known = brickGpu_.regionSizes.try_emplace(s.first, s.second).first;
-            if (known->second != s.second) bricksDirty_ = true;
-        }
-    }
-    if (bricksDirty_) return;
+    if (lights || colors) brickGpu_.regionSizes.merge(brickRegionSizes(brickWorld_));
     std::vector<std::pair<uint32_t, Eigen::AlignedBox3f>> boxes;
-    const std::vector<uint32_t> stale = brickFlattenDirty(brickWorld_, brickGpu_, boxes);
-    if (stale.empty()) return;
+    std::vector<uint32_t> stale = brickFlattenDirty(brickWorld_, brickGpu_, boxes);
     if (std::exchange(brickGpu_.hasNewRegions, false)) {
         placeRegions();
         viewMoved_ = true;
@@ -1382,10 +1381,36 @@ void Octree<T>::uploadBrickChanges() {
         if (finishPalette(brickGpu_)) vkCtx.lightingFrame = frameCounter_ + 1;
         vkCtx.uploadBrickPalette(brickGpu_);
     }
-    for (uint32_t r : stale)
-        if (!brickGpu_.regions[r].away.empty()) loadWithin(root_, boxAround(brickGpu_.regions[r]));
-    vkCtx.uploadBricksDirty(brickWorld_, brickGpu_, stale);
+    std::set<uint32_t> again;
+    size_t whole = 0;
+    for (uint32_t r : stale) {
+        const bool away = !brickGpu_.regions[r].away.empty();
+        if (away && remadeAway_.empty()) loadWithin(root_, boxAround(brickGpu_.regions[r]));
+        if (away && !remadeAway_.empty()) again.insert(r);
+        else stale[whole++] = r;
+    }
+    stale.resize(whole);
+    if (!stale.empty()) vkCtx.uploadBricksDirty(brickWorld_, brickGpu_, stale);
+    remakeAway(std::move(again));
     if (lights) rebuildBrickLights();
+}
+
+template<typename T>
+void Octree<T>::remakeAway(std::set<uint32_t> regions) {
+    const std::set<int> objects = std::exchange(remadeAway_, {});
+    if (objects.empty()) return;
+    for (const auto& [place, parts] : storedRegions_)
+        for (const std::pair<int, BrickKey>& part : parts)
+            if (objects.contains(part.first)) regions.insert(brickRegionFor(brickGpu_, brickWorld_.objects.at(part.first), part.second));
+    std::vector<uint32_t> away;
+    for (uint32_t r : regions) {
+        if (brickGpu_.regions[r].away.empty()) continue;
+        brickGpu_.regions[r].version = ++brickGpu_.versions;
+        brickGpu_.regions[r].blank = 0;
+        for (uint32_t level = 0; level < BRICK_STREAMED; ++level) vkCtx.dropBrickSlot(size_t(r) * BRICK_LEVELS + level);
+        away.push_back(r);
+    }
+    if (!loadAway(away, false)) std::cerr << "GPU memory full: some far bricks are missing" << std::endl;
 }
 
 template<typename T>
