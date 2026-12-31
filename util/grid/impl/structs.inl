@@ -80,6 +80,10 @@ static constexpr float DDGI_HYSTERESIS = 0.80f;
 static constexpr float DDGI_DEPTH_SHARPNESS = 50.0f;
 static constexpr float DDGI_NORMAL_BIAS = 0.25f;
 
+static constexpr size_t PACKED_SHARE = 8;
+
+static constexpr uint32_t SMALL_PART = 1u << 31;
+static constexpr uint32_t GRAIN_PART = 1u << 30;
 
 template<typename> struct is_shared_ptr : std::false_type {};
 template<typename T> struct is_shared_ptr<std::shared_ptr<T>> : std::true_type {};
@@ -735,6 +739,20 @@ inline uint32_t packMaterialNoise(const Vec3& range, float size) {
     return packed;
 }
 
+static constexpr int EFFECT_STRETCH = 0;
+static constexpr int EFFECT_HIGHLIGHT = 8;
+static constexpr int EFFECT_SUBSURFACE = 16;
+static constexpr int EFFECT_FLICKER = 24;
+
+inline uint8_t packGrain(const Vec3& direction) {
+    constexpr float STEPS = 7.0f;
+    Vec3 d = direction.z() < 0.0f ? Vec3(-direction) : direction;
+    const float sum = d.lpNorm<1>();
+    if (sum <= 0.0f) return 0;
+    d /= sum;
+    return uint8_t(1 + std::lround((d.x() + d.y() + 1.0f) * STEPS) + 15 * std::lround((d.x() - d.y() + 1.0f) * STEPS));
+}
+
 ///@brief Full per-voxel material spec used by detailed primitive insertion.
 struct VoxelMat {
     Vec3 albedo{0.7f, 0.7f, 0.7f};
@@ -785,24 +803,26 @@ struct VoxelBatch {
     struct Voxel {
         ExactPosition at;
         uint32_t look;
-        uint32_t count = 1;
+        uint32_t count : 24 = 1;
+        uint32_t grain : 8 = 0;
     };
     std::vector<Look> looks;
     std::vector<Voxel> voxels;
+    uint8_t grain = 0;
 
     void addVoxel(const ExactPosition& pos, int objectId, float voxel, const VoxelMat& m) {
-        voxels.push_back({pos, lookOf(objectId, voxel, m)});
+        voxels.push_back({pos, lookOf(objectId, voxel, m), 1, grain});
     }
 
     void addColumn(const ExactPosition& top, uint32_t count, int objectId, float voxel, const VoxelMat& m) {
-        voxels.push_back({top, lookOf(objectId, voxel, m), count});
+        voxels.push_back({top, lookOf(objectId, voxel, m), count, grain});
     }
 
     void splitColumns() {
         std::vector<Voxel> all;
         for (const Voxel& v : voxels)
             for (uint32_t k = 0; k < v.count; ++k)
-                all.push_back({ExactPosition(v.at.exact() - Eigen::Vector3d(0.0, 0.0, double(k) * looks[v.look].size)), v.look});
+                all.push_back({ExactPosition(v.at.exact() - Eigen::Vector3d(0.0, 0.0, double(k) * looks[v.look].size)), v.look, 1, v.grain});
         for (size_t i = all.size(); i-- > 0;) looks[all[i].look].first = i;
         voxels = std::move(all);
     }
@@ -909,6 +929,8 @@ struct GridObject_ {
 
     std::array<uint32_t, COLOR_GROUPS> noise{};
     std::array<uint32_t, COLOR_GROUPS> materialNoise{};
+    std::array<uint32_t, COLOR_GROUPS> effects{};
+    uint8_t grain = 0;
     std::atomic<bool> placed{false};
     bool moves = false;
 
@@ -916,8 +938,10 @@ struct GridObject_ {
 
     explicit GridObject_(int id) : id(id), objectFlags(OBJ_ALLOW_PARTIAL_UNLOAD_BIT) {}
     GridObject_(const GridObject_& o) : id(o.id), objectFlags(o.objectFlags), splitPolicy(o.splitPolicy), origin(o.origin), turn(o.turn),
-            center(o.center), renderMaterials(o.renderMaterials), renderMatMap(o.renderMatMap), spareMaterials(o.spareMaterials), physicsMaterials(o.physicsMaterials), physicsMatMap(o.physicsMatMap), extent(o.extent), noise(o.noise), materialNoise(o.materialNoise),
-            placed(o.placed.load()), moves(o.moves), smallestVoxel(o.smallestVoxel.load()), smallestSinceScan(o.smallestSinceScan.load()),
+            center(o.center), renderMaterials(o.renderMaterials), renderMatMap(o.renderMatMap), spareMaterials(o.spareMaterials), 
+            physicsMaterials(o.physicsMaterials), physicsMatMap(o.physicsMatMap), extent(o.extent), noise(o.noise), 
+            materialNoise(o.materialNoise), effects(o.effects), grain(o.grain), placed(o.placed.load()), 
+            moves(o.moves), smallestVoxel(o.smallestVoxel.load()), smallestSinceScan(o.smallestSinceScan.load()),
             voxelSizeStale(o.voxelSizeStale.load()) {
         for (const std::pair<const int, SubObject_<T>>& s : o.subObjects) {
             SubObject_<T>& mine = subObjects.emplace(s.first, s.second).first->second;
@@ -927,6 +951,11 @@ struct GridObject_ {
     std::atomic<float> smallestVoxel{0.0f};
     std::atomic<float> smallestSinceScan{0.0f};
     std::atomic<bool> voxelSizeStale{true};
+
+    void setEffect(int which, uint32_t value, int group) {
+        for (int g = 0; g < COLOR_GROUPS; ++g)
+            if (group < 0 || g == group) effects[g] = (effects[g] & ~(0xFFu << which)) | std::min(value, 255u) << which;
+    }
 
     void placeNear(const ExactPosition& first) {
         if (placed.load()) return;
@@ -2100,6 +2129,7 @@ struct Brick {
     uint8_t bits = 0;
     uint8_t colors = 0;
     uint8_t single = BRICK_EMPTY;
+    uint8_t grain = 0;
     std::array<uint64_t, BRICK_OCC_WORDS> occ{};
     std::unique_ptr<uint8_t[]> cells;
     std::unique_ptr<std::array<uint64_t, BRICK_OCC_WORDS>> treeCells;
@@ -2143,7 +2173,7 @@ struct Brick {
     Brick() = default;
     Brick(Brick&&) = default;
     Brick& operator=(Brick&&) = default;
-    Brick(const Brick& o) : key(o.key), place(o.place), count(o.count), dirty(o.dirty), listed(o.listed), bits(o.bits), colors(o.colors), single(o.single), occ(o.occ) {
+    Brick(const Brick& o) : key(o.key), place(o.place), count(o.count), dirty(o.dirty), listed(o.listed), bits(o.bits), colors(o.colors), single(o.single), grain(o.grain), occ(o.occ) {
         if (o.cells) {
             cells = std::make_unique<uint8_t[]>(cellBytes(bits));
             std::memcpy(cells.get(), o.cells.get(), cellBytes(bits));
@@ -2424,6 +2454,8 @@ struct BrickObject {
     float smoothness = 0.0f;
     std::array<uint32_t, COLOR_GROUPS> noise{};
     std::array<uint32_t, COLOR_GROUPS> materialNoise{};
+    std::array<uint32_t, COLOR_GROUPS> effects{};
+    uint8_t grain = 0;
     std::vector<GPUMaterial> materials;
     std::vector<uint8_t> materialOf;
 
@@ -2448,6 +2480,8 @@ struct BrickObject {
         smoothness = o.smoothness;
         noise = o.noise;
         materialNoise = o.materialNoise;
+        effects = o.effects;
+        grain = o.grain;
         materials = o.materials;
         materialOf = o.materialOf;
     }

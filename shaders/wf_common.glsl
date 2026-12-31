@@ -170,21 +170,9 @@ layout(std430, binding = 1) readonly buffer PointBuffer { GPURenderData points[]
 layout(std430, binding = 3) readonly buffer SkyboxBuffer { vec4 skyPixels[]; };
 layout(std430, binding = 4) readonly buffer LightBuffer { uint emissiveIndices[]; };
 
-struct LightCluster {
-    vec4 centerRadius;
-    vec4 intensityReach;
-    uint first;
-    uint count;
-    uint pad0;
-    uint pad1;
-};
-layout(std430, binding = 32) readonly buffer LightClusterBuffer { LightCluster lightClusters[]; };
-// Light grid: [0..2] origin, [3] cell size, [4..6] cells per axis (float bits / uints), then per
-// cell (first, count) into the cluster lists that follow: the clusters whose reach touches the cell
-layout(std430, binding = 33) readonly buffer LightGridBuffer { uint lightGrid[]; };
-const uint LIGHT_GRID_HEADER = 8u;
-const int LIGHT_GRID_SPLIT = 4;
-const uint LIGHT_GRID_SPLIT_BIT = 0x80000000u;
+#define LIGHT_CLUSTER_BINDING 32
+#define LIGHT_GRID_BINDING 33
+#include "light_grid.glsl"
 layout(std430, binding = 34) readonly buffer LightClusterOfBuffer { uint lightClusterOf[]; };
 layout(std430, binding = 28) readonly buffer SkyImportanceBuffer { float skyImp[]; };
 const uint SKY_IMP_HEADER = 4u;
@@ -444,15 +432,22 @@ float vndfReflectPdf(float NdotV, float NdotH, float alpha2) {
     return smith(NdotV, alpha2) * ggxD(NdotH, alpha2) / max(1e-6, 4.0 * NdotV);
 }
 
-float bsdfPdfW(vec3 N, vec3 V, vec3 L, float alpha2, float pspec, float pdiff) {
+float bsdfPdfW(vec3 N, vec3 G, vec3 V, vec3 L, float alpha2, float pspec, float pdiff) {
     float NdotL = dot(N, L);
     if (NdotL <= 0.0) return 0.0;
-    float NdotV = max(1e-4, dot(N, V));
+    float NdotV = max(1e-4, dot(G, V));
     vec3 H = normalize(V + L);
-    float NdotH = max(0.0, dot(N, H));
+    float NdotH = max(0.0, dot(G, H));
     float pdfSpec = vndfReflectPdf(NdotV, NdotH, alpha2);
     float pdfDiff = NdotL / PI;
     return pspec * pdfSpec + pdiff * pdfDiff;
+}
+
+float glintAt(vec3 G, vec3 V, vec3 L, vec3 H, float alpha2, float NdotL) {
+    float GdotV = max(1e-4, dot(G, V));
+    float GdotL = dot(G, L);
+    if (GdotL <= 0.0) return 0.0;
+    return ggxD(max(0.0, dot(G, H)), alpha2) * smith(GdotV, alpha2) * smith(GdotL, alpha2) / max(1e-5, 4.0 * GdotV * NdotL);
 }
 
 float misWeight(float a, float b) {
@@ -886,23 +881,7 @@ uint lightProxyIndexAt(vec3 p, GPURenderData cell) {
 
 ///@brief The light grid cell holding x: its first entry in lightGrid and how many clusters reach
 ///       it (0: none, so light sampling there is skipped)
-uvec2 lightCellAt(vec3 x) {
-    if (cam.emissiveCount <= 0 || lightGrid.length() <= int(LIGHT_GRID_HEADER)) return uvec2(0u);
-    float cell = uintBitsToFloat(lightGrid[3]);
-    if (cell <= 0.0) return uvec2(0u);
-    vec3 o = vec3(uintBitsToFloat(lightGrid[0]), uintBitsToFloat(lightGrid[1]), uintBitsToFloat(lightGrid[2]));
-    ivec3 d = ivec3(int(lightGrid[4]), int(lightGrid[5]), int(lightGrid[6]));
-    ivec3 c = ivec3(floor((x - o) / cell));
-    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, d))) return uvec2(0u);
-    uint i = LIGHT_GRID_HEADER + uint((c.z * d.y + c.y) * d.x + c.x) * 2u;
-    while ((lightGrid[i + 1u] & LIGHT_GRID_SPLIT_BIT) != 0u) {
-        o += vec3(c) * cell;
-        cell /= float(LIGHT_GRID_SPLIT);
-        c = clamp(ivec3(floor((x - o) / cell)), ivec3(0), ivec3(LIGHT_GRID_SPLIT - 1));
-        i = lightGrid[i] + uint((c.z * LIGHT_GRID_SPLIT + c.y) * LIGHT_GRID_SPLIT + c.x) * 2u;
-    }
-    return uvec2(lightGrid[i], lightGrid[i + 1u]);
-}
+uvec2 lightCellAt(vec3 x) { return cam.emissiveCount <= 0 ? uvec2(0u) : gridCellAt(x); }
 
 ///@brief Probability that light sampling with cell list `cell` picks light proxy lightIdx: a
 ///       cluster uniformly from the list, then a member uniformly (0 when its cluster is not listed)

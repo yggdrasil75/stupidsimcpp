@@ -78,6 +78,11 @@ public:
             freeKeyboard(dt);
         }
         drawPanel();
+        if (boltSeconds >= 0.0f) {
+            const float bright = flashAt(boltSeconds);
+            octree.setLightning(boltFrom, boltTo, boltBrightness * bright, boltSeed);
+            boltSeconds = bright > 0.0f ? boltSeconds + dt : -1.0f;
+        }
         drawViewport();
     }
 
@@ -91,6 +96,11 @@ private:
     float fogStart = 200.0f;
     float fogEnd = 4500.0f;
     int passIndex = 0;
+
+    ExactPosition boltFrom, boltTo;
+    float boltSeconds = -1.0f;
+    float boltBrightness = 40.0f;
+    uint32_t boltSeed = 0;
 
     Character::BoxPerson person;
     /// not ground to stand on: the character walks through these
@@ -260,6 +270,16 @@ private:
         }
     }
 
+    void strikeLightning() {
+        const float turn = std::atan2(cam.direction.y(), cam.direction.x()) + frand(-0.4f, 0.4f), away = frand(60.0f, 400.0f);
+        const float x = std::clamp(cam.origin.x() + away * std::cos(turn), -cfg::groundHalf, cfg::groundHalf);
+        const float y = std::clamp(cam.origin.y() + away * std::sin(turn), -cfg::groundHalf, cfg::groundHalf);
+        boltTo = Vec3(x, y, groundSurface(x, y));
+        boltFrom = boltTo + Vec3(frand(-90.0f, 90.0f), frand(-90.0f, 90.0f), 400.0f);
+        boltSeconds = 0.0f;
+        ++boltSeed;
+    }
+
     void drawLightingTab() {
         for (int i = 0; i < (int)passes.size(); ++i) {
             if (ImGui::RadioButton(passes[i].name.c_str(), passIndex == i) && passIndex != i) {
@@ -270,6 +290,8 @@ private:
         }
         if (ImGui::SliderFloat("Haze", &air.haze, 0.0f, 10.0f)) octree.setAtmosphere(air);
         if (ImGui::SliderFloat("Eye adaptation", &air.adaptation, 0.0f, 1.0f)) octree.setAtmosphere(air);
+        if (ImGui::Button("Strike lightning")) strikeLightning();
+        ImGui::SliderFloat("Lightning brightness", &boltBrightness, 1.0f, 200.0f);
         if (ImGui::SliderFloat("Exposure", &exposure, 0.0f, 8.0f)) octree.setExposure(exposure);
         bool fog = ImGui::SliderFloat("Fog starts at", &fogStart, 0.0f, 5000.0f, "%.0f m");
         fog |= ImGui::SliderFloat("Fog is thickest at", &fogEnd, 10.0f, 15000.0f, "%.0f m");

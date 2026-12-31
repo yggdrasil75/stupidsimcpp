@@ -1095,6 +1095,7 @@ static void limb(Grid::VoxelBatch& batch, const Vec3& base, const Vec3& tip, flo
     const float length = (tip - base).norm(), most = std::max(std::max(from, to), THINNEST * s);
     if (length <= 0.0f) return;
     const Vec3 dir = (tip - base) / length;
+    batch.grain = Grid::packGrain(dir);
     int along;
     dir.cwiseAbs().maxCoeff(&along);
     const int u = (along + 1) % 3, v = (along + 2) % 3;
@@ -1116,6 +1117,7 @@ static void limb(Grid::VoxelBatch& batch, const Vec3& base, const Vec3& tip, flo
                 batch.addVoxel(p, oid, s, bark);
             }
     }
+    batch.grain = 0;
 }
 
 static void branch(Grid::VoxelBatch& batch, const Vec3& base, Vec3 dir, float length, float radius, int depth,
@@ -1513,6 +1515,16 @@ static void buildBonsaiRock(Octree& octree) {
             }
 }
 
+///@brief How bright lightning is after it strikes, up to 1: a few strokes that each die away
+static float flashAt(float seconds) {
+    constexpr float STROKES[][2] = {{0.0f, 1.0f}, {0.10f, 0.5f}, {0.17f, 0.8f}, {0.32f, 0.35f}}, FADES_IN = 0.03f, LASTS = 0.5f;
+    if (seconds >= LASTS) return 0.0f;
+    float bright = 0.0f;
+    for (const float (&stroke)[2] : STROKES)
+        if (seconds >= stroke[0]) bright = std::max(bright, stroke[1] * std::exp((stroke[0] - seconds) / FADES_IN));
+    return bright;
+}
+
 struct LightingPass {
     std::string name;
     Vec3 sunDir;
@@ -1612,6 +1624,10 @@ static void varyColors(Octree& octree) {
     octree.setObjectNoise(cfg::OID_MOSS, Vec3(0.30f, 0.20f, 0.30f), 0.15f);
     octree.setObjectNoise(cfg::OID_BARK, Vec3(0.30f, 0.32f, 0.34f), 0.12f);
     octree.setObjectNoise(cfg::OID_LOG, Vec3(0.30f, 0.32f, 0.34f), 0.12f);
+    octree.setObjectGrain(cfg::OID_BARK, 5.0f, 0.0f);
+    octree.setObjectFlicker(cfg::OID_EMBER, 0.4f);
+    octree.setObjectSubsurface(cfg::OID_EMBER, 0.08f);
+    octree.setObjectGrain(cfg::OID_LOG, 5.0f, 0.0f, Vec3(1.6f, -1.6f, 0.0f));
     octree.setObjectNoise(cfg::OID_NEEDLE, Vec3(0.20f, 0.15f, 0.20f), 0.2f);
 }
 

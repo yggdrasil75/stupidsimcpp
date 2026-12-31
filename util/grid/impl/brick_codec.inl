@@ -39,6 +39,20 @@ struct BitPacker {
         return bit;
     }
 
+    bool codeAt(uint32_t zero, bool bit) {
+        const uint32_t bound = (range >> 16) * zero;
+        if (!bit) range = bound;
+        else {
+            low += bound;
+            range -= bound;
+        }
+        while (range < (1u << 24)) {
+            range <<= 8;
+            shift();
+        }
+        return bit;
+    }
+
     void finish() {
         for (int i = 0; i < 5; ++i) shift();
     }
@@ -70,6 +84,71 @@ struct BitUnpacker {
         while (range < (1u << 24)) {
             range <<= 8;
             value = value << 8 | next();
+        }
+        return bit;
+    }
+
+    bool codeAt(uint32_t zero, bool) {
+        const uint32_t bound = (range >> 16) * zero;
+        const bool bit = value >= bound;
+        if (!bit) range = bound;
+        else {
+            value -= bound;
+            range -= bound;
+        }
+        while (range < (1u << 24)) {
+            range <<= 8;
+            value = value << 8 | next();
+        }
+        return bit;
+    }
+};
+
+struct MixTables {
+    std::array<int16_t, 4096> stretched{};
+    std::array<uint16_t, 4096> squashed{};
+    std::array<uint16_t, 256> share{};
+
+    constexpr MixTables() {
+        constexpr std::array<int, 33> CURVE{1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348, 3607, 3785, 3901, 3975, 4022, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094};
+        for (int i = 0; i < 4096; ++i) squashed[i] = uint16_t((CURVE[i >> 7] * (128 - (i & 127)) + CURVE[(i >> 7) + 1] * (i & 127) + 64) >> 3);
+        int next = 0;
+        for (int i = 0; i < 4096; ++i)
+            for (; next <= squashed[i] >> 4; ++next) stretched[next] = int16_t(i - 2048);
+        for (; next < 4096; ++next) stretched[next] = 2047;
+        for (int i = 0; i < 256; ++i) share[i] = uint16_t(655360 / (10 * i + 16));
+    }
+};
+inline constexpr MixTables MIX_TABLES;
+
+struct Guess {
+    uint16_t chance = 32768;
+    uint8_t seen = 0;
+};
+
+template<size_t N>
+struct Mixer {
+    static constexpr int RATE = 10, LEAST = 24, MOST_SEEN = 250;
+    std::array<int32_t, N> weight;
+
+    Mixer() { weight.fill(65536 / int32_t(N) + 6000); }
+
+    template<typename Coder>
+    bool code(Coder& coder, const std::array<Guess*, N>& guesses, bool bit) {
+        std::array<int32_t, N> says;
+        int64_t sum = 0;
+        for (size_t i = 0; i < N; ++i) {
+            says[i] = MIX_TABLES.stretched[guesses[i]->chance >> 4];
+            sum += int64_t(says[i]) * weight[i];
+        }
+        const int32_t one = std::clamp<int32_t>(MIX_TABLES.squashed[std::clamp<int64_t>(sum >> 16, -2047, 2047) + 2048], LEAST, 65536 - LEAST);
+        bit = coder.codeAt(uint32_t(65536 - one), bit);
+        const int32_t off = (int32_t(bit) << 16) - one;
+        for (size_t i = 0; i < N; ++i) {
+            weight[i] += (says[i] * (off >> 4) + (1 << (RATE - 1))) >> RATE;
+            Guess& g = *guesses[i];
+            g.chance = uint16_t(g.chance + ((int64_t(int32_t(bit) * 65535 - g.chance) * MIX_TABLES.share[g.seen]) >> 16));
+            g.seen += g.seen < MOST_SEEN;
         }
         return bit;
     }
@@ -155,27 +234,27 @@ public:
 
     static std::vector<Spline> find(const std::vector<const Brick*>& bricks) {
         std::vector<Spline> found;
-        if (bricks.empty() || !isRound(bricks)) return found;
         SplineFinder finder;
-        for (const Brick* b : bricks) {
-            std::array<uint64_t, BRICK_OCC_WORDS>& words = finder.left[b->key];
-            for (int w = 0; w < BRICK_OCC_WORDS; ++w) words[w] = b->compacted(w);
-        }
+        for (const Brick* b : bricks) finder.left.emplace(b->key, wordsOf(*b));
         for (int axis : {2, 0, 1}) finder.follow(axis, found);
         return found;
     }
 
-private:
-    static constexpr int SHORTEST = 10, WIDEST = 100;
+    static BrickKey lowest(const BrickKey& a, const BrickKey& b) { return BrickKey{std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)}; }
+    static BrickKey highest(const BrickKey& a, const BrickKey& b) { return BrickKey{std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)}; }
 
-    struct Slice {
-        int32_t along;
-        std::array<float, 7> at;
-        std::vector<std::array<int32_t, 2>> cells;
-    };
-    using Chain = std::vector<Slice>;
+    static bool isIn(const BrickKey& k, const std::array<BrickKey, 2>& box) {
+        return k.x >= box[0].x && k.y >= box[0].y && k.z >= box[0].z && k.x <= box[1].x && k.y <= box[1].y && k.z <= box[1].z;
+    }
 
-    Slices left;
+    static std::array<BrickKey, 2> boxOf(const std::vector<const Brick*>& bricks) {
+        std::array<BrickKey, 2> box{BrickKey{INT32_MAX, INT32_MAX, INT32_MAX}, BrickKey{INT32_MIN, INT32_MIN, INT32_MIN}};
+        for (const Brick* b : bricks) {
+            box[0] = lowest(box[0], b->key);
+            box[1] = highest(box[1], b->key);
+        }
+        return box;
+    }
 
     static bool isRound(const std::vector<const Brick*>& bricks) {
         constexpr size_t SAMPLES = 256;
@@ -195,6 +274,98 @@ private:
         return covered * 9 < columns * 5 && touching * 10 > voxels * 7;
     }
 
+    static std::vector<Spline> reaching(const std::vector<Spline>& all, const std::vector<const Brick*>& bricks) {
+        const std::array<BrickKey, 2> box = boxOf(bricks);
+        Slices own;
+        for (const Brick* b : bricks) own.emplace(b->key, wordsOf(*b));
+        std::vector<Spline> found;
+        for (const Spline& spline : all) {
+            bool joins = false;
+            for (size_t k = 0; k + 1 < spline.knots.size(); ++k) {
+                if (!meets(spline, k, box)) {
+                    joins = false;
+                    continue;
+                }
+                Slices drawn;
+                draw(Spline{spline.axis, {spline.knots[k], spline.knots[k + 1]}}, drawn);
+                int right = 0, wrong = 0;
+                for (const std::pair<const BrickKey, std::array<uint64_t, BRICK_OCC_WORDS>>& d : drawn) {
+                    if (!isIn(d.first, box)) continue;
+                    const Slices::const_iterator at = own.find(d.first);
+                    for (int w = 0; w < BRICK_OCC_WORDS; ++w) {
+                        const int hits = at == own.end() ? 0 : std::popcount(d.second[w] & at->second[w]);
+                        right += hits;
+                        wrong += std::popcount(d.second[w]) - hits;
+                    }
+                }
+                if (right <= WRONG_WORTH * wrong + (joins ? 1 : 2) * KNOT_WORTH) {
+                    joins = false;
+                    continue;
+                }
+                if (joins) found.back().knots.push_back(spline.knots[k + 1]);
+                else found.push_back({spline.axis, {spline.knots[k], spline.knots[k + 1]}});
+                joins = true;
+            }
+        }
+        return found;
+    }
+
+private:
+    static constexpr int SHORTEST = 10;
+    static constexpr int WIDEST = 100;
+    static constexpr int KNOT_WORTH = 45;
+    static constexpr int WRONG_WORTH = 4;
+    static constexpr int NEAR = 8;
+    static constexpr size_t FEWEST_CELLS = 12;
+
+    static std::array<uint64_t, BRICK_OCC_WORDS> wordsOf(const Brick& b) {
+        std::array<uint64_t, BRICK_OCC_WORDS> words;
+        for (int w = 0; w < BRICK_OCC_WORDS; ++w) words[w] = b.compacted(w);
+        return words;
+    }
+
+    static bool meets(const Spline& spline, size_t k, const std::array<BrickKey, 2>& box) {
+        const Knot &a = spline.knots[k], &b = spline.knots[k + 1];
+        const Eigen::Vector4i from = Cut(a, b, a.along).box(), to = Cut(a, b, b.along).box();
+        const BrickKey low = turned(spline.axis, a.along, std::min(from[0], to[0]) - 1, std::min(from[2], to[2]) - 1), high = turned(spline.axis, b.along, std::max(from[1], to[1]) + 1, std::max(from[3], to[3]) + 1);
+        return low.x >> 3 <= box[1].x && low.y >> 3 <= box[1].y && low.z >> 3 <= box[1].z && high.x >> 3 >= box[0].x && high.y >> 3 >= box[0].y && high.z >> 3 >= box[0].z;
+    }
+
+    static std::array<int32_t, 2> placeOf(float u, float v) { return {int32_t(std::floor(u / NEAR)), int32_t(std::floor(v / NEAR))}; }
+
+    struct Slice {
+        int32_t along;
+        std::array<float, 7> at;
+        std::vector<std::array<int32_t, 2>> cells;
+        std::array<float, 4> box{};
+    };
+    using Chain = std::vector<Slice>;
+
+    Slices left;
+
+    static bool peel(Slice& s, const Chain& chain, Slice& part) {
+        constexpr size_t KNOWN = 4, LOOKS = 16;
+        constexpr float ROOM = 0.5f;
+        const Slice& last = chain.back();
+        if (chain.size() < KNOWN || last.cells.size() < FEWEST_CELLS || s.cells.size() < last.cells.size()) return false;
+        if (last.at[0] < s.box[0] || last.at[1] < s.box[1] || last.at[0] > s.box[2] || last.at[1] > s.box[3]) return false;
+        std::array<float, 4> radius{};
+        const size_t looks = std::min(chain.size(), LOOKS);
+        for (size_t i = chain.size() - looks; i < chain.size(); ++i)
+            for (int side = 0; side < 4; ++side) radius[side] += chain[i].at[2 + side] / float(looks);
+        std::vector<std::array<int32_t, 2>> rest;
+        part.along = s.along;
+        part.cells.clear();
+        for (const std::array<int32_t, 2>& c : s.cells) {
+            const float x = float(c[0]) + 0.5f - last.at[0], y = float(c[1]) + 0.5f - last.at[1];
+            const float u = x / (radius[x < 0.0f] + ROOM), v = y / (radius[2 + (y < 0.0f)] + ROOM);
+            (u * u + v * v <= 1.0f ? part.cells : rest).push_back(c);
+        }
+        if (part.cells.size() * 4 < last.cells.size() * 3 || !measure(part) || !continues(last, part)) return false;
+        s.cells = std::move(rest);
+        return true;
+    }
+
     static bool measure(Slice& s) {
         Eigen::Array2f sum = Eigen::Array2f::Zero(), low = Eigen::Array2f::Constant(1e9f), high = -low;
         for (const std::array<int32_t, 2>& c : s.cells) {
@@ -203,6 +374,7 @@ private:
             low = low.min(p);
             high = high.max(p);
         }
+        s.box = {low.x(), low.y(), high.x(), high.y()};
         if (((high - low) > float(WIDEST)).any()) return false;
         const Eigen::Array2f middle = sum / float(s.cells.size());
         s.at = {middle.x(), middle.y(), high.x() - middle.x() + 0.5f, middle.x() - low.x() + 0.5f, high.y() - middle.y() + 0.5f, middle.y() - low.y() + 0.5f, 0.0f};
@@ -259,14 +431,16 @@ private:
                         stack.push_back({u, v});
                     }
                 }
-                if (measure(s)) slices.push_back(std::move(s));
+                slices.push_back(std::move(s));
             }
         }
         return slices;
     }
 
+    static constexpr float SHIFT = 1.8f;
+
     static bool continues(const Slice& a, const Slice& b) {
-        constexpr float SHIFT = 1.8f, GROW = 1.6f;
+        constexpr float GROW = 1.6f;
         if (b.along != a.along + 1 || std::hypot(a.at[0] - b.at[0], a.at[1] - b.at[1]) > SHIFT) return false;
         for (int i = 2; i < 6; ++i)
             if (std::abs(a.at[i] - b.at[i]) > GROW) return false;
@@ -344,7 +518,7 @@ private:
     }
 
     void fit(int axis, const Chain& chain, std::vector<Spline>& found) {
-        constexpr int KNOT_WORTH = 45, SLICE_WORTH = 4, WRONG_WORTH = 4;
+        constexpr int SLICE_WORTH = 4;
         if (chain.size() < SHORTEST) return;
         std::vector<size_t> ends{0};
         split(chain, 0, chain.size() - 1, ends);
@@ -415,6 +589,17 @@ private:
         }
     }
 
+    ///@brief Chains whose last slice is in a box, lowest number first. Some are a little outside
+    static std::vector<size_t> chainsIn(const std::map<std::array<int32_t, 2>, std::vector<size_t>>& near, const std::array<float, 4>& box) {
+        std::vector<size_t> found;
+        const std::array<int32_t, 2> low = placeOf(box[0], box[1]), high = placeOf(box[2], box[3]);
+        for (int32_t u = low[0]; u <= high[0]; ++u)
+            for (std::map<std::array<int32_t, 2>, std::vector<size_t>>::const_iterator at = near.lower_bound({u, low[1]}); at != near.end() && at->first[0] == u && at->first[1] <= high[1]; ++at)
+                found.insert(found.end(), at->second.begin(), at->second.end());
+        std::sort(found.begin(), found.end());
+        return found;
+    }
+
     void follow(int axis, std::vector<Spline>& found) {
         std::map<int32_t, std::vector<BrickKey>> slabs;
         for (const std::pair<const BrickKey, std::array<uint64_t, BRICK_OCC_WORDS>>& b : left)
@@ -424,23 +609,42 @@ private:
             for (int in = 0; in < BRICK_DIM; ++in) {
                 std::vector<Chain> next;
                 std::vector<uint8_t> taken(open.size(), 0);
+                std::vector<Slice> others;
+                std::map<std::array<int32_t, 2>, std::vector<size_t>> near;
+                for (size_t i = 0; i < open.size(); ++i) near[placeOf(open[i].back().at[0], open[i].back().at[1])].push_back(i);
                 for (Slice& s : slicesOf(axis, slab.first, slab.second, in)) {
                     size_t best = open.size();
+                    const bool fits = measure(s);
                     float nearest = 1e9f;
-                    for (size_t i = 0; i < open.size(); ++i) {
+                    for (size_t i : fits ? chainsIn(near, {s.at[0] - SHIFT, s.at[1] - SHIFT, s.at[0] + SHIFT, s.at[1] + SHIFT}) : std::vector<size_t>()) {
                         if (taken[i] || !continues(open[i].back(), s)) continue;
                         const float away = std::hypot(open[i].back().at[0] - s.at[0], open[i].back().at[1] - s.at[1]);
                         if (away >= nearest) continue;
                         nearest = away;
                         best = i;
                     }
-                    Chain chain;
-                    if (best < open.size()) {
-                        taken[best] = 1;
-                        chain = std::move(open[best]);
+                    if (best == open.size()) {
+                        others.push_back(std::move(s));
+                        continue;
                     }
-                    chain.push_back(std::move(s));
-                    next.push_back(std::move(chain));
+                    taken[best] = 1;
+                    open[best].push_back(std::move(s));
+                    next.push_back(std::move(open[best]));
+                }
+                for (Slice& s : others) {
+                    Slice part;
+                    std::vector<size_t> widest;
+                    if (s.cells.size() >= FEWEST_CELLS)
+                        for (size_t i : chainsIn(near, s.box))
+                            if (!taken[i]) widest.push_back(i);
+                    std::sort(widest.begin(), widest.end(), [&open](size_t a, size_t b) { return std::make_pair(open[b].back().cells.size(), a) < std::make_pair(open[a].back().cells.size(), b); });
+                    for (size_t i : widest) {
+                        if (!peel(s, open[i], part)) continue;
+                        taken[i] = 1;
+                        open[i].push_back(std::move(part));
+                        next.push_back(std::move(open[i]));
+                    }
+                    if (!s.cells.empty() && measure(s)) next.push_back(Chain{std::move(s)});
                 }
                 for (size_t i = 0; i < open.size(); ++i)
                     if (!taken[i] && open[i].size() >= SHORTEST) done.push_back(std::move(open[i]));
@@ -457,6 +661,8 @@ class BrickCodec {
 
     Coder& coder;
     uint16_t nextOdds = 2048, singleOdds = 2048;
+    std::array<uint16_t, 257> grainOdds;
+    uint8_t grainBefore = 0;
     std::array<uint16_t, 2> sameOdds, plainOdds;
     std::array<std::array<uint16_t, 128>, 3> stepOdds;
     std::array<uint16_t, 256> colorOdds;
@@ -472,6 +678,15 @@ class BrickCodec {
     std::array<uint16_t, 2> asDrawnOdds;
     std::array<uint16_t, 80> drawnOdds;
     std::array<std::array<uint16_t, 128>, 11> splineOdds;
+    struct Mixed {
+        static constexpr int SHAPES = 6, COLORS = 3;
+        std::array<std::array<Guess, 4096>, SHAPES> shape;
+        std::array<Mixer<SHAPES>, 16> shapeMixers;
+        std::array<std::array<Guess, 512>, COLORS> color;
+        std::array<Mixer<COLORS>, DEPTHS> colorMixers;
+        std::vector<uint8_t> usual;
+    };
+    std::unique_ptr<Mixed> mixed;
     size_t backAt = 0, underAt = 0;
     int sameBefore = 0, plainBefore = 1;
     uint8_t singleBefore = 0;
@@ -577,6 +792,124 @@ class BrickCodec {
         }
     }
 
+    void codeMixedShape(BrickShape& b, const std::array<uint64_t, BRICK_OCC_WORDS>* guess, const BrickShape* previous, const BrickShape* left, const BrickShape* back, const BrickShape* under) {
+        int same = guess ? 1 : 0;
+        for (int z = 0; z < BRICK_DIM; ++z) {
+            const uint64_t low = z > 0 ? b.occ[z - 1] : under ? under->occ[7] : 0u;
+            const uint64_t lower = z > 1 ? b.occ[z - 2] : under ? under->occ[6 + z] : 0u;
+            const uint64_t lowest = z > 2 ? b.occ[z - 3] : under ? under->occ[5 + z] : 0u;
+            const uint64_t expected = guess ? (*guess)[z] : low;
+            same = coder.code(guess ? asDrawnOdds[same] : layerOdds[z == 0][same | (low == lower) << 1], b.occ[z] == expected);
+            if (same) {
+                b.occ[z] = expected;
+                continue;
+            }
+            uint64_t layer = 0;
+            const uint64_t beside = left ? left->occ[z] : 0u, behind = back ? back->occ[z] : 0u;
+            for (int y = 0; y < BRICK_DIM; ++y) {
+                const int row = y * BRICK_DIM;
+                const auto rowOf = [row](uint64_t from, int by) { return uint32_t(from >> (row + by) & 0xFFu); };
+                const uint32_t backRow = y > 0 ? uint32_t(layer >> (row - 8) & 0xFFu) : uint32_t(behind >> 56);
+                const uint32_t backRow2 = y > 1 ? uint32_t(layer >> (row - 16) & 0xFFu) : uint32_t(behind >> (48 + row) & 0xFFu);
+                const uint32_t lowRow = rowOf(low, 0), lowerRow = rowOf(lower, 0), lowestRow = rowOf(lowest, 0);
+                const uint32_t lowFront = y < 7 ? rowOf(low, 8) : lowRow, lowBack = y > 0 ? rowOf(low, -8) : 0u;
+                const uint32_t past = previous ? rowOf(previous->occ[z], 0) : 0u;
+                uint32_t mine = uint32_t(beside >> (row + 7) & 1u) | uint32_t(beside >> (row + 6) & 1u) << 1;
+                for (int x = 0; x < BRICK_DIM; ++x) {
+                    const auto at = [x](uint32_t bits, int by) { return x + by < 0 ? 0u : (bits | (bits & 0x80u) << 1) >> (x + by) & 1u; };
+                    const uint32_t near = (mine & 1u) | at(backRow, 0) << 1 | at(lowRow, 0) << 2 | at(lowerRow, 0) << 3 | at(lowRow, 1) << 4 | at(lowFront, 0) << 5 | at(backRow, 1) << 6;
+                    const uint32_t wide = near | (mine >> 1 & 1u) << 7 | at(backRow2, 0) << 8 | at(backRow, -1) << 9 | at(lowRow, -1) << 10 | at(lowBack, 0) << 11;
+                    const uint32_t deep = at(lowRow, 0) | at(lowerRow, 0) << 1 | at(lowestRow, 0) << 2 | at(lowRow, 1) << 3 | at(lowRow, -1) << 4 | at(lowBack, 0) << 5 | at(lowFront, 0) << 6
+                                        | at(lowBack, 1) << 7 | at(lowBack, -1) << 8 | at(lowFront, 1) << 9 | at(lowFront, -1) << 10 | (mine & 1u) << 11;
+                    const uint32_t flat = (mine & 7u) | at(backRow, 0) << 3 | at(backRow, 1) << 4 | at(backRow, -1) << 5 | at(backRow2, 0) << 6 | at(backRow2, 1) << 7 | at(backRow2, -1) << 8 | at(past, 0) << 9 | at(lowRow, 0) << 10;
+                    const uint32_t place = uint32_t(row + x) | at(past, 0) << 6 | at(lowRow, 0) << 7 | (mine & 1u) << 8 | at(backRow, 0) << 9;
+                    uint32_t curve = 0;
+                    if (guess) {
+                        const uint64_t g = expected;
+                        const int i = row + x;
+                        const uint32_t sides = uint32_t(g >> (x > 0 ? i - 1 : i) & 1u) + uint32_t(g >> (x < 7 ? i + 1 : i) & 1u) + uint32_t(g >> (y > 0 ? i - 8 : i) & 1u) + uint32_t(g >> (y < 7 ? i + 8 : i) & 1u);
+                        curve = 256u + (uint32_t(g >> i & 1u) * 5u + sides) * 8u + (near & 7u);
+                    }
+                    const std::array<Guess*, Mixed::SHAPES> guesses{&mixed->shape[0][near | uint32_t(x == 0 || y == 0) << 7], &mixed->shape[1][wide], &mixed->shape[2][deep], &mixed->shape[3][flat], &mixed->shape[4][place], &mixed->shape[5][guess ? curve : near]};
+                    mine = mine << 1 | uint32_t(mixed->shapeMixers[std::popcount(near) + (guess ? 8 : 0)].code(coder, guesses, b.occ[z] >> (row + x) & 1u));
+                    layer |= uint64_t(mine & 1u) << (row + x);
+                }
+            }
+            b.occ[z] = layer;
+        }
+    }
+
+    struct Vote {
+        std::array<uint8_t, 2> color{};
+        std::array<int, 2> count{};
+    };
+
+    static Vote voteAt(const BrickShape& b, const uint8_t* mats, int x, int y, int z) {
+        constexpr std::array<std::array<int, 4>, 15> AROUND{{{-1, 0, 0, 2}, {0, -1, 0, 2}, {0, 0, 1, 2}, {-2, 0, 0, 1}, {-1, -1, 0, 1}, {1, -1, 0, 1}, {0, -2, 0, 1},
+            {-1, 0, 1, 1}, {1, 0, 1, 1}, {0, -1, 1, 1}, {0, 1, 1, 1}, {-1, -1, 1, 1}, {1, -1, 1, 1}, {-1, 1, 1, 1}, {1, 1, 1, 1}}};
+        std::array<uint8_t, 15> colors;
+        std::array<int, 15> counts;
+        int known = 0;
+        for (const std::array<int, 4>& a : AROUND) {
+            const int ax = x + a[0], ay = y + a[1], az = z + a[2], i = ay * BRICK_DIM + ax;
+            if (((ax | ay | az) & ~7) != 0 || !(b.occ[az] >> i & 1u)) continue;
+            const uint8_t color = mats[az * 64 + i];
+            int k = 0;
+            while (k < known && colors[k] != color) ++k;
+            if (k == known) {
+                colors[known] = color;
+                counts[known++] = 0;
+            }
+            counts[k] += a[3];
+        }
+        Vote vote;
+        for (int k = 0; k < known; ++k) {
+            const int to = counts[k] > vote.count[0] ? 0 : 1;
+            if (counts[k] <= vote.count[to]) continue;
+            if (to == 0) {
+                vote.color[1] = vote.color[0];
+                vote.count[1] = vote.count[0];
+            }
+            vote.color[to] = colors[k];
+            vote.count[to] = counts[k];
+        }
+        return vote;
+    }
+
+    void codeMixedMats(const BrickShape& b, uint8_t* mats, uint8_t beside) {
+        std::array<uint8_t, 64> depth{}, over{};
+        for (int z = BRICK_DIM - 1; z >= 0; --z)
+            for (int i = 0; i < 64; ++i) {
+                if (!(b.occ[z] >> i & 1u)) {
+                    depth[i] = 0;
+                    continue;
+                }
+                uint8_t& mat = mats[z * 64 + i];
+                const int d = depth[i];
+                const Vote vote = voteAt(b, mats, i % BRICK_DIM, i / BRICK_DIM, z);
+                const uint8_t first = vote.count[0] > 0 ? vote.color[0] : beside, second = usual[d], third = vote.count[1] > 0 ? vote.color[1] : over[i];
+                const int strong = std::min(vote.count[0], 7), rival = std::min(vote.count[1], 3), agrees = first == second;
+                const std::array<Guess*, Mixed::COLORS> guesses{&mixed->color[0][(strong * 4 + rival) * DEPTHS + d], &mixed->color[1][first | agrees << 8], &mixed->color[2][d * 8 | agrees | int(first == beside) << 1 | int(first == over[i]) << 2]};
+                if (mixed->colorMixers[d].code(coder, guesses, mat == first)) mat = first;
+                else if (!agrees && coder.code(matOdds[1][d], mat == second)) mat = second;
+                else if (third != first && third != second && coder.code(matOdds[2][d], mat == third)) mat = third;
+                else codeColor(mat);
+                usual[d] = over[i] = mat;
+                depth[i] = uint8_t(std::min(d + 1, DEPTHS - 1));
+            }
+    }
+
+    static uint8_t mostUsed(const BrickShape& b, const uint8_t* mats) {
+        std::array<uint16_t, 256> count{};
+        uint8_t most = 0;
+        for (int z = 0; z < BRICK_DIM; ++z)
+            for (uint64_t bits = b.occ[z]; bits != 0u; bits &= bits - 1u) {
+                const uint8_t mat = mats[z * 64 + std::countr_zero(bits)];
+                if (++count[mat] > count[most]) most = mat;
+            }
+        return most;
+    }
+
     void codeMats(const BrickShape& b, uint8_t* mats) {
         std::array<uint8_t, 64> depth{};
         std::array<uint8_t, 64> over{};
@@ -601,10 +934,11 @@ class BrickCodec {
     }
 
 public:
-    explicit BrickCodec(Coder& c) : coder(c) {
+    BrickCodec(Coder& c, bool mix) : coder(c), mixed(mix ? std::make_unique<Mixed>() : nullptr) {
         sameOdds.fill(2048);
         plainOdds.fill(2048);
         colorOdds.fill(2048);
+        grainOdds.fill(2048);
         cellOdds.fill(2048);
         asDrawnOdds.fill(2048);
         drawnOdds.fill(2048);
@@ -614,10 +948,18 @@ public:
         for (std::array<uint16_t, DEPTHS>& odds : matOdds) odds.fill(2048);
     }
 
-    void start(const std::vector<const Brick*>& bricks) {
-        std::vector<SplineFinder::Spline> splines = SplineFinder::find(bricks);
+    void start(const std::vector<const Brick*>& bricks, std::vector<SplineFinder::Spline> splines) {
         codeSplines(splines);
         for (const SplineFinder::Spline& spline : splines) SplineFinder::draw(spline, drawn);
+        if (mixed && !splines.empty()) {
+            std::array<BrickKey, 2> box = SplineFinder::boxOf(bricks);
+            for (BrickKey& k : box) {
+                codeNumber(stepOdds[0], k.x);
+                codeNumber(stepOdds[1], k.y);
+                codeNumber(stepOdds[2], k.z);
+            }
+            std::erase_if(drawn, [&box](const std::pair<const BrickKey, std::array<uint64_t, BRICK_OCC_WORDS>>& d) { return !SplineFinder::isIn(d.first, box); });
+        }
         for (const std::pair<const BrickKey, std::array<uint64_t, BRICK_OCC_WORDS>>& d : drawn) drawnOrder.push_back(d.first);
         std::sort(drawnOrder.begin(), drawnOrder.end(), before);
     }
@@ -642,22 +984,42 @@ public:
         const BrickShape* const back = neighbor(backAt, BrickKey{b.key.x, b.key.y - 1, b.key.z});
         const BrickShape* const under = neighbor(underAt, BrickKey{b.key.x, b.key.y, b.key.z - 1});
         const SplineFinder::Slices::const_iterator guess = drawn.find(b.key);
+        const BrickShape* const near = left ? left : back ? back : under ? under : previous;
+        const uint8_t beside = mixed && near ? mixed->usual[size_t(near - done.data())] : uint8_t(0);
         if (guess != drawn.end()) {
-            codeDrawn(b, guess->second, left, back, under);
+            if (mixed) codeMixedShape(b, &guess->second, previous, left, back, under);
+            else codeDrawn(b, guess->second, left, back, under);
         } else if (previous && coder.code(sameOdds[sameBefore], b.occ == previous->occ)) {
             b.occ = previous->occ;
             sameBefore = 1;
         } else {
             sameBefore = 0;
-            codeLayers(b, left, back, under);
+            if (mixed) codeMixedShape(b, nullptr, previous, left, back, under);
+            else codeLayers(b, left, back, under);
         }
         done.push_back(b);
         plain = coder.code(plainOdds[plainBefore], plain);
         plainBefore = plain;
+        if (!plain && mixed) {
+            codeMixedMats(b, mats, beside);
+            mixed->usual.push_back(mostUsed(b, mats));
+            return;
+        }
         if (!plain) return codeMats(b, mats);
         if (coder.code(singleOdds, mats[0] == singleBefore)) mats[0] = singleBefore;
         else codeColor(mats[0]);
         singleBefore = mats[0];
+        if (mixed) mixed->usual.push_back(mats[0]);
+    }
+
+    void codeGrain(uint8_t& grain) {
+        if (coder.code(grainOdds[256], grain == grainBefore)) grain = grainBefore;
+        else {
+            uint32_t at = 1;
+            for (int i = 7; i >= 0; --i) at = at << 1 | uint32_t(coder.code(grainOdds[at], grain >> i & 1));
+            grain = uint8_t(at);
+        }
+        grainBefore = grain;
     }
 
     const BrickShape& shape() const { return done.back(); }

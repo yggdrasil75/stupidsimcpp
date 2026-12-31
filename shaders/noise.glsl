@@ -38,3 +38,10 @@ float detailNoise(vec3 p, uint seed, float wave, float footprint) {
     }
     return clamp(NOISE_CONTRAST * sum / total, -1.0, 1.0);
 }
+
+vec3 unpackGrain(uint grain) {
+    uint c = grain - 1u;
+    vec2 e = vec2(float(c % 15u), float(c / 15u)) / 7.0 - 1.0;
+    e = vec2(e.x + e.y, e.x - e.y) * 0.5;
+    return normalize(vec3(e, 1.0 - abs(e.x) - abs(e.y)));
+}

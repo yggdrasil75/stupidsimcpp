@@ -1,0 +1,174 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "fast_common.glsl"
+#include "far_view.glsl"
+#include "light_cells.glsl"
+
+layout(push_constant) uniform Push { int stage; } pc;
+
+const int STAGE_TRACE = 0;
+const int GUIDE_STRIDE = 9;
+const int PATTERN = 4;
+const int SPOTS = PATTERN * PATTERN;
+const int SKY_RAYS = 2;
+const float MIRROR_LENGTH2 = 1.1;
+const float NEAREST2 = 1.0;
+const float SAME_FACING = 0.9;
+const float SAME_PLANE = 0.002;
+const float HALO = 0.01;
+const float HALO_ANGLE = 0.012;
+const float SKY_EVEN = 0.35;
+const float SKY_NARROWING = 6.0;
+
+struct BoltPart {
+    vec4 from;
+    vec4 to;
+};
+
+layout(std430, binding = 16) readonly buffer GuideBuffer { float guide[]; };
+layout(std430, binding = 20) buffer FinalBuffer { float finalOut[]; };
+layout(std430, binding = 21) readonly buffer BoltBuffer {
+    vec4 boltLight;
+    vec4 boltColor;
+    vec4 boltSky;
+    vec4 boltToward;
+    BoltPart boltParts[];
+};
+layout(std430, binding = 22) buffer FlashBuffer { vec4 flashLight[]; };
+
+struct Surface {
+    vec3 at;
+    vec3 normal;
+    bool mirror;
+    float voxel;
+};
+
+vec3 pixelRay(ivec2 c) {
+    vec2 ndc = vec2(2.0 * (float(c.x) + 0.5) / float(cam.width) - 1.0, 1.0 - 2.0 * (float(c.y) + 0.5) / float(cam.height));
+    return normalize(cam.dir + cam.right * (ndc.x * cam.tanfovx) + cam.up * (ndc.y * cam.tanfovy));
+}
+
+Surface surfaceAt(ivec2 c) {
+    int g = (c.y * cam.width + c.x) * GUIDE_STRIDE;
+    vec3 n = vec3(guide[g + 5], guide[g + 6], guide[g + 7]);
+    Surface s;
+    s.at = cam.origin + pixelRay(c) * guide[g + 3];
+    s.mirror = dot(n, n) > MIRROR_LENGTH2;
+    s.normal = normalize(n);
+    s.voxel = exp2(-float(surfacePower(guide[g + 8])));
+    return s;
+}
+
+vec3 passes(vec3 from, vec3 dir, float far) {
+    Ray ray = makeRay(from, dir);
+    vec3 through = vec3(1.0);
+    LayerWalk w;
+    startLayers(w);
+    while (max(through.r, max(through.g, through.b)) >= 0.01) {
+        bool more = nextLayer(ray, w);
+        if (more && w.hit.t >= far) break;
+        through *= w.through;
+        if (!more) break;
+        through *= 1.0 - layerCoverage(w, opacityOf(w.hit.pt.color), dir);
+    }
+    return through;
+}
+
+vec3 above(Surface s) {
+    vec3 n = abs(s.normal);
+    bool smoothed = max(n.x, max(n.y, n.z)) < 0.9999;
+    return s.at + s.normal * (smallStep(s.at, s.voxel) + (smoothed ? s.voxel * SMOOTH_LIFT : 0.0));
+}
+
+vec3 skyFlash(vec3 dir) { return boltSky.rgb * mix(SKY_EVEN, 1.0, exp2(-SKY_NARROWING * (1.0 - dot(dir, boltToward.xyz)))); }
+
+vec3 boltAlong(vec3 from, vec3 dir, float far, float pixel) {
+    vec3 fog = vec3(cam.lodMinDist, cam.invFogRange, 1.0 - cam.minVisibility);
+    float core = 0.0, halo = 0.0;
+    for (int i = 0; i < int(boltLight.w); ++i) {
+        vec3 start = boltParts[i].from.xyz - from, along = boltParts[i].to.xyz - boltParts[i].from.xyz;
+        vec3 a = start - dir * dot(start, dir), b = along - dir * dot(along, dir);
+        vec3 at = start + along * clamp(-dot(a, b) / max(dot(b, b), 1e-12), 0.0, 1.0);
+        float t = dot(at, dir);
+        if (t <= 0.0 || t >= far) continue;
+        float off = length(at - dir * t) / t, wide = boltParts[i].from.w / t, seen = max(wide, 0.6 * pixel);
+        float bright = boltParts[i].to.w * (1.0 - fogAmount(t, fog));
+        core = max(core, bright * wide / seen * exp(-off * off / (seen * seen)));
+        halo = max(halo, bright / (1.0 + off * off / (HALO_ANGLE * HALO_ANGLE)));
+    }
+    return boltColor.rgb * (core + HALO * halo);
+}
+
+vec3 lightOn(Surface s, ivec2 c) {
+    int spot = (c.y % PATTERN) * PATTERN + c.x % PATTERN;
+    vec3 from = above(s);
+    vec3 light = vec3(0.0);
+
+    float along = (float(bitfieldReverse(uint(spot)) >> 28u) + 0.5) / float(SPOTS) * boltColor.w;
+    BoltPart part = boltParts[int(along)];
+    vec3 to = mix(part.from.xyz, part.to.xyz, fract(along)) - from;
+    float d2 = dot(to, to), far = sqrt(d2), facing = dot(s.normal, to) / far;
+    if (facing > 0.0) light += boltLight.rgb * (facing / max(d2, NEAREST2)) * passes(from, to / far, far);
+
+    vec3 side = normalize(cross(abs(s.normal.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0), s.normal));
+    vec3 ahead = cross(s.normal, side);
+    for (int k = 0; k < SKY_RAYS; ++k) {
+        uint i = uint(spot * SKY_RAYS + k);
+        float r2 = (float(i) + 0.5) / float(SPOTS * SKY_RAYS), a = 2.0 * PI * float(bitfieldReverse(i)) / 4294967296.0;
+        vec3 dir = s.normal * sqrt(1.0 - r2) + (side * cos(a) + ahead * sin(a)) * sqrt(r2);
+        BrickHit h;
+        if (!brickTrace(from, dir, cam.maxDist, -1, h)) light += skyFlash(dir) / float(SKY_RAYS);
+    }
+    return light;
+}
+
+vec3 smoothLight(Surface s, ivec2 c) {
+    float room = 0.5 * s.voxel + SAME_PLANE * distance(s.at, cam.origin), total = 0.0;
+    vec3 sum = vec3(0.0);
+    for (int k = 0; k < SPOTS; ++k) {
+        ivec2 o = c + ivec2(k % PATTERN, k / PATTERN) - PATTERN / 2;
+        if (any(lessThan(o, ivec2(0))) || o.x >= cam.width || o.y >= cam.height) continue;
+        int i = o.y * cam.width + o.x;
+        if (guide[i * GUIDE_STRIDE + 4] < 0.0) continue;
+        Surface other = surfaceAt(o);
+        if (dot(other.normal, s.normal) < SAME_FACING || abs(dot(other.at - s.at, s.normal)) > room) continue;
+        sum += flashLight[i].rgb;
+        total += 1.0;
+    }
+    return total > 0.0 ? sum / total : flashLight[c.y * cam.width + c.x].rgb;
+}
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (c.x >= cam.width || c.y >= cam.height) return;
+    int i = c.y * cam.width + c.x, g = i * GUIDE_STRIDE;
+    bool sky = guide[g + 4] < 0.0;
+    if (pc.stage == STAGE_TRACE) {
+        if (!sky) flashLight[i] = vec4(lightOn(surfaceAt(c), c), 0.0);
+        return;
+    }
+
+    vec3 dir = pixelRay(c), add;
+    float depth = sky ? LARGE : guide[g + 3];
+    if (sky) {
+        add = skyFlash(dir);
+    } else {
+        Surface s = surfaceAt(c);
+        add = surfaceGlows(guide[g + 8]) ? vec3(0.0) : smoothLight(s, c) * vec3(guide[g], guide[g + 1], guide[g + 2]);
+        if (s.mirror) {
+            vec3 mirrored = reflect(dir, s.normal), from = above(s);
+            vec3 seen = (boltAlong(from, mirrored, LARGE, pixelAngle()) + skyFlash(mirrored)) * passes(from, mirrored, LARGE);
+            add += seen * (0.04 + 0.96 * pow(1.0 - clamp(-dot(dir, s.normal), 0.0, 1.0), 5.0));
+        }
+        add = mix(add, skyFlash(dir), fogAmount(depth, vec3(cam.lodMinDist, cam.invFogRange, 1.0 - cam.minVisibility)));
+    }
+    add += boltAlong(cam.origin, dir, depth, pixelAngle());
+    vec3 color = min(vec3(finalOut[i * 3], finalOut[i * 3 + 1], finalOut[i * 3 + 2]) + add, vec3(cam.skyEast.w));
+    finalOut[i * 3] = color.r;
+    finalOut[i * 3 + 1] = color.g;
+    finalOut[i * 3 + 2] = color.b;
+}

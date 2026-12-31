@@ -906,6 +906,8 @@ void Octree<T>::reassignFragment(const std::vector<std::shared_ptr<NodeData>>& f
         dst->placed.store(true);
         dst->noise = src->noise;
         dst->materialNoise = src->materialNoise;
+        dst->effects = src->effects;
+        dst->grain = src->grain;
     }
 
     Vec3 center = Vec3::Zero();

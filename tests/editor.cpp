@@ -72,6 +72,25 @@ struct MatUI {
     float sellC[3] = {0.0f, 0.0f, 0.0f};
     int bodyType = 0;
     float mass = 1.0f;
+    int role = 0;
+    int group = 0;
+    bool materialApart = false;
+    int materialRole = 0;
+    int materialGroup = 0;
+};
+
+struct LookUI {
+    int group = -1;
+    float colorNoise[3] = {0.0f, 0.0f, 0.0f};
+    float colorNoiseSize = 0.0f;
+    float materialNoise[3] = {0.0f, 0.0f, 0.0f};
+    float materialNoiseSize = 0.0f;
+    float smoothness = 0.0f;
+    float stretch = 1.0f;
+    float highlight = 0.0f;
+    float grain[3] = {0.0f, 0.0f, 0.0f};
+    float subsurface = 0.0f;
+    float flicker = 0.0f;
 };
 
 class EditorUI {
@@ -81,6 +100,7 @@ private:
     RenderSettings rs;
     PrimSettings ps;
     MatUI mat;
+    LookUI look;
 
     LightSettings light;
     ImVec2 lastImageMin{0, 0};
@@ -164,6 +184,11 @@ private:
         }
         m.bType = (Grid::BodyType)mat.bodyType;
         m.mass = mat.mass;
+        m.role = Grid::ColorRole(mat.role);
+        m.group = uint8_t(mat.group);
+        m.materialApart = mat.materialApart;
+        m.materialRole = Grid::ColorRole(mat.materialRole);
+        m.materialGroup = uint8_t(mat.materialGroup);
         return m;
     }
 
@@ -254,6 +279,40 @@ private:
         const char* bodies[] = {"Static", "Fluid", "Rigid"};
         ImGui::Combo("Body type", &mat.bodyType, bodies, 3);
         numF("Mass", &mat.mass);
+        roleControls("Color role", "Color group", mat.role, mat.group);
+        ImGui::Checkbox("Material blends apart from color", &mat.materialApart);
+        if (mat.materialApart) roleControls("Material role", "Material group", mat.materialRole, mat.materialGroup);
+    }
+
+    static void roleControls(const char* roleLabel, const char* groupLabel, int& role, int& group) {
+        const char* roles[] = {"Spreads", "Fixed", "Blended"};
+        ImGui::Combo(roleLabel, &role, roles, 3);
+        ImGui::SliderInt(groupLabel, &group, 0, Grid::COLOR_GROUPS - 1);
+    }
+
+    void drawLookTab() {
+        numI("Object id", &editObjectId);
+        if (editObjectId < 0) {
+            ImGui::TextWrapped("Insert or pick an object first.");
+            return;
+        }
+        ImGui::SliderInt("Group (-1: all)", &look.group, -1, Grid::COLOR_GROUPS - 1);
+        ImGui::SeparatorText("Noise");
+        bool noise = ImGui::SliderFloat3("Color", look.colorNoise, 0.0f, 1.0f);
+        noise = numF("Color noise size (m)", &look.colorNoiseSize) || noise;
+        if (noise) grid.setObjectNoise(editObjectId, Vec3(look.colorNoise[0], look.colorNoise[1], look.colorNoise[2]), look.colorNoiseSize, look.group);
+        noise = ImGui::SliderFloat3("Rough, metal, sheen", look.materialNoise, -1.0f, 1.0f);
+        noise = numF("Material noise size (m)", &look.materialNoiseSize) || noise;
+        if (noise) grid.setObjectMaterialNoise(editObjectId, Vec3(look.materialNoise[0], look.materialNoise[1], look.materialNoise[2]), look.materialNoiseSize, look.group);
+        ImGui::SeparatorText("Grain and strands");
+        bool grain = ImGui::SliderFloat("Stretch", &look.stretch, 1.0f, 64.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+        grain = ImGui::SliderFloat("Highlight across", &look.highlight, 0.0f, 1.0f) || grain;
+        grain = ImGui::InputFloat3("Direction", look.grain, "%.2f") || grain;
+        if (grain) grid.setObjectGrain(editObjectId, look.stretch, look.highlight, Vec3(look.grain[0], look.grain[1], look.grain[2]), look.group);
+        ImGui::SeparatorText("Light");
+        if (ImGui::SliderFloat("Smooth shading", &look.smoothness, 0.0f, 1.0f)) grid.setObjectSmoothness(editObjectId, look.smoothness);
+        if (numF("Light under the surface (m)", &look.subsurface, 0.001f)) grid.setObjectSubsurface(editObjectId, look.subsurface, look.group);
+        if (ImGui::SliderFloat("Flicker", &look.flicker, 0.0f, 1.0f)) grid.setObjectFlicker(editObjectId, look.flicker);
     }
 
     void drawPrimTab() {
@@ -453,6 +512,7 @@ private:
         ImGui::Begin("Editor");
         if (ImGui::BeginTabBar("tabs")) {
             if (ImGui::BeginTabItem("Primitives")) { drawPrimTab(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Look")) { drawLookTab(); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Tools")) { drawToolsTab(); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Character")) { drawCharacterTab(); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Render")) { drawRenderTab(); ImGui::EndTabItem(); }

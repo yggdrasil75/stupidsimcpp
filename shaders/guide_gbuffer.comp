@@ -113,5 +113,6 @@ void main() {
     guide[o + 5u] = n.x;
     guide[o + 6u] = n.y;
     guide[o + 7u] = n.z;
-    guide[o + 8u] = hitSomething ? float(lightCellPower(first.pt.size)) : 0.0;
+    uint effects = hitSomething ? groupEffects(first.look.at, materialRole(first.look.flags).y) >> 16u : 0u;
+    guide[o + 8u] = hitSomething ? packSurface(lightCellPower(first.pt.size), effects & 0xFFu, effects >> 8u, first.look.mat.chromaticity != 0u) : 0.0;
 }

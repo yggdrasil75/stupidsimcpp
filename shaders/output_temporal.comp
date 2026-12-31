@@ -116,7 +116,7 @@ void main() {
     if (count <= 0.0 && cacheable) {
         vec3 cached;
         float cachedFrames, age;
-        if (wcLookup(world, normal, int(guide[gi + 8]), cached, cachedFrames, age) && !bad(cached)) {
+        if (wcLookup(world, normal, surfacePower(guide[gi + 8]), cached, cachedFrames, age) && !bad(cached)) {
             float seed = min(WC_SEED_FRAMES, cachedFrames) * clamp(1.0 - age / WC_FADE_FRAMES, 0.0, 1.0);
             if (seed > 0.0) {
                 hist = cached;
@@ -129,7 +129,7 @@ void main() {
     vec3 albedo = albedoFloor(vec3(guide[gi], guide[gi + 1], guide[gi + 2]));
     vec3 irr = max(vec3(finalOut[fi], finalOut[fi + 1], finalOut[fi + 2]), vec3(0.0)) / albedo;
     if (bad(irr)) irr = hist;
-    if (found[idx] != 0u && cacheable && !bad(irr)) wcAdd(world, normal, int(guide[gi + 8]), irr);
+    if (found[idx] != 0u && cacheable && !bad(irr)) wcAdd(world, normal, surfacePower(guide[gi + 8]), irr);
 
     vec3 result;
     if (found[idx] != 0u) {

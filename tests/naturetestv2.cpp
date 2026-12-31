@@ -70,6 +70,11 @@ namespace cfg {
     constexpr float daySegmentSec   = 10.0f;   // per view-to-view segment
     constexpr float sunsetSec       = 12.0f;   // one orbit of the pond
     constexpr float nightSec        = 15.0f;   // one orbit of the campfire
+    ///@property After the orbit: how long it goes on, when the camera comes to rest and when lightning strikes
+    constexpr float nightSkySec = 7.0f;
+    constexpr float nightRestSec = 5.0f;
+    constexpr float nightFlashSec = 4.5f;
+    constexpr float nightFlash = 20.0f;
     constexpr float rainSec         = 8.0f;
     constexpr int   physicsSubsteps = 10;
     // constexpr bool  horseVideo      = false;   // the horse video; off for now
@@ -110,6 +115,15 @@ static Camera betweenViews(const View& a, const View& b, float t) {
 static Camera orbitCamera(const Vec3& target, float radius, float height, float a0, float t, float fov) {
     const float a = a0 + t * 6.2832f;
     return makeCamera(target + Vec3(radius * std::cos(a), radius * std::sin(a), height), target, fov);
+}
+
+///@brief The night video's camera: once round the campfire, then it slows down, backs off and looks up past the fire
+static Camera nightCamera(const Vec3& fire, float seconds) {
+    constexpr float RADIUS = 3.6f, HEIGHT = 1.1f, FROM = -2.3f, FOV = 55.0f, BACK_OFF = 1.9f, RISE = 0.5f, LOOK_UP = 2.2f;
+    if (seconds < cfg::nightSec) return orbitCamera(fire, RADIUS, HEIGHT, FROM, seconds / cfg::nightSec, FOV);
+    const float t = std::min((seconds - cfg::nightSec) / cfg::nightRestSec, 1.0f), eased = t * t * (3.0f - 2.0f * t);
+    const float a = FROM + 6.2832f * cfg::nightRestSec / cfg::nightSec * (t - 0.5f * t * t), radius = RADIUS + BACK_OFF * eased;
+    return makeCamera(fire + Vec3(radius * std::cos(a), radius * std::sin(a), HEIGHT + RISE * eased), fire + Vec3(0.0f, 0.0f, LOOK_UP * eased), FOV);
 }
 
 ///@brief A round water drop of FLUID voxels, like materialtest's drip
@@ -361,6 +375,17 @@ int main() {
     const std::vector<Sight> lands = sights();
     for (const Sight& l : lands) stills.push_back({l.name, l.from, l.to, 60.0f});
 
+    {
+        ScopedFunctionTimer timer("Fast Section");
+        startSection("Saving");
+        octree.printStats();
+        octree.save(out + "world.bin");
+        octree.printStats();
+        octree.load(out + "world.bin");
+        octree.printStats();
+    }
+    finishSection(writer);
+    
     startSection("Fast Section");
     {
         ScopedFunctionTimer timer("Fast Section");
@@ -485,12 +510,15 @@ int main() {
     startSection("Night Video");
     {
         ScopedFunctionTimer timer("Night Video");
-        const int total = int(cfg::fps * cfg::nightSec);
+        const int total = int(cfg::fps * (cfg::nightSec + cfg::nightSkySec));
         const int video = writer.openVideo(out + "night.avi", videoW, videoH, cfg::fps);
+        const Vec3 hit = aboveGround(fire.x() - 25.0f, fire.y() + 160.0f, 0.0f), cloud = hit + Vec3(50.0f, 30.0f, 400.0f);
         Grid::InFlightFrame inflight;
         bool havePending = false;
         for (int i = 0; i < total; ++i) {
-            Camera cam = orbitCamera(fire, 3.6f, 1.1f, -2.3f, float(i) / total, 55.0f);
+            const float seconds = float(i) / cfg::fps;
+            octree.setLightning(cloud, hit, cfg::nightFlash * flashAt(seconds - cfg::nightSec - cfg::nightFlashSec));
+            const Camera cam = nightCamera(fire, seconds);
             Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(cam, videoH, videoW,
                 cfg::superScale, frame::colormap::RGB, cfg::superSamples, cfg::bounces, true, true);
             if (havePending) writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);

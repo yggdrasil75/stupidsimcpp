@@ -571,6 +571,67 @@ bool Octree<T>::detectHistoryCut(const Camera& cam) {
     return cut;
 }
 
+static void addBoltParts(std::vector<std::array<Eigen::Vector4f, 2>>& parts, const Vec3& from, const Vec3& to, int levels, float radius, float brightness, std::mt19937& rng) {
+    constexpr float BEND = 0.11f;
+    constexpr float CALMER = 0.55f;
+    std::uniform_real_distribution<float> either(-1.0f, 1.0f);
+    std::vector<Vec3> points{from, to};
+    float bend = BEND * (to - from).norm();
+    for (int level = 0; level < levels; ++level, bend *= CALMER) {
+        std::vector<Vec3> finer{points[0]};
+        for (size_t i = 1; i < points.size(); ++i) {
+            finer.push_back(0.5f * (points[i - 1] + points[i]) + bend * Vec3(either(rng), either(rng), either(rng)));
+            finer.push_back(points[i]);
+        }
+        points = std::move(finer);
+    }
+    for (size_t i = 1; i < points.size(); ++i) {
+        std::array<Eigen::Vector4f, 2>& part = parts.emplace_back();
+        part[0] << points[i - 1], radius;
+        part[1] << points[i], brightness;
+    }
+}
+
+template<typename T>
+void Octree<T>::makeBolt() {
+    constexpr int LEVELS = 5, BRANCH_LEVELS = 3, BRANCHES = 6;
+    constexpr float RADIUS = 0.15f, BRANCH_RADIUS = 0.07f, BRANCH_BRIGHTNESS = 0.4f;
+    std::mt19937 rng(bolt_.seed);
+    std::uniform_real_distribution<float> share(0.0f, 1.0f), either(-1.0f, 1.0f);
+    const Vec3 whole = bolt_.to - bolt_.from;
+    bolt_.parts.clear();
+    addBoltParts(bolt_.parts, Vec3::Zero(), whole, LEVELS, RADIUS, 1.0f, rng);
+    bolt_.mainParts = bolt_.parts.size();
+    for (int i = 0; i < BRANCHES; ++i) {
+        const float at = 0.1f + 0.7f * share(rng);
+        const Vec3 from = bolt_.parts[size_t(at * float(bolt_.mainParts))][0].template head<3>();
+        const Vec3 along = whole.normalized() + 0.7f * Vec3(either(rng), either(rng), either(rng));
+        addBoltParts(bolt_.parts, from, from + along * (whole.norm() * (1.0f - at) * (0.25f + 0.4f * share(rng))), BRANCH_LEVELS, BRANCH_RADIUS, BRANCH_BRIGHTNESS, rng);
+    }
+}
+
+template<typename T>
+void Octree<T>::uploadBolt(const Camera& cam) {
+    constexpr float MEASURED_AT = 100.0f, SKY_NEAREST = 200.0f, SKY_SHARE = 0.15f;
+    const Vec3 COLOR(0.80f, 0.87f, 1.0f);
+    vkCtx.lightning = bolt_.brightness > 0.0f;
+    if (!vkCtx.lightning) return;
+    const Vec3 from = (bolt_.from.exact() - viewCell_.template cast<double>() * WORLD_CELL).template cast<float>();
+    const Vec3 toward = from + 0.5f * (bolt_.to - bolt_.from) - cam.origin;
+    const Vec3 light = COLOR * (bolt_.brightness * MEASURED_AT * MEASURED_AT / float(M_PI));
+    std::vector<Eigen::Vector4f> data(4, Eigen::Vector4f::Zero());
+    data[0] << light, float(bolt_.parts.size());
+    data[1] << COLOR * bolt_.brightness, float(bolt_.mainParts);
+    data[2] << light * (SKY_SHARE / std::max(toward.squaredNorm(), SKY_NEAREST * SKY_NEAREST)), 0.0f;
+    data[3] << toward.normalized(), 0.0f;
+    for (const std::array<Eigen::Vector4f, 2>& part : bolt_.parts)
+        for (Eigen::Vector4f end : part) {
+            end.template head<3>() += from;
+            data.push_back(end);
+        }
+    vkCtx.uploadVector(vkCtx.boltBuffer, data);
+}
+
 template<typename T>
 InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& camera, int height, int width, float ptScale,
                 frame::colormap colorformat, int samplesPerPixel, int maxBounces, bool globalIllumination,
@@ -627,6 +688,7 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& camera
 
     const size_t pbrOutSize = size_t(lowW) * size_t(lowH) * 5 * sizeof(float);
 
+    if (phys_gravity.norm() > 0.0f) vkCtx.skyward = -phys_gravity.normalized();
     pbrCamData.wcEnabled = globalIllumination ? 1 : 0;
     pbrCamData.viewOrigin = guideCamData.viewOrigin;
     pbrCamData.wcCapacity = vkCtx.lightMemorySlots();
@@ -668,6 +730,7 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& camera
     vkCtx.ensureReservoirs(pbrCamData.wcCapacity);
     vkCtx.ensureWorldCache(pbrCamData.wcCapacity);
     vkCtx.ensureDDGIBuffers(uint32_t(DDGI_PROBE_GRIDS * DDGI_PROBES_X * DDGI_PROBES_Y * DDGI_PROBES_Z));
+    uploadBolt(cam);
     vkCtx.recordGuide(width, height);
     vkCtx.writeWavefrontDescriptors();
 
@@ -743,6 +806,7 @@ frame Octree<T>::superBlendedRenderFrameVulkan(const Camera& cam, int height, in
 template<typename T>
 bool Octree<T>::finishPalette(BrickGPUData& g) {
     bool changed = false;
+    vkCtx.surfaceEffects = false;
     for (const std::pair<const int, BrickPaletteRange>& at : g.paletteRanges) {
         BrickObject& obj = brickWorld_.objects.at(at.first);
         const std::shared_ptr<GridObject> object = getObject(at.first);
@@ -774,6 +838,8 @@ bool Octree<T>::finishPalette(BrickGPUData& g) {
             const uint32_t color = obj.noise[group], material = obj.materialNoise[group];
             g.palette[at.second.noiseAt(group)] = color >> 24 ? color : color | finest;
             g.palette[at.second.noiseAt(COLOR_GROUPS + group)] = material;
+            g.palette[at.second.noiseAt(2 * COLOR_GROUPS + group)] = obj.effects[group];
+            vkCtx.surfaceEffects = vkCtx.surfaceEffects || (obj.effects[group] >> EFFECT_FLICKER == 0u && obj.effects[group] >> EFFECT_SUBSURFACE != 0u);
         }
         obj.materialOf.assign(obj.palette.size(), 0u);
         for (size_t i = 1; i < obj.palette.size(); ++i) {
@@ -848,20 +914,26 @@ AwayBricks Octree<T>::gatherAway(std::span<const AwayRegion> group) const {
 }
 
 template<typename T>
-void Octree<T>::makeAway(AwayBricks& from, std::span<AwayRegion> group) const {
+void Octree<T>::makeAway(AwayBricks& from, std::span<AwayRegion> group) {
     std::array<uint8_t, 256> same;
     std::iota(same.begin(), same.end(), uint8_t(0));
     #pragma omp parallel for schedule(dynamic, 1)
     for (size_t p = 0; p < from.places.size(); ++p) {
-        std::istringstream in(packedRegion(from.places[p]));
+        const std::string data = packedRegion(from.places[p]);
+        std::istringstream in(data);
         size_t bytes = 0;
         readVal(in, bytes);
-        for (const PackedPart& packed : unpackParts(in)) {
-            const std::unordered_map<int, BrickObject>::iterator copy = from.world.objects.find(packed.objectId);
+        const std::vector<PackedPart> packed = unpackParts(in);
+        const bool small = in && std::any_of(packed.begin(), packed.end(), std::mem_fn(&PackedPart::small));
+        std::vector<std::vector<Brick>> bricks(packed.size());
+        for (size_t i = 0; i < packed.size(); ++i)
+            if (small || from.world.objects.contains(packed[i].objectId)) bricks[i] = packed[i].bricks(same);
+        if (small) keepFast(from.places[p], data, packed, bricks);
+        #pragma omp critical(awayBricks)
+        for (size_t i = 0; i < packed.size(); ++i) {
+            const std::unordered_map<int, BrickObject>::iterator copy = from.world.objects.find(packed[i].objectId);
             if (copy == from.world.objects.end()) continue;
-            std::vector<Brick> bricks = packed.bricks(same);
-            #pragma omp critical(awayBricks)
-            for (Brick& b : bricks) from.add(copy->second, std::move(b));
+            for (Brick& b : bricks[i]) from.add(copy->second, std::move(b));
         }
     }
     for (std::pair<const int, BrickObject>& o : from.world.objects)
@@ -884,7 +956,7 @@ void Octree<T>::makeAway(AwayBricks& from, std::span<AwayRegion> group) const {
 }
 
 template<typename T>
-void Octree<T>::runAwayLoad(AwayLoad* load) const {
+void Octree<T>::runAwayLoad(AwayLoad* load) {
     omp_set_num_threads(1);
     makeAway(load->from, load->made);
     load->from = AwayBricks();
@@ -1164,6 +1236,7 @@ static void fillLightCells(const std::vector<GPULightCluster>& clusters, const s
 
 template<typename T>
 void Octree<T>::updateLightGrid(float skyIrradiance, const Vec3& sceneMin, const Vec3& sceneMax) {
+    vkCtx.daylight = FLICKER_DAYLIGHT * skyIrradiance / float(M_PI);
     float threshold = std::max(LIGHT_REACH_FLOOR, LIGHT_REACH_FRACTION * skyIrradiance);
     if (threshold > lightGridThreshold_ * 0.8f && threshold < lightGridThreshold_ * 1.25f) threshold = lightGridThreshold_;
     lightGridThreshold_ = threshold;
@@ -1199,6 +1272,15 @@ void Octree<T>::updateLightGrid(float skyIrradiance, const Vec3& sceneMin, const
         fillLightCells(brickLightClusters_, all, lo, cell, dims, 0, grid);
     }
     std::vector<GPULightCluster> clusters = brickLightClusters_;
+    vkCtx.firelit.setEmpty();
+    for (GPULightCluster& c : clusters) {
+        const std::unordered_map<int, BrickObject>::const_iterator of = brickWorld_.objects.find(brickLightPoints_[brickLightIndices_[c.first]].objectId);
+        if (of != brickWorld_.objects.end()) c.flicker = of->second.effects[0] >> EFFECT_FLICKER;
+        if (c.flicker == 0u) continue;
+        const float seen = c.radius + std::sqrt(c.intensity.dot(LUMA) / (float(M_PI) * FLICKER_LEAST * std::max(vkCtx.daylight, 1e-6f)));
+        const Vec3 reach = Vec3::Constant(std::min(c.reach, seen));
+        vkCtx.firelit.extend(Eigen::AlignedBox3f(Vec3(c.center - reach), Vec3(c.center + reach)));
+    }
     if (clusters.empty()) clusters.resize(1);
     std::vector<uint32_t> clusterOf = brickLightClusterOf_;
     if (clusterOf.empty()) clusterOf.resize(1, 0u);

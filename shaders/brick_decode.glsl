@@ -9,6 +9,8 @@ const uint GROUPS = 8u;
 const uint KIND_PROPS = GROUPS;
 const uint KIND_ABSORPTION = 2u * GROUPS;
 const uint KIND_REFRACTION = 3u * GROUPS;
+const float STRETCH_STEPS = 32.0;
+const float WIDEST_HIGHLIGHT = 1.2;
 const uint PALETTE_FLAG_CLOUDY = 1u << 13;
 const uint PALETTE_FLAG_GLOWS = 1u << 14;
 const uint PALETTE_FLAG_NOISE = 1u << 15;
@@ -68,8 +70,16 @@ GPUBrick BRICK(uint b) {
 }
 
 GPUBrickInfo BRICK_INFO(uint b) {
-    if (inFirstBank(b)) return infoBanks[0].infos[b];
-    return infoBanks[nonuniformEXT(brickBank(b))].infos[brickInBank(b)];
+    GPUBrickInfo info;
+    if (inFirstBank(b)) info = infoBanks[0].infos[b];
+    else info = infoBanks[nonuniformEXT(brickBank(b))].infos[brickInBank(b)];
+    info.frame &= 0xFFFFFFu;
+    return info;
+}
+
+uint brickGrain(uint b) {
+    if (inFirstBank(b)) return infoBanks[0].infos[b].frame >> 24u;
+    return infoBanks[nonuniformEXT(brickBank(b))].infos[brickInBank(b)].frame >> 24u;
 }
 
 uint brickMatWord(uint i) {
@@ -89,7 +99,8 @@ uint brickCoarseRank(GPUBrick h, int slot) {
 }
 
 ivec2 brickMaskAt(ivec3 c) {
-    ivec3 cell = c >> 1, odd = c & 1;
+    ivec3 cell = c >> 1;
+    ivec3 odd = c & 1;
     return ivec2(cell.x + cell.y * 4 + cell.z * 16, odd.x + odd.y * 2 + odd.z * 4);
 }
 
@@ -126,7 +137,7 @@ uint brickCellPalette(GPUBrick h, uint b, int level, int slot) {
 }
 
 GPUMaterial paletteMaterial(uint at, uint flags) {
-    uint i = at - 2u * GROUPS - 4u * ((flags >> 24u) + 1u);
+    uint i = at - 3u * GROUPS - 4u * ((flags >> 24u) + 1u);
     return GPUMaterial(palette[i], palette[i + 1u], palette[i + 2u], palette[i + 3u]);
 }
 
@@ -154,7 +165,8 @@ uint brickBlendWords(GPUBrick h) {
 }
 
 uint brickBlendKinds(inout uint at) {
-    uint header = brickMatWord(at), kinds = (header >> 8u) & 0xFFFFu;
+    uint header = brickMatWord(at);
+    uint kinds = (header >> 8u) & 0xFFFFu;
     bool more = (header & (1u << 24u)) != 0u;
     if (more) kinds |= brickMatWord(at + 1u) << 16u;
     at += more ? 2u : 1u;
@@ -175,7 +187,8 @@ vec4 brickCorner(uint i, uint kind) {
 vec4 brickBlend(uint b, uint kind, vec3 p, vec4 own) {
     uint at = BRICK_INFO(b).detailOffset;
     if (at == BRICK_NO_DETAIL) return own;
-    uint kinds = brickBlendKinds(at), bit = 1u << kind;
+    uint kinds = brickBlendKinds(at);
+    uint bit = 1u << kind;
     if ((kinds & bit) == 0u) return own;
     GPUBrick h = BRICK(b);
     int cells = brickBlendCells(h);
@@ -183,7 +196,8 @@ vec4 brickBlend(uint b, uint kind, vec3 p, vec4 own) {
     vec3 q = clamp((p - brickMin(h)) / (h.pitch * float(BRICK_DIM)), 0.0, 1.0) * float(cells);
     ivec3 c = min(ivec3(q), ivec3(cells - 1));
     vec3 f = q - vec3(c);
-    uint y = uint(cells + 1), z = y * y;
+    uint y = uint(cells + 1);
+    uint z = y * y;
     at += uint(c.x) + uint(c.y) * y + uint(c.z) * z;
     vec4 low = mix(mix(brickCorner(at, kind), brickCorner(at + 1u, kind), f.x), mix(brickCorner(at + y, kind), brickCorner(at + y + 1u, kind), f.x), f.y);
     at += z;
@@ -203,21 +217,29 @@ vec3 refractionAt(uint b, VoxelLook v, vec3 p) {
     return role.x == ROLE_BLENDED ? brickBlend(b, KIND_REFRACTION + role.y, p, vec4(own, 0.0)).rgb : own;
 }
 
-float surfaceNoise(uint b, vec3 p, uint step, uint seed, float footprint) {
+uint groupNoise(uint at, uint kind) { return palette[at - 3u * GROUPS + kind]; }
+
+uint groupEffects(uint at, uint group) { return groupNoise(at, 2u * GROUPS + group); }
+
+float surfaceNoise(uint b, vec3 p, uint step, uint seed, float footprint, uint stretch) {
     float wave = 0.0005 * exp2(float(step) / 12.0);
     if (wave <= footprint) return 0.0;
     GPUBrickInfo info = BRICK_INFO(b);
-    return detailNoise(p + frames[info.frame].offset, info.objectId * 0x9e3779b9u + seed, wave, footprint);
+    p += frames[info.frame].offset;
+    uint grain = stretch == 0u ? 0u : brickGrain(b);
+    if (grain != 0u) {
+        vec3 along = unpackGrain(grain);
+        p -= along * (dot(p, along) * (1.0 - exp2(-float(stretch) / STRETCH_STEPS)));
+    }
+    return detailNoise(p, info.objectId * 0x9e3779b9u + seed, wave, footprint);
 }
-
-uint groupNoise(uint at, uint kind) { return palette[at - 2u * GROUPS + kind]; }
 
 vec3 surfaceColorAt(uint b, VoxelLook v, vec3 p, float footprint) {
     vec3 color = unpackUnorm4x8(v.color).rgb;
     if (colorRole(v.flags) == ROLE_BLENDED) color = brickBlend(b, colorGroup(v.flags), p, vec4(color, 1.0)).rgb;
     if (footprint >= NO_DETAIL || (v.flags & PALETTE_FLAG_NOISE) == 0u) return color;
     uint noise = groupNoise(v.at, colorGroup(v.flags));
-    return color * (vec3(1.0) + unpackUnorm4x8(noise).rgb * surfaceNoise(b, p, noise >> 24u, 0u, footprint));
+    return color * (vec3(1.0) + unpackUnorm4x8(noise).rgb * surfaceNoise(b, p, noise >> 24u, 0u, footprint, groupEffects(v.at, colorGroup(v.flags)) & 0xFFu));
 }
 
 GPUMaterial surfaceMaterialAt(uint b, VoxelLook v, vec3 p, float footprint) {
@@ -228,11 +250,17 @@ GPUMaterial surfaceMaterialAt(uint b, VoxelLook v, vec3 p, float footprint) {
     if (role.x == ROLE_BLENDED) props = brickBlend(b, KIND_PROPS + role.y, p, props);
     if (varies) {
         uint noise = groupNoise(v.at, GROUPS + role.y), step = noise >> 24u;
-        float n = step == 0u ? surfaceNoise(b, p, groupNoise(v.at, colorGroup(v.flags)) >> 24u, 0u, footprint) : surfaceNoise(b, p, step, 17u, footprint);
+        uint stretch = groupEffects(v.at, role.y) & 0xFFu;
+        float n = step == 0u ? surfaceNoise(b, p, groupNoise(v.at, colorGroup(v.flags)) >> 24u, 0u, footprint, stretch) : surfaceNoise(b, p, step, 17u, footprint, stretch);
         props.xyz = clamp(props.xyz + unpackSnorm4x8(noise).xyz * n, 0.0, 1.0);
     }
     v.mat.materialProps = packUnorm4x8(props);
     return v.mat;
+}
+
+float highlightSpread(uint b, VoxelLook v) {
+    uint amount = (groupEffects(v.at, materialRole(v.flags).y) >> 8u) & 0xFFu;
+    return amount == 0u || brickGrain(b) == 0u ? 0.0 : float(amount) / 255.0 * WIDEST_HIGHLIGHT;
 }
 
 bool isMetal(GPUMaterial m) { return ((m.materialProps >> 8u) & 0xFFu) > 127u; }

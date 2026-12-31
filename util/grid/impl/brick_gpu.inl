@@ -679,6 +679,7 @@ void measureBrickRegion(BrickRegion& reg, const BrickLevel& level) {
     reg.measured = true;
     reg.fullBytes = level.bytes();
     reg.fullBricks = uint32_t(level.bricks.size());
+    reg.inOrder = reg.inOrder && level.bricks.size() == reg.members.size();
 }
 
 uint64_t brickLevelBytes(const BrickGPUData& g, uint32_t r, uint32_t level) const {
@@ -1644,6 +1645,7 @@ void writeFastDescriptors() {
         {9, VkDescriptorImageInfo{vctSampler, vctSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
         {10, vctParamBuf}, {14, brickPalette}, {19, brickFrameBuffer},
         {15, brickParamBuffer}, {16, guideBuffer},
-        {17, fogBuffer ? fogBuffer.buffer : brickPalette.buffer}
+        {17, fogBuffer ? fogBuffer.buffer : brickPalette.buffer},
+        {20, finalOutBuffer[frameSlot]}, {21, boltBuffer}, {22, flashBuffer}
     });
 }

@@ -1,0 +1,150 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Push {
+    float ox, oy, oz;
+    float dx, dy, dz;
+    float rx, ry, rz;
+    float ux, uy, uz;
+    float tanX, tanY;
+    float skyX, skyY, skyZ;
+    float seconds;
+    float brightest;
+    float daylight;
+    float fireLoX, fireLoY, fireLoZ;
+    float fireHiX, fireHiY, fireHiZ;
+    int width;
+    int height;
+} pc;
+
+const int GUIDE_STRIDE = 9;
+const int HIST_STRIDE = 6;
+const int TAPS = 28;
+const float GOLDEN_ANGLE = 2.39996323;
+const float MOST_PIXELS = 64.0;
+const vec3 SPREAD_BY_COLOR = vec3(1.0, 0.45, 0.22);
+const vec3 COOLING = vec3(1.0, 1.35, 1.8);
+const float FLAME_DETAIL = 3.0;
+const float RISE = 5.0;
+const float LEAST_FACING = 0.2;
+
+layout(std430, binding = 0) readonly buffer GuideBuf { float guide[]; };
+layout(std430, binding = 1) buffer FinalBuf { float finalOut[]; };
+layout(std430, binding = 2) readonly buffer HistBuf { float hist[]; };
+#define LIGHT_CLUSTER_BINDING 3
+#define LIGHT_GRID_BINDING 4
+#include "light_grid.glsl"
+#define WC_BINDING 5
+#define WC_TOUCHED_BINDING 6
+#define WC_PARAMS_BINDING 7
+#include "world_cache.glsl"
+#define FAR_VIEW_BINDING 8
+#include "far_view.glsl"
+#include "noise.glsl"
+
+vec3 albedoFloor(vec3 g) { return max(g, vec3(0.02)); }
+
+vec3 colorAt(int i) { return albedoFloor(vec3(guide[i * GUIDE_STRIDE], guide[i * GUIDE_STRIDE + 1], guide[i * GUIDE_STRIDE + 2])); }
+
+vec3 lightAt(int i) { return vec3(hist[i * HIST_STRIDE], hist[i * HIST_STRIDE + 1], hist[i * HIST_STRIDE + 2]); }
+
+float spreadMeters(uint spread) { return 0.0001 * exp2(float(spread - 1u) / 16.0); }
+
+vec3 spreadLight(ivec2 at, float depth, uint spread, bool glows) {
+    int i = at.y * pc.width + at.x;
+    vec3 own = lightAt(i) * (glows ? colorAt(i) : vec3(1.0));
+    float radius = spreadMeters(spread);
+    float pixel = depth * 2.0 * pc.tanY / float(pc.height);
+    float reach = min(radius / pixel, MOST_PIXELS);
+    if (reach < 1.0) return own;
+    vec3 widths = radius * (glows ? vec3(0.5) : 0.5 * SPREAD_BY_COLOR);
+    vec3 sum = own;
+    vec3 total = vec3(1.0);
+    for (int k = 0; k < TAPS; ++k) {
+        float r = reach * sqrt((float(k) + 0.5) / float(TAPS));
+        float a = float(k) * GOLDEN_ANGLE;
+        ivec2 p = at + ivec2(round(r * vec2(cos(a), sin(a))));
+        if (any(lessThan(p, ivec2(0))) || p.x >= pc.width || p.y >= pc.height) continue;
+        int j = p.y * pc.width + p.x;
+        int g = j * GUIDE_STRIDE;
+        float surface = guide[g + 8];
+        if (guide[g + 4] < 0.0 || surfaceSpread(surface) == 0u || surfaceGlows(surface) != glows) continue;
+        vec2 across = vec2(p - at) * pixel;
+        float along = guide[g + 3] - depth;
+        vec3 weight = exp(-0.5 * (dot(across, across) + along * along) / (widths * widths));
+        sum += weight * lightAt(j) * (glows ? colorAt(j) : vec3(1.0));
+        total += weight;
+    }
+    return sum / total;
+}
+
+float fireNow(uint cluster, float amount) {
+    vec3 at = vec3(float(cluster) * 17.3 + 0.5, 0.5, 0.0);
+    float v = 0.6 * valueNoise(at + vec3(0.0, 0.0, pc.seconds * 7.0)) + 0.4 * valueNoise(at + vec3(5.0, 0.0, pc.seconds * 17.0));
+    return 1.0 + amount * (2.0 * v - 1.0);
+}
+
+vec3 heat(float brightness) { return pow(vec3(max(brightness, 0.0)), COOLING); }
+
+vec3 flameAt(vec3 p, float amount, uvec2 cell) {
+    float whole = 1.0;
+    float size = 0.5;
+    vec3 from = vec3(0.0);
+    for (uint k = 0u; k < cell.y; ++k) {
+        uint c = lightGrid[cell.x + k];
+        vec4 sphere = lightClusters[c].centerRadius;
+        if (distance(p, sphere.xyz) > sphere.w * 1.05) continue;
+        whole = fireNow(c, amount);
+        size = sphere.w;
+        from = sphere.xyz;
+        break;
+    }
+    vec3 q = (p - from) * (FLAME_DETAIL / max(size, 1e-3)) - vec3(pc.skyX, pc.skyY, pc.skyZ) * (pc.seconds * RISE);
+    return heat(whole * (1.0 + amount * (2.0 * valueNoise(q, 3u) - 1.0)));
+}
+
+vec3 firelight(vec3 p, vec3 n, vec3 light, uvec2 cell) {
+    vec3 all = vec3(0.0);
+    vec3 change = vec3(0.0);
+    for (uint k = 0u; k < cell.y; ++k) {
+        uint c = lightGrid[cell.x + k];
+        LightCluster lc = lightClusters[c];
+        vec3 to = lc.centerRadius.xyz - p;
+        float d2 = max(dot(to, to), lc.centerRadius.w * lc.centerRadius.w);
+        vec3 got = lc.intensityReach.rgb * (mix(LEAST_FACING, 1.0, max(dot(n, to) / sqrt(d2), 0.0)) / (3.14159265 * d2));
+        all += got;
+        if (lc.flicker != 0u) change += got * (heat(fireNow(c, float(lc.flicker) / 255.0)) - 1.0);
+    }
+    return vec3(1.0) + change / (max(all, light) + pc.daylight + 1e-6);
+}
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= pc.width || at.y >= pc.height) return;
+    int i = at.y * pc.width + at.x, g = i * GUIDE_STRIDE;
+    if (guide[g + 4] < 0.0) return;
+    float depth = guide[g + 3];
+    float surface = guide[g + 8];
+    vec2 ndc = vec2(2.0 * (float(at.x) + 0.5) / float(pc.width) - 1.0, 1.0 - 2.0 * (float(at.y) + 0.5) / float(pc.height)) * vec2(pc.tanX, pc.tanY);
+    vec3 dir = normalize(vec3(pc.dx, pc.dy, pc.dz) + vec3(pc.rx, pc.ry, pc.rz) * ndc.x + vec3(pc.ux, pc.uy, pc.uz) * ndc.y);
+    vec3 p = vec3(pc.ox, pc.oy, pc.oz) + dir * depth;
+    uint spread = surfaceSpread(surface);
+    bool glows = surfaceGlows(surface);
+    bool nearFire = all(greaterThan(p, vec3(pc.fireLoX, pc.fireLoY, pc.fireLoZ))) && all(lessThan(p, vec3(pc.fireHiX, pc.fireHiY, pc.fireHiZ)));
+    if (spread == 0u && !nearFire) return;
+    uvec2 cell = nearFire ? gridCellAt(p) : uvec2(0u);
+
+    vec3 light = spread > 0u ? spreadLight(at, depth, spread, glows) : lightAt(i) * (glows ? colorAt(i) : vec3(1.0));
+    if (glows) {
+        float amount = float(surfaceFlicker(surface)) / 255.0;
+        float bright = dot(light, vec3(0.2126, 0.7152, 0.0722));
+        if (amount > 0.0) light *= flameAt(p, amount * bright / (bright + pc.daylight + 1e-6), cell);
+    } else {
+        light *= firelight(p, normalize(vec3(guide[g + 5], guide[g + 6], guide[g + 7])), light, cell) * colorAt(i);
+    }
+    vec3 color = min(addFog(light, dir, fogAmount(depth, wcFog.xyz)), vec3(pc.brightest));
+    finalOut[i * 3] = color.r;
+    finalOut[i * 3 + 1] = color.g;
+    finalOut[i * 3 + 2] = color.b;
+}

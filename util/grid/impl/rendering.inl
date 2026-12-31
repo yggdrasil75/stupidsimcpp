@@ -245,8 +245,8 @@ struct BrickPaletteRange {
     uint32_t room = 0;
 
     uint32_t colorAt(size_t i) const { return at + 2 * uint32_t(i); }
-    uint32_t noiseAt(int group) const { return at - 2 * COLOR_GROUPS + uint32_t(group); }
-    uint32_t materialAt(uint32_t i) const { return at - 2 * COLOR_GROUPS - (i + 1) * MATERIAL_WORDS; }
+    uint32_t noiseAt(int group) const { return at - 3 * COLOR_GROUPS + uint32_t(group); }
+    uint32_t materialAt(uint32_t i) const { return at - 3 * COLOR_GROUPS - (i + 1) * MATERIAL_WORDS; }
 };
 
 struct BrickSurroundings {
@@ -462,7 +462,8 @@ inline std::vector<uint32_t> brickSpreadColors(const BrickObject& obj, const std
             const uint32_t kind = uint32_t(sets[s].kinds[k] * COLOR_GROUPS + sets[s].group), list = uint32_t(details.words.size());
             for (size_t i = 0; i < inner; ++i) {
                 if (!((kinds[i] >> kind) & 1u)) continue;
-                details.words.push_back(uint32_t(i));
+                const uint8_t grain = obj.bricks[part[i]].grain;
+                details.words.push_back(uint32_t(i) | uint32_t(grain ? grain : obj.grain) << 24);
                 details.targets.push_back({uint32_t(details.words.size()), places[i]});
                 details.words.push_back((kinds[i] >> 16 ? 2u : 1u) + BLEND_CORNERS * uint32_t(std::popcount(kinds[i] & ((1u << kind) - 1u))));
             }
@@ -888,6 +889,7 @@ inline void brickBuildFar(const std::deque<Brick>& bricks, const std::vector<uin
             it = index.emplace(fk, uint32_t(out.size())).first;
             out.emplace_back();
             out.back().key = fk;
+            out.back().grain = c.grain;
             votes.emplace_back();
             covered.emplace_back();
             covered.back().fill(Vec3::Zero());
@@ -973,7 +975,10 @@ inline void brickBuildMedium(const std::deque<Brick>& bricks, const std::vector<
             }
             if (to == INVALID_IDX) {
                 to = index.try_emplace(key, uint32_t(out.size())).first->second;
-                if (to == out.size()) out.emplace_back().key = key;
+                if (to == out.size()) {
+                    out.emplace_back().key = key;
+                    out.back().grain = b.grain;
+                }
             }
             out[to].set(first.x() + c.x(), first.y() + c.y(), first.z() + c.z(), most);
         }
@@ -1003,7 +1008,7 @@ inline void brickWriteSlot(BrickLevel& out, size_t k, const BrickToWrite& w, con
     const uint32_t detailAt = static_cast<uint32_t>(scratch.size());
     words.insert(words.end(), scratch.begin(), scratch.end());
     words.insert(words.end(), w.detail.begin(), w.detail.end());
-    info = GPUBrickInfo{uint32_t(obj.objectId), w.paletteAt, w.detail.empty() ? BRICK_NO_DETAIL : detailAt, frame};
+    info = GPUBrickInfo{uint32_t(obj.objectId), w.paletteAt, w.detail.empty() ? BRICK_NO_DETAIL : detailAt, frame | uint32_t(b.grain ? b.grain : obj.grain) << 24};
     const Eigen::Vector3d origin = obj.start - worldMeters(offset);
     const float pitch = obj.voxelSize;
     const Vec3 base = brickMinAt(origin, pitch, b);
@@ -1056,6 +1061,7 @@ inline std::unordered_map<int, BrickObject> brickFarObjects(const BrickWorld& wo
         far.materials = obj.materials;
         far.materialOf = obj.materialOf;
         far.smoothness = obj.smoothness;
+        far.grain = obj.grain;
         far.turned = obj.turned;
         far.voxelSize = obj.voxelSize * float(BRICK_SPANS[level]);
         if (level < BRICK_STREAMED) {
@@ -1205,7 +1211,7 @@ inline void brickPlacePalette(BrickGPUData& g, const BrickObject& obj, bool room
         return;
     }
     range.room = roomy ? BRICK_PALETTE_MAX + 1 : uint32_t(std::bit_ceil(obj.palette.size() * 2));
-    range.at = uint32_t(g.palette.size()) + 2 * COLOR_GROUPS + range.room * MATERIAL_WORDS;
+    range.at = uint32_t(g.palette.size()) + 3 * COLOR_GROUPS + range.room * MATERIAL_WORDS;
     g.palette.resize((range.at + 2 * range.room + 3u) & ~3u);
 }
 
@@ -1343,6 +1349,64 @@ inline std::map<int, std::vector<uint32_t>> brickBricksAround(const BrickWorld& 
     return around;
 }
 
+///@brief Cubes of 2 or 4 full bricks of one color, deep inside their object, become one brick with larger voxels
+///@param cubes Receives them. Has to stay while the list is used
+inline void brickJoinFull(std::vector<BrickToWrite>& list, std::map<std::pair<const BrickObject*, int>, BrickObject>& cubes, BrickDetails& details) {
+    constexpr size_t WORTH = 4;
+    std::map<const BrickObject*, std::unordered_map<BrickKey, uint32_t, BrickKeyHash>> full;
+    size_t count = 0;
+    for (uint32_t k = 0; k < list.size(); ++k) {
+        const Brick& b = *list[k].brick;
+        if (b.count != BRICK_VOXELS || !b.isPlain() || !list[k].detail.empty() || list[k].obj->materials[list[k].obj->materialOf[b.single]].chromaticity != 0u) continue;
+        full[list[k].obj].emplace(b.key, k);
+        ++count;
+    }
+    if (count * WORTH < list.size()) return;
+    std::vector<uint8_t> joins(list.size(), 0), gone(list.size(), 0);
+    size_t dropped = 0;
+    for (const auto& [obj, bricks] : full)
+        for (const auto& [key, k] : bricks)
+            joins[k] = bricks.contains({key.x - 1, key.y, key.z}) && bricks.contains({key.x + 1, key.y, key.z}) && bricks.contains({key.x, key.y - 1, key.z})
+                    && bricks.contains({key.x, key.y + 1, key.z}) && bricks.contains({key.x, key.y, key.z - 1}) && bricks.contains({key.x, key.y, key.z + 1});
+    std::vector<uint32_t> cube;
+    for (const auto& [obj, bricks] : full)
+        for (int span : {4, 2})
+            for (const auto& [key, k] : bricks) {
+                if (((key.x | key.y | key.z) & (span - 1)) != 0 || !joins[k]) continue;
+                cube.clear();
+                for (int i = 0; i < span * span * span; ++i) {
+                    const auto at = bricks.find({key.x + i % span, key.y + i / span % span, key.z + i / (span * span)});
+                    if (at == bricks.end() || !joins[at->second] || list[at->second].brick->single != list[k].brick->single) break;
+                    cube.push_back(at->second);
+                }
+                if (cube.size() != size_t(span * span * span)) continue;
+                const auto [made, isNew] = cubes.try_emplace({obj, span});
+                BrickObject& of = made->second;
+                if (isNew) {
+                    of.copyAllButBricks(*obj);
+                    of.voxelSize = obj->voxelSize * float(span);
+                }
+                Brick& b = of.bricks.emplace_back(*list[k].brick);
+                b.key = BrickKey{key.x / span, key.y / span, key.z / span};
+                for (uint32_t i : cube) joins[i] = 0, gone[i] = 1;
+                gone[k] = 0;
+                dropped += cube.size() - 1;
+                list[k].obj = &of;
+                list[k].brick = &b;
+            }
+    if (dropped == 0) return;
+    std::vector<uint32_t> now(list.size(), 0u);
+    uint32_t kept = 0;
+    for (uint32_t k = 0; k < list.size(); ++k) {
+        if (gone[k]) continue;
+        now[k] = kept;
+        if (kept != k) list[kept] = std::move(list[k]);
+        ++kept;
+    }
+    list.resize(kept);
+    for (std::pair<uint32_t, uint32_t>& t : details.targets) t.second = now[t.second];
+}
+
 ///@brief Makes levels of a region for the GPU: its bricks, and its far bricks
 ///@param wanted One bit per level
 ///@param some The bricks to make of the first level, if not all
@@ -1419,6 +1483,8 @@ inline void brickBuildRegion(const BrickWorld& world, const BrickGPUData& g, uin
                 }
             }
         }
+        std::map<std::pair<const BrickObject*, int>, BrickObject> cubes;
+        if (!some) brickJoinFull(list, cubes, out[0].details);
         brickSmoothLevel(reg, list, windows, out[0].details);
         brickEmit(out[0], list, reg.offset, reg.index, 0);
     }
@@ -1450,6 +1516,8 @@ inline void brickBuildRegion(const BrickWorld& world, const BrickGPUData& g, uin
             for (const std::pair<const int, BrickObject>& o : body)
                 if (sameSmoothBody(*window.lattice, o.second) || o.first == window.lattice->objectId)
                     for (const Brick& b : o.second.bricks) window.add(o.second, b);
+        std::map<std::pair<const BrickObject*, int>, BrickObject> cubes;
+        brickJoinFull(list, cubes, out[level].details);
         brickSmoothLevel(reg, list, windows, out[level].details);
         brickEmit(out[level], list, reg.offset, reg.index, brickFarMark(level));
     }
@@ -1779,7 +1847,8 @@ struct alignas(16) GPULightCluster {
     float reach;          // distance past which its light is below the reach threshold
     uint32_t first;       // first member in the light index list
     uint32_t count;       // members
-    uint32_t pad0 = 0, pad1 = 0;
+    uint32_t flicker = 0;
+    uint32_t pad = 0;
 };
 
 static constexpr float LIGHT_CLUSTER_RADIUS = 1.0f;
@@ -1787,6 +1856,9 @@ static constexpr float LIGHT_CLUSTER_RADIUS = 1.0f;
 static constexpr float LIGHT_CLUSTER_VOXELS = 40.0f;
 static constexpr float LIGHT_REACH_FRACTION = 0.01f;
 static constexpr float LIGHT_REACH_FLOOR = 2e-4f;
+///@property How much stronger daylight hides flicker than its brightness here says, as real sunlight outshines a fire far more
+static constexpr float FLICKER_DAYLIGHT = 32.0f;
+static constexpr float FLICKER_LEAST = 0.01f;
 static constexpr float LIGHT_GRID_MIN_CELL = 1.0f;
 static constexpr int LIGHT_GRID_MAX_AXIS = 64;
 static constexpr uint32_t LIGHT_GRID_CELL_CAP = 32;
@@ -2029,6 +2101,7 @@ struct GpuContext {
     ComputeLayout detailSelectLayout;
     ComputeLayout detailAccumLayout;
     ComputeLayout outputTemporalLayout;
+    ComputeLayout surfaceLightLayout;
     ComputeLayout wcResolveLayout;
     VkPipeline wcResolvePipeline = VK_NULL_HANDLE;
     ComputeLayout brickDetailLayout;
@@ -2041,6 +2114,7 @@ struct GpuContext {
 
     VkPipeline fastPipeline = VK_NULL_HANDLE;
     VkPipeline guidePipeline = VK_NULL_HANDLE;
+    VkPipeline lightningPipeline = VK_NULL_HANDLE;
     VkPipeline smoothPipeline = VK_NULL_HANDLE;
     VkPipeline blendPipeline = VK_NULL_HANDLE;
     VkPipeline presentPipeline = VK_NULL_HANDLE;
@@ -2066,6 +2140,14 @@ struct GpuContext {
     VkPipeline detailSelectPipeline = VK_NULL_HANDLE;
     VkPipeline detailAccumPipeline = VK_NULL_HANDLE;
     VkPipeline outputTemporalPipeline = VK_NULL_HANDLE;
+    VkPipeline surfaceLightPipeline = VK_NULL_HANDLE;
+    ///@property Whether any steady object spreads light under its surface
+    bool surfaceEffects = false;
+    ///@property Where light flickers enough to see
+    Eigen::AlignedBox3f firelit;
+    ///@property How much light on a surface it takes for flicker to show half as much
+    float daylight = 0.0f;
+    Vec3 skyward = Vec3::UnitY();
     VkPipeline wfInitPipe = VK_NULL_HANDLE;
     VkPipeline wfArgsPipe = VK_NULL_HANDLE;
     VkPipeline wfExtendPipe = VK_NULL_HANDLE;
@@ -2158,6 +2240,9 @@ struct GpuContext {
     GpuBuffer skyImportanceBuffer;
     GpuBuffer lightBuffer;
     GpuBuffer fogBuffer;
+    GpuBuffer boltBuffer;
+    GpuBuffer flashBuffer;
+    bool lightning = false;
     uint64_t uploadedSkyId = 0;
     uint64_t uploadedAirId = 0;
     float exposure = 0.0f;
@@ -3115,12 +3200,13 @@ struct GpuContext {
         const VkDescriptorType UBO = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         const VkDescriptorType SSBO = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         // fast frame and guide: 0-5 scene, 6 TLAS, 7 adaptive, 8 materials, 9-10 radiance volume,
-        // 11-15 brick world, 16 guide output
-        fastLayout = makeComputeLayout(20, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+        // 11-15 brick world, 16 guide output, 20-22 lightning
+        fastLayout = makeComputeLayout(23, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
                                                   {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, {10, UBO}, {15, UBO}}, sizeof(float), true, {11, 12, 18});
         smoothLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 8);
         blendLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 7 + sizeof(float) * 2);
         outputTemporalLayout = makeComputeLayout(9, SSBO, {}, sizeof(float) * 32);
+        surfaceLightLayout = makeComputeLayout(9, SSBO, {}, sizeof(float) * 28);
         wcResolveLayout = makeComputeLayout(3, SSBO, {}, 0);
         brickDetailLayout = makeComputeLayout(0, SSBO, {}, sizeof(BrickDetailPush));
         presentLayout = makeComputeLayout(2, SSBO, {}, sizeof(uint32_t) * 3);
@@ -3148,6 +3234,7 @@ struct GpuContext {
             {&detailSelectPipeline, &detailSelectLayout, "./bin/detail_select.spv"},
             {&detailAccumPipeline, &detailAccumLayout, "./bin/detail_accum.spv"},
             {&outputTemporalPipeline, &outputTemporalLayout, "./bin/output_temporal.spv"},
+            {&surfaceLightPipeline, &surfaceLightLayout, "./bin/surface_light.spv"},
             {&wcResolvePipeline, &wcResolveLayout, "./bin/wc_resolve.spv"},
             {&brickNormalsPipe, &brickDetailLayout, "./bin/brick_normals.spv"},
             {&brickColorsPipe, &brickDetailLayout, "./bin/brick_colors.spv"},
@@ -3418,6 +3505,10 @@ struct GpuContext {
     void recordGuide(int width, int height) {
         ensureBuffer(guideBuffer, VkDeviceSize(width) * VkDeviceSize(height) * GUIDE_STRIDE * sizeof(float),
                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        if (lightning) {
+            ensureFinalOutSlot(frameSlot, uint32_t(width * height * 3 * sizeof(float)));
+            ensureBuffer(flashBuffer, VkDeviceSize(width) * height * 4 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        }
         writeFastDescriptors();
         VkCommandBuffer cmd = rec();
         const int timer = gpuTimerBegin(cmd);
@@ -3808,6 +3899,28 @@ struct GpuContext {
     ///@param reuseLighting No path trace this frame: the full-resolution history carries the last
     ///       lighting over onto this frame's guide, the blend only fills pixels the history and the
     ///       world cache have nothing for (from the last path trace, a frame out of place)
+    bool seesFire(const GPUCameraData& cam) const {
+        if (firelit.isEmpty()) return false;
+        const Vec3 to = firelit.center() - Eigen::Map<const Vec3>(&cam.origin[0]);
+        const float radius = 0.5f * firelit.diagonal().norm(), ahead = to.dot(Eigen::Map<const Vec3>(&cam.dir[0]));
+        const float side = std::abs(to.dot(Eigen::Map<const Vec3>(&cam.right[0]))), above = std::abs(to.dot(Eigen::Map<const Vec3>(&cam.up[0])));
+        return ahead > -radius && side < std::max(ahead, 0.0f) * cam.tanfovx + radius * std::hypot(1.0f, cam.tanfovx)
+            && above < std::max(ahead, 0.0f) * cam.tanfovy + radius * std::hypot(1.0f, cam.tanfovy);
+    }
+
+    void recordLightning(VkCommandBuffer cmd, int width, int height) {
+        const int timer = gpuTimerBegin(cmd);
+        for (int stage = 0; stage < 2; ++stage) {
+            passBarrier(cmd);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lightningPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fastLayout.layout, 0, 1, &frameSet(fastLayout), 0, nullptr);
+            vkCmdPushConstants(cmd, fastLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(stage), &stage);
+            vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
+        }
+        passBarrier(cmd);
+        gpuTimerEnd(cmd, timer, "lightning");
+    }
+
     void dispatchBlend(int width, int height, int lowW, int lowH, float pbrScale, int samples,
                        const GPUCameraData& camData, bool deferWait = false, bool reuseLighting = false) {
         uint32_t finalSize = width * height * 3 * sizeof(float);
@@ -3913,6 +4026,24 @@ struct GpuContext {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wcResolveLayout.layout, 0, 1,
                                 &frameSet(wcResolveLayout), 0, nullptr);
         vkCmdDispatch(cmd, std::min<uint32_t>(uint32_t((pixels + 63) / 64), 4096u), 1, 1);
+        if (surfaceEffects || seesFire(camData)) {
+            constexpr float FRAMES_PER_SECOND = 60.0f;
+            writeSet(surfaceLightLayout, frameSet(surfaceLightLayout), {
+                {0, guideBuffer}, {1, finalOutBuffer[postSlot]}, {2, outputHistBuffer[histOut]}, {3, lightClusterBuffer}, {4, lightGridBuffer},
+                {5, wcCache}, {6, wcTouchedBuffer}, {7, wcParamsBuffer[postSlot]}, {8, farViewBuffer}});
+            const Vec3 lo = firelit.min(), hi = firelit.max();
+            struct { float v[26]; int w, h; } spc = {{
+                camData.origin[0], camData.origin[1], camData.origin[2], camData.dir[0], camData.dir[1], camData.dir[2],
+                camData.right[0], camData.right[1], camData.right[2], camData.up[0], camData.up[1], camData.up[2], camData.tanfovx, camData.tanfovy,
+                skyward.x(), skyward.y(), skyward.z(), float(camData.frameCount % 216000u) / FRAMES_PER_SECOND, brightest(), daylight,
+                lo.x(), lo.y(), lo.z(), hi.x(), hi.y(), hi.z()}, width, height};
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, surfaceLightPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, surfaceLightLayout.layout, 0, 1, &frameSet(surfaceLightLayout), 0, nullptr);
+            vkCmdPushConstants(cmd, surfaceLightLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
+            vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &toResolve, 0, nullptr, 0, nullptr);
+        }
+        if (lightning) recordLightning(cmd, width, height);
         outputHistValid = storeDualBasis(camData, outputPrevCam);
         outputHistSlot = histOut;
         gpuTimerEnd(cmd, blendTimer, "blend");
@@ -3955,11 +4086,12 @@ void initWavefront() {
 
 ///@brief Creates the pipelines that read bricks, for the number of banks in use
 void makeBrickPipelines() {
-    for (VkPipeline p : {fastPipeline, guidePipeline, wfInitPipe, wfArgsPipe, wfExtendPipe, wfShadePipe, wfShadowPipe,
+    for (VkPipeline p : {fastPipeline, guidePipeline, lightningPipeline, wfInitPipe, wfArgsPipe, wfExtendPipe, wfShadePipe, wfShadowPipe,
                          wfFinalizePipe, ddgiUpdatePipe, farViewPipe, farViewFastPipe, fogLightPipe, vctBrickVoxPipe}) vkDestroyPipeline(device, p, nullptr);
     makeComputePipelines({
         {&fastPipeline, &fastLayout, "./bin/fast_raytrace_hw.spv"},
         {&guidePipeline, &fastLayout, "./bin/guide_gbuffer.spv"},
+        {&lightningPipeline, &fastLayout, "./bin/lightning.spv"},
         {&vctBrickVoxPipe, &vctBrickVoxLayout, "./bin/vct_voxelize_brick.spv"},
         {&wfInitPipe, &wfLayout, "./bin/wf_init.spv"},
         {&wfArgsPipe, &wfLayout, "./bin/wf_args.spv"},
