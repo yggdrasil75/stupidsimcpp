@@ -7,7 +7,15 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 const int GUIDE_STRIDE = 9;
 const int GUIDE_FOG_STEPS = 8;
-layout(std430, binding = 16) writeonly buffer GuideBuffer { float guide[]; };
+layout(constant_id = 3) const bool LAYERED = false;
+layout(std430, binding = 16) buffer GuideBuffer { float guide[]; };
+
+layout(std430, binding = 23) buffer LayeredTiles {
+    uvec3 groups;
+    uint count;
+    uint tiles[];
+} layered;
+shared uint tileWaits;
 
 uint pcg_hash(uint seed) {
     uint state = seed * 747796405u + 2891336453u;
@@ -30,7 +38,10 @@ layout(std430, binding = 17) readonly buffer FogVolumeBuffer { FogVolume fogVolu
 layout(push_constant) uniform GuidePush { float ssVoxelPixels; } gpush;
 const float MIRROR_ROUGHNESS = 0.2;
 const float MIRROR_NORMAL = 1.1;
+const float NO_HIT = 1e30;
+const float SKY_LEAST = 0.001;
 const int SS_EXTRA = 4;
+const float WAITS = -1.0;
 const vec2 SS_OFFSETS[SS_EXTRA] = vec2[](vec2(-0.375, -0.125), vec2(0.125, -0.375), vec2(0.375, 0.125), vec2(-0.125, 0.375));
 
 vec3 pixelRay(vec2 pixel) {
@@ -38,81 +49,128 @@ vec3 pixelRay(vec2 pixel) {
     float py = (1.0 - 2.0 * pixel.y / float(cam.height)) * cam.tanfovy;
     return normalize(cam.dir + cam.right * px + cam.up * py);
 }
-vec3 guideColor(vec3 rayDir, out bool hit, out HitData first) {
+
+void writeFirst(uint o, HitData first) {
+    GPUMaterial mat = first.look.mat;
+    bool mirror = isMetal(mat) || float(mat.materialProps & 0xFFu) < 255.0 * MIRROR_ROUGHNESS;
+    vec3 n = first.normal * (mirror ? MIRROR_NORMAL : 1.0);
+    uint effects = groupEffects(first.look.at, materialRole(first.look.flags).y) >> 16u;
+    guide[o + 3u] = first.t;
+    guide[o + 4u] = float(surfaceId(first.pt.objectId, mat));
+    guide[o + 5u] = n.x;
+    guide[o + 6u] = n.y;
+    guide[o + 7u] = n.z;
+    guide[o + 8u] = packSurface(lightCellPower(first.pt.size), effects & 0xFFu, effects >> 8u, mat.chromaticity != 0u);
+}
+
+void leaveForLayers(uvec2 tile) {
+    uint at = atomicAdd(layered.count, 1u);
+    layered.tiles[at] = tile.x | tile.y << 16u;
+    if (at % layered.groups.x == 0u) atomicAdd(layered.groups.y, 1u);
+}
+
+bool guideColor(vec3 rayDir, bool primary, uint o, inout float depth, inout float size, inout vec3 sum) {
     Ray ray = makeRay(cam.origin, rayDir);
     vec3 accum = vec3(0.0);
     vec3 trans = vec3(1.0);
-    hit = false;
+    bool hit = false;
 
     LayerWalk w;
     startLayers(w);
     while (max(max(trans.r, trans.g), trans.b) >= 0.01) {
-        bool more = nextLayer(ray, w);
+        bool more;
+        if (LAYERED) {
+            more = nextLayer(ray, w);
+        } else {
+            BrickHit h;
+            more = brickTrace(ray.origin, ray.dir, cam.maxDist, -1, h);
+            if (more && seesThrough(h.pal)) return false;
+            if (more) w.hit = hitFromBrick(h, ray.dir);
+        }
         accum += trans * w.haze;
         trans *= w.through;
         if (!more) break;
-        vec4 albedo = surfaceColor(w.hit, ray.origin + ray.dir * w.hit.t);
-        GPUMaterial mat = w.hit.look.mat;
-        if (!hit) first = w.hit;
+        if (primary && !hit) {
+            writeFirst(o, w.hit);
+            depth = w.hit.t;
+            size = w.hit.pt.size;
+        }
         hit = true;
+        vec4 albedo = surfaceColor(w.hit, ray.origin + ray.dir * w.hit.t);
+        uint chromaticity = w.hit.look.mat.chromaticity;
         vec3 color = albedo.rgb;
         float coverage = 1.0;
-        if (mat.chromaticity != 0u) {
-            vec3 e = unpackRGB9E5(mat.chromaticity);
+        if (chromaticity != 0u) {
+            vec3 e = unpackRGB9E5(chromaticity);
             color = max(e, albedo.rgb * e);
         } else {
             coverage = layerCoverage(w, albedo.a, ray.dir);
         }
         accum += trans * color * coverage;
         trans *= 1.0 - coverage;
+        if (!LAYERED) break;
     }
-    return clamp(accum + trans * (hit ? sampleSkybox(rayDir) : skyBehindBodies(rayDir)), 0.0, cam.skyEast.w);
+    if (max(max(trans.r, trans.g), trans.b) > SKY_LEAST)
+        accum += trans * (hit ? sampleSkybox(rayDir) : skyBehindBodies(rayDir));
+    sum += clamp(accum, 0.0, cam.skyEast.w);
+    return true;
 }
 
-void main() {
-    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
-    if (coord.x >= cam.width || coord.y >= cam.height) return;
-
+void guidePixel(ivec2 coord) {
+    uint o = uint(coord.y * cam.width + coord.x) * uint(GUIDE_STRIDE);
+    if (LAYERED && guide[o + 3u] != WAITS) return;
     vec3 rayDir = pixelRay(vec2(coord) + 0.5);
-    bool hitSomething = false;
-    HitData first;
+    float depth = NO_HIT;
+    float size = 0.0;
     vec3 accum = vec3(0.0);
     int rays = 1;
     for (int k = 0; k < rays; ++k) {
-        bool h;
-        HitData f;
-        accum += guideColor(k == 0 ? rayDir : pixelRay(vec2(coord) + 0.5 + SS_OFFSETS[k - 1]), h, f);
-        if (k > 0) continue;
-        hitSomething = h;
-        first = f;
-        if (h && f.pt.size < gpush.ssVoxelPixels * f.t * 2.0 * cam.tanfovy / float(cam.height)) rays += SS_EXTRA;
+        if (!guideColor(k == 0 ? rayDir : pixelRay(vec2(coord) + 0.5 + SS_OFFSETS[k - 1]), k == 0, o, depth, size, accum)) {
+            guide[o + 3u] = WAITS;
+            tileWaits = 1u;
+            return;
+        }
+        if (k == 0 && size < gpush.ssVoxelPixels * depth * 2.0 * cam.tanfovy / float(cam.height) && depth < NO_HIT) rays += SS_EXTRA;
     }
     accum /= float(rays);
-    vec3 points = hitSomething ? vec3(0.0) : bodyDiscs(rayDir, pixelAngle()) + starlight(rayDir, pixelAngle());
+    bool sky = depth >= NO_HIT;
+    vec3 points = sky ? bodyDiscs(rayDir, pixelAngle()) + starlight(rayDir, pixelAngle()) : vec3(0.0);
     if (cam.fogVolumeCount > 0) {
         vec3 invD = vec3(abs(rayDir.x) > 1e-8 ? 1.0 / rayDir.x : 1e8, abs(rayDir.y) > 1e-8 ? 1.0 / rayDir.y : 1e8,
                          abs(rayDir.z) > 1e-8 ? 1.0 / rayDir.z : 1e8);
-        float dist = hitSomething ? first.t : cam.maxDist;
-        vec3 T = fogTransmittanceSteps(cam.origin, rayDir, invD, dist, pcg_hash(uint(coord.y * cam.width + coord.x)), GUIDE_FOG_STEPS);
+        vec3 T = fogTransmittanceSteps(cam.origin, rayDir, invD, sky ? cam.maxDist : depth, pcg_hash(uint(coord.y * cam.width + coord.x)), GUIDE_FOG_STEPS);
         accum = accum * T + (vec3(1.0) - T);
         points *= T;
     }
 
-    uint o = uint(coord.y * cam.width + coord.x) * uint(GUIDE_STRIDE);
-    vec3 n = hitSomething ? first.normal : points;
-    float surface = -1.0;
-    if (hitSomething) {
-        if (isMetal(first.look.mat) || float(first.look.mat.materialProps & 0xFFu) < 255.0 * MIRROR_ROUGHNESS) n *= MIRROR_NORMAL;
-        surface = float(surfaceId(first.pt.objectId, first.look.mat));
-    }
     guide[o + 0u] = accum.r;
     guide[o + 1u] = accum.g;
     guide[o + 2u] = accum.b;
-    guide[o + 3u] = hitSomething ? first.t : 1e30;
-    guide[o + 4u] = surface;
-    guide[o + 5u] = n.x;
-    guide[o + 6u] = n.y;
-    guide[o + 7u] = n.z;
-    uint effects = hitSomething ? groupEffects(first.look.at, materialRole(first.look.flags).y) >> 16u : 0u;
-    guide[o + 8u] = hitSomething ? packSurface(lightCellPower(first.pt.size), effects & 0xFFu, effects >> 8u, first.look.mat.chromaticity != 0u) : 0.0;
+    if (!sky) return;
+    guide[o + 3u] = NO_HIT;
+    guide[o + 4u] = -1.0;
+    guide[o + 5u] = points.x;
+    guide[o + 6u] = points.y;
+    guide[o + 7u] = points.z;
+    guide[o + 8u] = 0.0;
+}
+
+void main() {
+    uvec2 tile = gl_WorkGroupID.xy;
+    if (LAYERED) {
+        uint at = tile.y * gl_NumWorkGroups.x + tile.x;
+        if (at >= layered.count) return;
+        tile = uvec2(layered.tiles[at] & 0xFFFFu, layered.tiles[at] >> 16u);
+    }
+    ivec2 coord = ivec2(tile * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy);
+    bool onScreen = coord.x < cam.width && coord.y < cam.height;
+    if (LAYERED) {
+        if (onScreen) guidePixel(coord);
+        return;
+    }
+    tileWaits = 0u;
+    barrier();
+    if (onScreen) guidePixel(coord);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && tileWaits != 0u) leaveForLayers(tile);
 }

@@ -2124,6 +2124,7 @@ struct GpuContext {
 
     VkPipeline fastPipeline = VK_NULL_HANDLE;
     VkPipeline guidePipeline = VK_NULL_HANDLE;
+    VkPipeline guideLayersPipeline = VK_NULL_HANDLE;
     VkPipeline lightningPipeline = VK_NULL_HANDLE;
     VkPipeline smoothPipeline = VK_NULL_HANDLE;
     VkPipeline blendPipeline = VK_NULL_HANDLE;
@@ -2163,6 +2164,7 @@ struct GpuContext {
     VkPipeline wfInitPipe = VK_NULL_HANDLE;
     VkPipeline wfArgsPipe = VK_NULL_HANDLE;
     VkPipeline wfExtendPipe = VK_NULL_HANDLE;
+    VkPipeline wfExtendPrimaryPipe = VK_NULL_HANDLE;
     VkPipeline wfShadePipe = VK_NULL_HANDLE;
     VkPipeline wfShadowPipe = VK_NULL_HANDLE;
     VkPipeline wfFinalizePipe = VK_NULL_HANDLE;
@@ -2183,6 +2185,7 @@ struct GpuContext {
     GpuBuffer wfShadowLightBuf;
     GpuBuffer guidedCoeffBuffer;
     GpuBuffer guideBuffer;
+    GpuBuffer guideLayersBuffer;
 
     // Detail pass: sparse full-resolution samples where the low-resolution base cannot resolve
     // the lighting (see planDetail)
@@ -2712,8 +2715,9 @@ struct GpuContext {
     ///@brief Creates a compute pipeline from a SPIR-V file
     ///@param l Layout the shader was written for
     ///@param spvPath Path of the compiled shader
+    ///@param variant Value of the shader's constant 3
     ///@return The pipeline, or VK_NULL_HANDLE when the shader is missing
-    VkPipeline makeComputePipeline(const ComputeLayout& l, const char* spvPath) {
+    VkPipeline makeComputePipeline(const ComputeLayout& l, const char* spvPath, uint32_t variant = 0) {
         VkShaderModule module = createShaderModule(device, spvPath);
         if (!module) return VK_NULL_HANDLE;
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -2721,9 +2725,9 @@ struct GpuContext {
         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         ci.stage.pName = "main";
         ci.stage.module = module;
-        const uint32_t constants[3] = {brickBanksUsed, brickBankBits, brickMatBankBits};
-        const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-        const VkSpecializationInfo brickConstants{3, entries, sizeof(constants), constants};
+        const uint32_t constants[4] = {brickBanksUsed, brickBankBits, brickMatBankBits, variant};
+        const VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+        const VkSpecializationInfo brickConstants{4, entries, sizeof(constants), constants};
         if (!l.brickBindings.empty()) ci.stage.pSpecializationInfo = &brickConstants;
         ci.layout = l.layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
@@ -2736,11 +2740,12 @@ struct GpuContext {
         VkPipeline* to;
         const ComputeLayout* layout;
         const char* spvPath;
+        uint32_t variant = 0;
     };
 
     void makeComputePipelines(const std::vector<PipelineSource>& sources) {
         #pragma omp parallel for schedule(dynamic, 1)
-        for (size_t i = 0; i < sources.size(); ++i) *sources[i].to = makeComputePipeline(*sources[i].layout, sources[i].spvPath);
+        for (size_t i = 0; i < sources.size(); ++i) *sources[i].to = makeComputePipeline(*sources[i].layout, sources[i].spvPath, sources[i].variant);
     }
 
     ///@brief Bytes of a presented frame: 3 per pixel, written 4 pixels (3 words) at a time
@@ -3251,8 +3256,8 @@ struct GpuContext {
         const VkDescriptorType UBO = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         const VkDescriptorType SSBO = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         // fast frame and guide: 0-5 scene, 6 TLAS, 7 adaptive, 8 materials, 9-10 radiance volume,
-        // 11-15 brick world, 16 guide output, 20-22 lightning
-        fastLayout = makeComputeLayout(23, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+        // 11-15 brick world, 16 guide output, 20-22 lightning, 23 tiles for the guide's layered pass
+        fastLayout = makeComputeLayout(24, SSBO, {{3, UBO}, {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
                                                   {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, {10, UBO}, {15, UBO}}, sizeof(float), true, {11, 12, 18});
         smoothLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 8);
         blendLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 7 + sizeof(float) * 2);
@@ -3617,6 +3622,9 @@ struct GpuContext {
     ///@param width Guide width in pixels
     ///@param height Guide height in pixels
     void recordGuide(int width, int height) {
+        constexpr uint32_t NO_LAYERS[4] = {64, 0, 1, 0};
+        ensureBuffer(guideLayersBuffer, sizeof(NO_LAYERS) + VkDeviceSize((width + 7) / 8) * ((height + 7) / 8) * sizeof(uint32_t),
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
         ensureBuffer(guideBuffer, VkDeviceSize(width) * VkDeviceSize(height) * GUIDE_STRIDE * sizeof(float),
                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         if (lightning) {
@@ -3625,7 +3633,9 @@ struct GpuContext {
         }
         writeFastDescriptors();
         VkCommandBuffer cmd = rec();
-        const int timer = gpuTimerBegin(cmd);
+        int timer = gpuTimerBegin(cmd);
+        passBarrier(cmd);
+        vkCmdUpdateBuffer(cmd, guideLayersBuffer, 0, sizeof(NO_LAYERS), NO_LAYERS);
         passBarrier(cmd);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, guidePipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fastLayout.layout,
@@ -3633,6 +3643,11 @@ struct GpuContext {
         vkCmdPushConstants(cmd, fastLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(float), &guideSupersample);
         vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
         gpuTimerEnd(cmd, timer, "guide");
+        passBarrier(cmd);
+        timer = gpuTimerBegin(cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, guideLayersPipeline);
+        vkCmdDispatchIndirect(cmd, guideLayersBuffer, 0);
+        gpuTimerEnd(cmd, timer, "guide layers");
     }
 
     ///@brief Plans per-pixel sample counts from guideBuffer: writes adaptiveBuffer and seeds outBuffer
@@ -4140,7 +4155,7 @@ struct GpuContext {
         else ensurePackTargets(postSlot, uint32_t(width), uint32_t(height));
         ensureBloom(width, height);
 
-        ensureBuffer(guidedCoeffBuffer, VkDeviceSize(lowW) * lowH * 24 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        ensureBuffer(guidedCoeffBuffer, VkDeviceSize(lowW) * lowH * 12 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         const VkDeviceSize pixels = VkDeviceSize(width) * height;
         ensureBuffer(blendFoundBuffer, pixels * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         for (GpuBuffer& h : outputHistBuffer) {
@@ -4299,16 +4314,18 @@ void initWavefront() {
 
 ///@brief Creates the pipelines that read bricks, for the number of banks in use
 void makeBrickPipelines() {
-    for (VkPipeline p : {fastPipeline, guidePipeline, lightningPipeline, wfInitPipe, wfArgsPipe, wfExtendPipe, wfShadePipe, wfShadowPipe,
+    for (VkPipeline p : {fastPipeline, guidePipeline, guideLayersPipeline, lightningPipeline, wfInitPipe, wfArgsPipe, wfExtendPipe, wfExtendPrimaryPipe, wfShadePipe, wfShadowPipe,
                          wfFinalizePipe, ddgiUpdatePipe, farViewPipe, farViewFastPipe, groundColorPipe, fogLightPipe, vctBrickVoxPipe}) vkDestroyPipeline(device, p, nullptr);
     makeComputePipelines({
         {&fastPipeline, &fastLayout, "./bin/fast_raytrace_hw.spv"},
         {&guidePipeline, &fastLayout, "./bin/guide_gbuffer.spv"},
+        {&guideLayersPipeline, &fastLayout, "./bin/guide_gbuffer.spv", 1},
         {&lightningPipeline, &fastLayout, "./bin/lightning.spv"},
         {&vctBrickVoxPipe, &vctBrickVoxLayout, "./bin/vct_voxelize_brick.spv"},
         {&wfInitPipe, &wfLayout, "./bin/wf_init.spv"},
         {&wfArgsPipe, &wfLayout, "./bin/wf_args.spv"},
         {&wfExtendPipe, &wfLayout, "./bin/wf_extend.spv"},
+        {&wfExtendPrimaryPipe, &wfLayout, "./bin/wf_extend.spv", 1},
         {&wfShadePipe, &wfLayout, "./bin/wf_shade.spv"},
         {&wfShadowPipe, &wfLayout, "./bin/wf_shadow.spv"},
         {&wfFinalizePipe, &wfLayout, "./bin/wf_finalize.spv"},
@@ -4689,7 +4706,7 @@ void dispatchWavefront(int tileW, int tileH, int maxBounces, int samplesPerPixel
 
             int parity = 0;
             for (int it = 0; it < maxIters; ++it) {
-                wfBind(cmd, wfExtendPipe);
+                wfBind(cmd, it == 0 ? wfExtendPrimaryPipe : wfExtendPipe);
                 wfPush(cmd, parity, 0, s);
                 vkCmdDispatchIndirect(cmd, wfCounterBuf, WF_OFF_EXTEND_ARGS);
                 wfBarrierData(cmd);

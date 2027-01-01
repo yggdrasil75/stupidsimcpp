@@ -188,6 +188,11 @@ layout(std430, binding = 12) buffer ShadowQ { ShadowRay shadowQueue[]; };
 layout(std430, binding = 13) buffer CounterBuf{ Counters ctr; };
 layout(std430, binding = 14) buffer PathHitBuffer { PathHit pathsHit[]; };
 
+void endPath(uint slot, vec3 radiance) {
+    pathsHot[slot].rad.xyz = radiance;
+    pathsHot[slot].i1.w = 0;
+}
+
 layout(std430, binding = 30) readonly buffer GuideBuffer { float guide[]; };
 const int GUIDE_STRIDE = 9;
 
@@ -205,12 +210,18 @@ struct FogVolume {
 };
 layout(std430, binding = 16) readonly buffer FogVolumeBuffer { FogVolume fogVolumes[]; };
 
-layout(std430, binding = 31) buffer FogLightBuffer { vec4 fogLight[]; };
+#ifndef FOG_LIGHT_ACCESS
+#define FOG_LIGHT_ACCESS readonly
+#endif
+#ifndef DDGI_ACCESS
+#define DDGI_ACCESS readonly
+#endif
+layout(std430, binding = 31) FOG_LIGHT_ACCESS buffer FogLightBuffer { vec4 fogLight[]; };
 const int FOG_GRID_VEC4S = 4;
 const int FOG_GRID_HISTORY = 32;
 
-layout(std430, binding = 18) buffer DDGIIrradianceBuffer { vec4 ddgiIrradiance[]; };
-layout(std430, binding = 19) buffer DDGIDepthBuffer { vec2 ddgiDepth[]; };
+layout(std430, binding = 18) DDGI_ACCESS buffer DDGIIrradianceBuffer { vec4 ddgiIrradiance[]; };
+layout(std430, binding = 19) DDGI_ACCESS buffer DDGIDepthBuffer { vec2 ddgiDepth[]; };
 
 #include "far_view.glsl"
 
@@ -218,19 +229,22 @@ struct ProbeGrid {
     vec3 origin;
     vec3 spacing;
     ivec3 scroll;
+    ivec3 wrapped;
     float normalBias;
     int first;
 };
 
 ProbeGrid ddgiGrid(bool fine) {
-    if (fine) return ProbeGrid(cam.ddgiFineOrigin, cam.ddgiFineSpacing, cam.ddgiFineScroll, cam.ddgiFineNormalBias, cam.ddgiProbesX * cam.ddgiProbesY * cam.ddgiProbesZ);
-    return ProbeGrid(cam.ddgiOrigin, cam.ddgiSpacing, ivec3(cam.ddgiScrollX, cam.ddgiScrollY, cam.ddgiScrollZ), cam.ddgiNormalBias, 0);
+    ivec3 n = ivec3(cam.ddgiProbesX, cam.ddgiProbesY, cam.ddgiProbesZ);
+    ivec3 scroll = ivec3(cam.ddgiScrollX, cam.ddgiScrollY, cam.ddgiScrollZ);
+    if (fine) return ProbeGrid(cam.ddgiFineOrigin, cam.ddgiFineSpacing, cam.ddgiFineScroll, (cam.ddgiFineScroll % n + n) % n, cam.ddgiFineNormalBias, n.x * n.y * n.z);
+    return ProbeGrid(cam.ddgiOrigin, cam.ddgiSpacing, scroll, (scroll % n + n) % n, cam.ddgiNormalBias, 0);
 }
 
 int ddgiProbeIndex(ProbeGrid g, ivec3 c) {
-    ivec3 n = ivec3(cam.ddgiProbesX, cam.ddgiProbesY, cam.ddgiProbesZ);
-    ivec3 s = (((c + g.scroll) % n) + n) % n;
-    return g.first + (s.z * cam.ddgiProbesY + s.y) * cam.ddgiProbesX + s.x;
+    ivec3 n = ivec3(cam.ddgiProbesX, cam.ddgiProbesY, cam.ddgiProbesZ), s = c + g.wrapped;
+    s -= n * ivec3(greaterThanEqual(s, n));
+    return g.first + (s.z * n.y + s.y) * n.x + s.x;
 }
 
 float ddgiProbeKey(ProbeGrid g, ivec3 c) {
@@ -242,12 +256,13 @@ vec3 ddgiProbePosition(ProbeGrid g, ivec3 c) {
     return g.origin + vec3(c) * g.spacing;
 }
 
-vec3 ddgiSampleIrradiance(int probe, vec3 dir) {
+int ddgiIrradianceTexel(vec3 dir) {
     vec2 uv = octEncode(dir) * float(cam.ddgiIrrRes - 1);
     ivec2 t = ivec2(clamp(uv, vec2(0.0), vec2(float(cam.ddgiIrrRes - 1))));
-    int base = probe * cam.ddgiIrrRes * cam.ddgiIrrRes;
-    return ddgiIrradiance[base + t.y * cam.ddgiIrrRes + t.x].rgb;
+    return t.y * cam.ddgiIrrRes + t.x;
 }
+
+vec3 ddgiSampleIrradiance(int probe, int texel) { return ddgiIrradiance[probe * cam.ddgiIrrRes * cam.ddgiIrrRes + texel].rgb; }
 
 vec2 ddgiSampleDepth(int probe, vec3 dir) {
     vec2 uv = octEncode(dir) * float(cam.ddgiDepthRes - 1);
@@ -270,6 +285,7 @@ vec3 ddgiIrradianceIn(ProbeGrid g, vec3 p, vec3 n, vec3 viewDir) {
 
     vec3 sum = vec3(0.0);
     float wSum = 0.0;
+    int texel = ddgiIrradianceTexel(n);
 
     for (int i = 0; i < 8; ++i) {
         ivec3 offs = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
@@ -299,7 +315,7 @@ vec3 ddgiIrradianceIn(ProbeGrid g, vec3 p, vec3 n, vec3 viewDir) {
         }
 
         if (w < 1e-4) continue;
-        sum += ddgiSampleIrradiance(probe, n) * w;
+        sum += ddgiSampleIrradiance(probe, texel) * w;
         wSum += w;
     }
 
@@ -601,19 +617,14 @@ int fogCellAt(FogVolume fv, vec3 x) {
     return fv.grid.w + (c.z * d.y + c.y) * d.x + c.x;
 }
 
-///@brief Light a light grid cell's fog scatters along rd, per unit of scattering coefficient: the
-///       sky bodies through the cell's transmittance to them, weighted by the phase function, and
-///       the cell's sky and bounced light (taken as arriving evenly from all sides)
-///@param copy Which of the grid's two copies to read
-vec3 fogInScatter(FogVolume fv, int cell, uint copy, vec3 rd) {
-    uint b = (copy * uint(cam.fogGridCells) + uint(cell)) * uint(FOG_GRID_VEC4S);
-    vec4 sun = fogLight[b];
-    if (sun.w <= 0.0) return vec3(0.0);   // no sample yet (or the cell is inside geometry)
-    vec3 L = fogLight[b + 2u].rgb;
-    if (cam.skyLightCount > 0) L += cam.skyLightE[0].rgb * phaseHG(dot(rd, cam.skyLightDir[0].xyz), fv.maxB.w) * sun.rgb;
-    if (cam.skyLightCount > 1) L += cam.skyLightE[1].rgb * phaseHG(dot(rd, cam.skyLightDir[1].xyz), fv.maxB.w) * fogLight[b + 1u].rgb;
+vec3 fogInScatter(uint at, vec4 sun, vec3 bodies[2]) {
+    vec3 L = fogLight[at + 2u].rgb;
+    if (cam.skyLightCount > 0) L += bodies[0] * sun.rgb;
+    if (cam.skyLightCount > 1) L += bodies[1] * fogLight[at + 1u].rgb;
     return L;
 }
+
+uint fogLightAt(uint copy, int cell) { return (copy * uint(cam.fogGridCells) + uint(cell)) * uint(FOG_GRID_VEC4S); }
 
 ///@brief Marches the fog volumes along a segment through their light grids: the light they
 ///       scatter toward the segment's start, and their transmittance over it. Volumes are taken
@@ -656,24 +667,30 @@ vec3 fogMarch(vec3 ro, vec3 rd, vec3 invD, float tMax, uint seed, int maxSteps, 
         bool even = fogUniform(fv);
         uint js = pcg_hash(seed + uint(vi) * 7919u);
         float jitter = float(js >> 8) / 16777216.0;
+        vec3 bodies[2];
+        for (int l = 0; l < 2; ++l)
+            bodies[l] = l < cam.skyLightCount ? cam.skyLightE[l].rgb * phaseHG(dot(rd, cam.skyLightDir[l].xyz), fv.maxB.w) : vec3(0.0);
+        vec3 a = exp(-sigma_t * h), scattered = sigma_s * (vec3(1.0) - a) / max(sigma_t, vec3(1e-6));
         for (int k = 0; k < n; ++k) {
             vec3 x = ro + rd * (v0 + (float(k) + jitter) * h);
             js = pcg_hash(js);
             vec3 o = (vec3(float(js & 1023u), float((js >> 10) & 1023u), float((js >> 20) & 1023u)) / 1023.0 - 0.5) * cellSize;
-            int cell = fogCellAt(fv, x + o);
+            uint at = fogLightAt(copy, fogCellAt(fv, x + o));
+            vec4 sun = fogLight[at];
             // a cell that holds nothing (inside geometry, or no sample yet): the point's own cell
-            if (fogLight[(copy * uint(cam.fogGridCells) + uint(cell)) * uint(FOG_GRID_VEC4S)].w <= 0.0) cell = fogCellAt(fv, x);
-            float s = 1.0;
-            if (!even) {
-                if (gridDensity) s = fogLight[(copy * uint(cam.fogGridCells) + uint(cell)) * uint(FOG_GRID_VEC4S) + 3u].w;
-                else s = fogShape(fv, x);
+            if (sun.w <= 0.0) {
+                at = fogLightAt(copy, fogCellAt(fv, x));
+                sun = fogLight[at];
             }
-            if (s <= 0.0) continue;
-            vec3 Lin = fogInScatter(fv, cell, copy, rd);
-            vec3 st = sigma_t * s;
-            vec3 a = exp(-st * h);
+            if (!even) {
+                float s = gridDensity ? fogLight[at + 3u].w : fogShape(fv, x);
+                if (s <= 0.0) continue;
+                vec3 st = sigma_t * s;
+                a = exp(-st * h);
+                scattered = sigma_s * s * (vec3(1.0) - a) / max(st, vec3(1e-6));
+            }
             // what the step scatters toward the start, as if the fog were even across it
-            L += T * sigma_s * s * Lin * (vec3(1.0) - a) / max(st, vec3(1e-6));
+            if (sun.w > 0.0) L += T * fogInScatter(at, sun, bodies) * scattered;
             T *= a;
         }
     }
@@ -961,39 +978,31 @@ struct SurfCtx {
     vec3  pos;
     vec3  n;
     vec3  V;
-    vec3  albedo;
+    vec3  diffuse;
     vec3  F0;
     float alpha2;
-    float opacity;
-    float metallic;
-    float valid;
 };
 
+struct ReuseSource {
+    uint lightIdx;
+    float M;
+    float W;
+    SurfCtx surf;
+};
+
+vec3 diffuseOf(vec3 albedo, float opacity, float metallic) { return albedo * (opacity * (1.0 - metallic) / PI); }
+
 SurfCtx surfFromReservoir(Reservoir r) {
-    SurfCtx s;
-    s.pos = vec3(r.posX, r.posY, r.posZ);
-    s.n   = unpackNormalOct(r.nrmPacked);
     vec4 a = unpackRGBA8(r.albedoPacked);
-    s.albedo   = a.rgb;
-    s.opacity  = a.a;
-    s.metallic = float(r.metalPacked & 0xFFu) / 255.0;
-    s.F0 = mix(vec3(0.04), s.albedo, s.metallic);
-    float alpha = max(1e-5, r.roughness * r.roughness);
-    s.alpha2 = alpha * alpha;
-    s.V = s.n;
-    s.opacity = a.a;
-    s.valid = 1.0;
-    return s;
+    float metallic = float(r.metalPacked & 0xFFu) / 255.0, alpha = max(1e-5, r.roughness * r.roughness);
+    vec3 n = unpackNormalOct(r.nrmPacked);
+    return SurfCtx(vec3(r.posX, r.posY, r.posZ), n, n, diffuseOf(a.rgb, a.a, metallic), mix(vec3(0.04), a.rgb, metallic), alpha * alpha);
 }
 
-float reservoirTargetAt(SurfCtx s, uint lightIdx) {
-    if (s.valid == 0.0) return 0.0;
-    if (lightIdx >= uint(points.length())) return 0.0;
-    GPURenderData lp = points[lightIdx];
-    if (lp.chromaticity == 0u) return 0.0;
+vec3 lightRadiance(GPURenderData lp) { return unpackAlbedo(lp.color).rgb * unpackRGB9E5(lp.chromaticity); }
 
+float reservoirTargetAt(SurfCtx s, GPURenderData lp, vec3 Le, out float area) {
     vec3 lnrm, lpos;
-    float area;
     lightSampleFace(lp, s.pos, 0.5, 0.5, lpos, lnrm, area);
 
     vec3 to = lpos - s.pos;
@@ -1008,15 +1017,12 @@ float reservoirTargetAt(SurfCtx s, uint lightIdx) {
     float G = geometryTerm(ndl, cosAtLight, d2);
     if (G <= 0.0) return 0.0;
 
-    vec4 la = unpackAlbedo(lp.color);
-    vec3 Le = la.rgb * unpackRGB9E5(lp.chromaticity);
-
     float NdotV = max(1e-4, dot(s.n, s.V));
     vec3 H = normalize(s.V + L);
     float NdotH = max(0.0, dot(s.n, H));
     float VdotH = max(0.0, dot(s.V, H));
     vec3 F = s.F0 + (vec3(1.0) - s.F0) * pow(1.0 - min(1.0, VdotH), 5.0);
-    vec3 diff = s.albedo * (vec3(1.0) - F) / PI * s.opacity * (1.0 - s.metallic);
+    vec3 diff = s.diffuse * (vec3(1.0) - F);
     float D = ggxD(NdotH, s.alpha2);
     float Gs = smith(NdotV, s.alpha2) * smith(ndl, s.alpha2);
     vec3 spec = F * (D * Gs / max(1e-5, 4.0 * NdotV * ndl));
@@ -1098,8 +1104,8 @@ bool reservoirFetch(vec3 p, vec3 n, int power, vec3 planeP, vec3 planeN, float p
     uint key;
     vec3 corner;
     uint slot = reservoirSlot(p, n, power, key, corner);
+    if (reservoirs[slot].key != key) return false;
     Reservoir e = reservoirs[slot];
-    if (e.key != key) return false;
     if (e.M <= 0.0 || e.W <= 0.0 || e.targetPdf <= 0.0) return false;
     if (int((wcTick() - e.frame) / WC_TICK_STRIDE) > cam.wcMaxAge) return false;
     if (e.lightIdx >= uint(points.length())) return false;
@@ -1114,40 +1120,40 @@ bool reservoirFetch(vec3 p, vec3 n, int power, vec3 planeP, vec3 planeN, float p
     return true;
 }
 
-void reservoirCombineGRIS(out Reservoir dst,
-                          Reservoir srcR[RESTIR_MAX_SOURCES],
-                          SurfCtx srcS[RESTIR_MAX_SOURCES],
-                          int count, inout uint rng) {
-    reservoirInit(dst);
-    if (count <= 0) return;
-    float mConf[RESTIR_MAX_SOURCES];
-    float mCap = max(srcR[0].M, 1.0);
-    for (int i = 0; i < count; ++i) {
-        mConf[i] = min(srcR[i].M, mCap);
-    }
+void reservoirCombineGRIS(inout Reservoir dst, ReuseSource src[RESTIR_MAX_SOURCES], int count, inout uint rng) {
+    float own = dst.targetPdf;
+    float mCap = max(src[0].M, 1.0);
+    dst.lightIdx = 0u;
+    dst.targetPdf = 0.0;
+    dst.wSum = 0.0;
+    dst.M = 0.0;
 
     for (int j = 0; j < count; ++j) {
-        if (srcR[j].M <= 0.0) continue;
-        uint X = srcR[j].lightIdx;
+        dst.M += src[j].M;
+        uint X = src[j].lightIdx;
+        if (src[j].W <= 0.0 || X >= uint(points.length())) continue;
+        GPURenderData lp = points[X];
+        if (lp.chromaticity == 0u) continue;
+        vec3 Le = lightRadiance(lp);
 
-        float pvals[RESTIR_MAX_SOURCES];
-        float denom = 0.0;
-        for (int i = 0; i < count; ++i) {
-            pvals[i] = (srcR[i].M > 0.0) ? reservoirTargetAt(srcS[i], X) : 0.0;
-            denom += mConf[i] * pvals[i];
+        float area;
+        float here = j == 0 ? own : reservoirTargetAt(src[0].surf, lp, Le, area);
+        if (here <= 0.0) continue;
+
+        float there = here, denom = min(src[0].M, mCap) * here;
+        for (int i = 1; i < count; ++i) {
+            float p = reservoirTargetAt(src[i].surf, lp, Le, area);
+            denom += min(src[i].M, mCap) * p;
+            if (i == j) there = p;
         }
 
-        dst.M += srcR[j].M;
-        if (denom <= 0.0 || srcR[j].W <= 0.0) continue;
-
-        float mj = mConf[j] * pvals[j] / denom;
-        float w  = mj * pvals[0] * srcR[j].W;
-        if (w <= 0.0) continue;
+        float w = min(src[j].M, mCap) * there / denom * here * src[j].W;
+        if (!(w > 0.0)) continue;
 
         dst.wSum += w;
         if (nextFloat(rng) < w / dst.wSum) {
             dst.lightIdx  = X;
-            dst.targetPdf = pvals[0];
+            dst.targetPdf = here;
         }
     }
 
@@ -1157,11 +1163,7 @@ void reservoirCombineGRIS(out Reservoir dst,
 const float VA_EMA = 0.25;
 const float VA_FLOOR = 1e-6;
 
-void vaUpdateLight(uint slot, float moment) {
-    if (slot == WF_NO_SLOT || cam.wcCapacity == 0u) return;
-    float prev = max(reservoirs[slot].varLight, VA_FLOOR);
-    reservoirs[slot].varLight = mix(prev, max(moment, VA_FLOOR), VA_EMA);
-}
+void vaUpdateLight(uint slot, float prev, float moment) { reservoirs[slot].varLight = mix(prev, max(moment, VA_FLOOR), VA_EMA); }
 
 void vaUpdateBsdf(uint slot, float moment) {
     if (slot == WF_NO_SLOT || cam.wcCapacity == 0u) return;

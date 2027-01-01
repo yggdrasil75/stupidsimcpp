@@ -1,7 +1,5 @@
 #version 450
 layout(local_size_x = 16, local_size_y = 16) in;
-#define SMOOTH_USE_NORMAL_WEIGHT 1
-#define SMOOTH_NORMAL_POWER 24.0
 
 layout(push_constant) uniform Push {
     int width;
@@ -14,82 +12,65 @@ layout(push_constant) uniform Push {
     int feedbackHist;
 } pc;
 
-layout(std430, binding = 0) readonly buffer InBuf { float inData[]; };
-layout(std430, binding = 1) writeonly buffer OutBuf { float outData[]; };
-layout(std430, binding = 2) readonly buffer VarBuf { float varData[]; };
-layout(std430, binding = 3) readonly buffer GBuf { float gbuf[]; };
-layout(std430, binding = 4) readonly buffer VarIn { float varIn[]; };
-layout(std430, binding = 5) writeonly buffer VarOut { float varOut[]; };
+layout(std430, binding = 0) restrict readonly buffer InBuf { float inData[]; };
+layout(std430, binding = 1) restrict writeonly buffer OutBuf { float outData[]; };
+layout(std430, binding = 2) restrict readonly buffer VarBuf { float varData[]; };
+layout(std430, binding = 3) restrict readonly buffer GBuf { vec4 gbuf[]; };
+layout(std430, binding = 4) restrict readonly buffer VarIn { float varIn[]; };
+layout(std430, binding = 5) restrict writeonly buffer VarOut { float varOut[]; };
 layout(std430, binding = 6) buffer HistBuf { float hist[]; };
 
-const int GBUF_STRIDE = 8;
 const int HIST_STRIDE = 12;
+const float H[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
+const float LOG2_E = 1.44269504;
+const float DEPTH_SIGMA = 0.05;
+const float SMOOTH_NORMAL_POWER = 24.0;
 
 float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
-const float H[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
+vec3 colorAt(int cell) { return vec3(inData[cell * 5], inData[cell * 5 + 1], inData[cell * 5 + 2]); }
 
-vec3 demodAlbedo(int px, int py) {
-    if (pc.useAlbedo == 0) return vec3(1.0);
-    int gi = (py * pc.width + px) * GBUF_STRIDE;
-    if (gi + GBUF_STRIDE > gbuf.length()) return vec3(1.0);
-    return max(vec3(gbuf[gi], gbuf[gi + 1], gbuf[gi + 2]), vec3(0.02));
-}
+vec3 demodAlbedo(int cell, bool guided) { return guided ? max(gbuf[2 * cell].rgb, vec3(0.02)) : vec3(1.0); }
 
-vec3 gbufNormal(int px, int py) {
-    int gi = (py * pc.width + px) * GBUF_STRIDE;
-    if (pc.useAlbedo == 0 || gi + GBUF_STRIDE > gbuf.length()) return vec3(0.0);
-    return vec3(gbuf[gi + 3], gbuf[gi + 4], gbuf[gi + 5]);
-}
+vec3 gbufNormal(int cell) { return vec3(gbuf[2 * cell].w, gbuf[2 * cell + 1].xy); }
 
-float gbufRoughness(int px, int py) {
-    int gi = (py * pc.width + px) * GBUF_STRIDE;
-    if (gi + GBUF_STRIDE > gbuf.length()) return 1.0;
-    return clamp(gbuf[gi + 6], 0.0, 1.0);
-}
+int cellAt(int x, int y) { return clamp(y, 0, pc.height - 1) * pc.width + clamp(x, 0, pc.width - 1); }
 
 void main() {
     int x = int(gl_GlobalInvocationID.x);
     int y = int(gl_GlobalInvocationID.y);
     if (x >= pc.width || y >= pc.height) return;
 
-    int centerIdx = (y * pc.width + x) * 5;
+    int pIdx = y * pc.width + x;
     bool firstIter = (pc.stepSize == 1);
     float invSamples = firstIter ? 1.0 / max(1.0, float(pc.samples)) : 1.0;
+    bool hasG = 2 * pc.width * pc.height <= gbuf.length();
+    bool guided = hasG && pc.useAlbedo != 0;
 
-    vec3 cAlb = demodAlbedo(x, y);
-    vec3 invAlbC = vec3(1.0) / cAlb;
-
-    vec3 cColor = vec3(inData[centerIdx], inData[centerIdx + 1], inData[centerIdx + 2]) * invSamples * invAlbC;
-    float cDepth = inData[centerIdx + 3] * invSamples;
-    float cObj   = inData[centerIdx + 4];
-#if SMOOTH_USE_NORMAL_WEIGHT
-    vec3 cNrm = gbufNormal(x, y);
-#endif
-    float cRough = gbufRoughness(x, y);
+    vec3 cAlb = demodAlbedo(pIdx, guided);
+    vec3 cColor = colorAt(pIdx) * invSamples / cAlb;
+    float cDepth = inData[pIdx * 5 + 3] * invSamples;
+    float cObj   = inData[pIdx * 5 + 4];
+    vec3 cNrm = guided ? gbufNormal(pIdx) : vec3(0.0);
+    bool alone = cNrm == vec3(0.0);
+    float cRough = hasG ? clamp(gbuf[2 * pIdx + 1].z, 0.0, 1.0) : 1.0;
     float glossK = 1.0 - clamp(cRough / 0.30, 0.0, 1.0);
-
-    int pIdx = y * pc.width + x;
 
     float blurredVar = -1.0;
     if (pc.varMode == 1) {
-#if SMOOTH_USE_NORMAL_WEIGHT
-        vec3 preNrm = gbufNormal(x, y);
-#endif
         float vSum = 0.0;
         float vW   = 0.0;
-        for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx) {
-            int nx = clamp(x + dx, 0, pc.width - 1);
-            int ny = clamp(y + dy, 0, pc.height - 1);
-            int nPIdx = ny * pc.width + nx;
-            if (inData[nPIdx * 5 + 4] != cObj) continue;
-            float gk = H[dx + 2] * H[dy + 2]; // separable 1-2-1 -> 2D Gaussian
-#if SMOOTH_USE_NORMAL_WEIGHT
-            gk *= pow(max(0.0, dot(preNrm, gbufNormal(nx, ny))), SMOOTH_NORMAL_POWER);
-#endif
-            vSum += max(0.0, varIn[nPIdx]) * gk;
-            vW   += gk;
+        if (!alone) {
+            for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                int near = cellAt(x + dx, y + dy);
+                float nObj = inData[near * 5 + 4];
+                float nVar = max(0.0, varIn[near]);
+                float gk = H[dx + 2] * H[dy + 2] * pow(max(0.0, dot(cNrm, gbufNormal(near))), SMOOTH_NORMAL_POWER);
+                gk = nObj == cObj ? gk : 0.0;
+                vSum += nVar * gk;
+                vW   += gk;
+            }
         }
         blurredVar = (vW > 1e-6) ? vSum / vW : max(0.0, varIn[pIdx]);
     }
@@ -114,12 +95,9 @@ void main() {
         float localW = 0.0;
         for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx) {
-            int nx = clamp(x + dx, 0, pc.width - 1);
-            int ny = clamp(y + dy, 0, pc.height - 1);
-            int nIdx = (ny * pc.width + nx) * 5;
-            if (inData[nIdx + 4] == cObj && !(dx == 0 && dy == 0)) {
-                localAvg += vec3(inData[nIdx], inData[nIdx + 1], inData[nIdx + 2])
-                          * invSamples / demodAlbedo(nx, ny);
+            int near = cellAt(x + dx, y + dy);
+            if (inData[near * 5 + 4] == cObj && !(dx == 0 && dy == 0)) {
+                localAvg += colorAt(near) * invSamples / demodAlbedo(near, guided);
                 localW += 1.0;
             }
         }
@@ -137,43 +115,30 @@ void main() {
     float lumSigma = (4.0 * stdErr + 1e-3) * mix(1.0, 0.15, glossK);
     float normalPower = mix(SMOOTH_NORMAL_POWER, 128.0, glossK);
 
-    vec3 sumC = vec3(0.0);
-    float sumV = 0.0;
-    float sumW = 0.0;
+    float byDepth = LOG2_E / (2.0 * DEPTH_SIGMA * DEPTH_SIGMA), byLum = LOG2_E / lumSigma;
+    float own = H[2] * H[2];
+    vec3 sumC = cColor * own;
+    float sumV = cVar * own * own;
+    float sumW = own;
 
-    for (int j = -2; j <= 2; ++j)
-    for (int i = -2; i <= 2; ++i) {
-        int nx = clamp(x + i * pc.stepSize, 0, pc.width - 1);
-        int ny = clamp(y + j * pc.stepSize, 0, pc.height - 1);
-        int nIdx = (ny * pc.width + nx) * 5;
+    if (!alone) {
+        for (int j = -2; j <= 2; ++j)
+        for (int i = -2; i <= 2; ++i) {
+            if (i == 0 && j == 0) continue;
+            int near = cellAt(x + i * pc.stepSize, y + j * pc.stepSize);
+            vec4 a = gbuf[2 * near], b = gbuf[2 * near + 1];
+            vec3 nColor = colorAt(near) * invSamples / max(a.rgb, vec3(0.02));
+            float nDepth = inData[near * 5 + 3] * invSamples, nObj = inData[near * 5 + 4], nVar = max(0.0, varIn[near]);
 
-        vec3 invAlbN = vec3(1.0) / demodAlbedo(nx, ny);
-        vec3 nColor = vec3(inData[nIdx], inData[nIdx + 1], inData[nIdx + 2]) * invSamples * invAlbN;
-        float nDepth = inData[nIdx + 3] * invSamples;
-        float nObj   = inData[nIdx + 4];
+            float facing = dot(cNrm, vec3(a.w, b.xy));
+            float dz = cDepth > 999000.0 && nDepth > 999000.0 ? 0.0 : abs(nDepth - cDepth) / max(cDepth, 0.1);
+            float w = H[i + 2] * H[j + 2] * exp2(normalPower * log2(max(facing, 1e-9)) - dz * dz * byDepth - abs(lum(nColor) - cLum) * byLum);
+            w = nObj == cObj && facing > 0.0 ? w : 0.0;
 
-        float wKernel = H[i + 2] * H[j + 2];
-        float wObj = (nObj == cObj) ? 1.0 : 0.0;
-
-        float dz = abs(nDepth - cDepth) / max(cDepth, 0.1);
-        if (cDepth > 999000.0 && nDepth > 999000.0) dz = 0.0;
-        float wZ = exp(-(dz * dz) / (2.0 * 0.05 * 0.05));
-
-        float dl = abs(lum(nColor) - cLum);
-        float wL = exp(-dl / lumSigma);
-
-        float w = wKernel * wObj * wZ * wL;
-#if SMOOTH_USE_NORMAL_WEIGHT
-        w *= pow(max(0.0, dot(cNrm, gbufNormal(nx, ny))), normalPower);
-#endif
-        if (i == 0 && j == 0) {
-            nColor = cColor;
-            w = wKernel;
+            sumC += nColor * w;
+            sumV += (pc.varMode == 1 ? nVar : cVar) * w * w;
+            sumW += w;
         }
-
-        sumC += nColor * w;
-        sumV += ((pc.varMode == 1) ? max(0.0, varIn[ny * pc.width + nx]) : cVar) * w * w;
-        sumW += w;
     }
 
     float invW = 1.0 / max(sumW, 1e-6);

@@ -1646,6 +1646,6 @@ void writeFastDescriptors() {
         {10, vctParamBuf}, {14, brickPalette}, {19, brickFrameBuffer},
         {15, brickParamBuffer}, {16, guideBuffer},
         {17, fogBuffer ? fogBuffer.buffer : brickPalette.buffer},
-        {20, finalOutBuffer[frameSlot]}, {21, boltBuffer}, {22, flashBuffer}
+        {20, finalOutBuffer[frameSlot]}, {21, boltBuffer}, {22, flashBuffer}, {23, guideLayersBuffer}
     });
 }

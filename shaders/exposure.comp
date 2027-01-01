@@ -24,13 +24,17 @@ const float DARKEST = 1e-5;
 const float BRIGHTEST = 8.0;
 const float NOON = 0.15;
 const float ADAPTS = 0.4;
-const float TO_BRIGHT_SECONDS = 0.4;
-const float TO_DARK_SECONDS = 1.5;
+const float TO_BRIGHT_SECONDS = 0.6;
+const float TO_DARK_SECONDS = 2.2;
+const float RADIUS = 0.15;
+const float GOLDEN_ANGLE = 2.39996323;
 
 shared float sums[gl_WorkGroupSize.x];
 
 float lightAt(uint spot) {
-    ivec2 c = (ivec2(spot % SPOTS.x, spot / SPOTS.x) * 2 + 1) * ivec2(pc.width, pc.height) / (SPOTS * 2);
+    float away = RADIUS * float(pc.height) * sqrt((float(spot) + 0.5) / float(SPOTS.x * SPOTS.y));
+    float turn = float(spot) * GOLDEN_ANGLE;
+    ivec2 c = clamp(ivec2(0.5 * vec2(pc.width, pc.height) + away * vec2(cos(turn), sin(turn))), ivec2(0), ivec2(pc.width, pc.height) - 1);
     int i = (c.y * pc.width + c.x) * pc.stride;
     float light = dot(vec3(image[i], image[i + 1], image[i + 2]), vec3(0.2126, 0.7152, 0.0722));
     return log2(light > DARKEST ? min(light, BRIGHTEST) : DARKEST);

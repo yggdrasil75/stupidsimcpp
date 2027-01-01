@@ -22,16 +22,14 @@ void main() {
     uint first = gl_GlobalInvocationID.x * 4u;
     if (first >= pc.pixels) return;
 
-    uint bytes[12];
-    for (uint k = 0u; k < 4u; ++k) {
-        uint p = first + k;
-        uint s = p * pc.stride;
-        uvec3 color = uvec3(0u);
-        if (p < pc.pixels) color = uvec3(encodeColor(vec3(src[s], src[s + 1u], src[s + 2u]), pc.adaptive != 0u ? adapted : pc.exposure, pc.saturation, pc.contrast) * 255.0 + 0.5);
-        for (uint c = 0u; c < 3u; ++c) bytes[k * 3u + c] = color[c];
+    float exposure = pc.adaptive != 0u ? adapted : pc.exposure;
+    uvec4 colors = uvec4(0u);
+    for (uint k = 0u; k < 4u && first + k < pc.pixels; ++k) {
+        uint s = (first + k) * pc.stride;
+        colors[k] = packUnorm4x8(vec4(encodeColor(vec3(src[s], src[s + 1u], src[s + 2u]), exposure, pc.saturation, pc.contrast), 0.0));
     }
     uint o = gl_GlobalInvocationID.x * 3u;
-    for (uint w = 0u; w < 3u; ++w) {
-        dst[o + w] = bytes[w * 4u] | (bytes[w * 4u + 1u] << 8) | (bytes[w * 4u + 2u] << 16) | (bytes[w * 4u + 3u] << 24);
-    }
+    dst[o] = colors.x | colors.y << 24;
+    dst[o + 1u] = colors.y >> 8 | colors.z << 16;
+    dst[o + 2u] = colors.z >> 16 | colors.w << 8;
 }

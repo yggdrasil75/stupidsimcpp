@@ -6,6 +6,7 @@
 
 const int FOG_MARCH_STEPS_CAMERA = 48;   // most fog march steps per volume, camera rays
 const int FOG_MARCH_STEPS_BOUNCE = 12;   // and after a bounce
+layout(constant_id = 3) const bool PRIMARY = false;
 
 void main() {
     uint gid = gl_GlobalInvocationID.x;
@@ -23,17 +24,14 @@ void main() {
     vec3 radiance   = p.rad.xyz;
 
     uint rng = p.u0.y;
-    uint grng = p.u0.z;
     int bounce = PC_GET_BOUNCE(p.u0.w);
     int transp = PC_GET_TRANS(p.u0.w);
     int volum = PC_GET_VOLUM(p.u0.w);
     int mediumObjId = p.i1.x;
     int mediumPal = p.i1.y;
-    float carriedMisc = pathsHit[slot].misc;
 
     if (isInvalid(origin) || isInvalid(dir) || isInvalid(throughput) || remainingMaxDist <= 0.0) {
-        p.i1.w &= ~FLAG_ALIVE;
-        pathsHot[slot] = p;
+        endPath(slot, radiance);
         return;
     }
 
@@ -53,6 +51,13 @@ void main() {
             mediumObjId = int(BRICK_INFO(hitId.brick).objectId);
             mediumPal = mediumOf(around);
         }
+        if (PRIMARY) {
+            pathsHot[slot].i1.xy = ivec2(mediumObjId, mediumPal);
+            uint q = atomicAdd(ctr.nextExtendCount, 1u);
+            if (pc.parity == 0) extendB[q] = slot;
+            else extendA[q] = slot;
+            return;
+        }
         stretch = mediumTrace(origin, dir, 0.0, remainingMaxDist, mediumObjId);
         if (stretch.what != MEDIUM_ABSENT) {
             hitResult = stretch.what == MEDIUM_DARK ? 0 : 1;
@@ -66,33 +71,30 @@ void main() {
     if (hitResult == 0 && stretch.what != MEDIUM_DARK) t = remainingMaxDist;
 
     bool isPrimary = (bounce == 0 && transp == 0 && volum == 0);
-    if (isPrimary) {
-        if (hitResult == 1 || stretch.what == MEDIUM_DARK) {
+    bool reached = hitResult == 1 || stretch.what == MEDIUM_DARK;
+    if (isPrimary) pathsHot[slot].rad.w = reached ? t : LARGE;
+    if (isPrimary && cam.currentSampleOffset == 0 && pc.sampleIndex == 0) {
+        float comp = 0.1;
+        if (reached) {
             vec3 at = origin + dir * t;
             GPUMaterial mData = surfaceMaterialAt(hitId.brick, lookOf(hitId), toLocal(BRICK_INFO(hitId.brick).frame, at), pixelWidthAt(at));
             float r, m;
             unpackMaterial(mData.materialProps, r, m);
-            float comp = 0.3;
+            comp = 0.3;
             if (m > 0.0) comp += 0.2;
             if (r > 0.0 && r < 0.9) comp += 0.3;
             if (mData.chromaticity != 0u) comp += 0.2;
-            p.rad.w = t;
-            p.i1.z  = surfaceId(int(BRICK_INFO(hitId.brick).objectId), mData);
-            p.thp.w = clamp(comp, 0.2, 1.0);
-        } else {
-            p.rad.w = LARGE;
-            p.i1.z  = -1;
-            p.thp.w = 0.1;
+            comp = min(comp, 1.0);
+            pathsHot[slot].i1.z = surfaceId(int(BRICK_INFO(hitId.brick).objectId), mData);
         }
+        pathsHot[slot].thp.w = comp;
     }
 
     if (stretch.what != MEDIUM_ABSENT) {
         radiance += throughput * mediumLight(origin, dir, stretch, mediumPal, rng);
         throughput *= stretch.what == MEDIUM_DARK ? vec3(0.0) : exp(-stretch.absorb - stretch.scatter);
         if (stretch.what != MEDIUM_DARK && max(max(throughput.x, throughput.y), throughput.z) < 0.01) {
-            p.rad.xyz = radiance;
-            p.i1.w &= ~FLAG_ALIVE;
-            pathsHot[slot] = p;
+            endPath(slot, radiance);
             return;
         }
     }
@@ -111,20 +113,10 @@ void main() {
         throughput *= fogT;
         nextFloat(rng);
         if (max(max(throughput.x, throughput.y), throughput.z) < 0.01) {
-            p.rad.xyz = radiance;
-            p.i1.w &= ~FLAG_ALIVE;
-            pathsHot[slot] = p;
+            endPath(slot, radiance);
             return;
         }
     }
-
-    // Persist mutated state common to all exits.
-    p.o_tmax  = vec4(origin, remainingMaxDist);
-    p.dir_rough.xyz = dir;
-    p.thp.xyz = throughput;
-    p.rad.xyz = radiance;
-    p.u0.y = rng;
-    p.u0.z = grng;
 
     if (hitResult == 0) {
         if (isPrimary) {
@@ -158,22 +150,18 @@ void main() {
         }
         if (bounce == 0 || cam.globalIllumination == 1) radiance += throughput * skyCol;
         else radiance += throughput * cam.skylight;
-        p.rad.xyz = radiance;
-        p.i1.w &= ~FLAG_ALIVE;
-        pathsHot[slot] = p;
+        endPath(slot, radiance);
         return;
     }
 
-    p.u0.w = PC_PACK(bounce, transp, volum);
-    p.i1.x = mediumObjId;
-    p.i1.y = mediumPal;
-    p.i1.w = SET_HIT_CELL(p.i1.w | FLAG_HITFOUND | (stretch.what == MEDIUM_LEFT ? FLAG_LEAVING : 0), hitId.cell);
-    pathsHot[slot] = p;
+    pathsHot[slot].thp.xyz = throughput;
+    pathsHot[slot].rad.xyz = radiance;
+    pathsHot[slot].u0.y = rng;
+    pathsHot[slot].i1.xy = ivec2(mediumObjId, mediumPal);
+    pathsHot[slot].i1.w = SET_HIT_CELL(p.i1.w | FLAG_HITFOUND | (stretch.what == MEDIUM_LEFT ? FLAG_LEAVING : 0), hitId.cell);
 
     pathsHit[slot].t        = t;
     pathsHit[slot].hitIndex = hitId.brick;
-    pathsHit[slot].misc     = carriedMisc;
-    pathsHit[slot].pad      = 0.0;
 
     uint sq = atomicAdd(ctr.shadeCount, 1u);
     shadeQueue[sq] = slot;
