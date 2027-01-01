@@ -130,7 +130,7 @@ void main() {
         if (isPrimary) {
             uint gi = p.u0.x * uint(GBUF_STRIDE);
             if (gi + uint(GBUF_STRIDE) <= uint(gbuf.length())) {
-                if (!guidedPaths()) {   // guided paths keep the guide's colour from wf_init
+                if (!guidedPaths()) {   // guided paths keep the guide's color from wf_init
                     gbuf[gi + 0u] = 1.0;
                     gbuf[gi + 1u] = 1.0;
                     gbuf[gi + 2u] = 1.0;
@@ -143,9 +143,10 @@ void main() {
             }
         }
         vec3 skyCol = bounce == 0 && transp == 0 && guidedPaths() ? skyBehindBodies(dir) : sampleSkybox(dir);
+        float skyLum = dot(skyCol, vec3(0.2126, 0.7152, 0.0722));
+        float mostLum = bounce > 0 ? SKY_BOUNCE_LUM_CAP : cam.skyEast.w;
+        if (skyLum > mostLum) skyCol *= mostLum / skyLum;
         if (bounce > 0) {
-            float skyLum = dot(skyCol, vec3(0.2126, 0.7152, 0.0722));
-            if (skyLum > SKY_BOUNCE_LUM_CAP) skyCol *= SKY_BOUNCE_LUM_CAP / skyLum;
             // the surface behind also sampled the sky: balance against that (lit bodies' discs are
             // not part of the sampled sky, so they keep their full weight)
             float pdfBsdf = pathsHit[slot].pad;

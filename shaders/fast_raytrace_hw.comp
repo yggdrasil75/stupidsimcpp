@@ -134,9 +134,9 @@ void main() {
         }
     }
 
-    vec3 finalRGB = accum + trans * (sampleSkybox(rayDir) + starlight(rayDir, pixelAngle()));
+    vec3 finalRGB = accum + trans * (skyBehindBodies(rayDir) + starlight(rayDir, pixelAngle()));
     
-    finalRGB = clamp(finalRGB, 0.0, cam.skyEast.w);
+    finalRGB = clamp(finalRGB, 0.0, cam.skyEast.w) + trans * bodyDiscs(rayDir, pixelAngle());
 
     uint idx = (coord.y * cam.width + coord.x) * 5;
     pixels[idx] = finalRGB.r;

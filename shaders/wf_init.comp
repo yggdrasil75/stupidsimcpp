@@ -50,9 +50,9 @@ void main() {
     float jy = float(jitterHash >> 16) / 65536.0;
     // Base paths go through the centre of one full-resolution pixel of their footprint (a
     // different one each frame), so their first hit is the guide's at that pixel and the guide's
-    // colour there is exactly the albedo to divide by. A sample landing anywhere in the footprint
-    // was divided by the colour of the footprint's centre pixel: on foliage, grass and edges those
-    // are different surfaces, which turned into dark specks and coloured patches after filtering
+    // color there is exactly the albedo to divide by. A sample landing anywhere in the footprint
+    // was divided by the color of the footprint's centre pixel: on foliage, grass and edges those
+    // are different surfaces, which turned into dark specks and colored patches after filtering
     int guidePixel = -1;
     if (guidedPaths()) {
         vec2 scale = vec2(float(cam.guideWidth) / float(cam.width), float(cam.guideHeight) / float(cam.height));
@@ -70,7 +70,7 @@ void main() {
     vec3 rayDir = normalize(cam.dir + cam.right * px + cam.up * py);
 
     // Paths carry all three channels until a refraction picks one wavelength (wf_shade), so
-    // only dispersive paths pay the colour noise of hero sampling
+    // only dispersive paths pay the color noise of hero sampling
     const int hero = 0;
 
     PathHot p;
@@ -93,7 +93,7 @@ void main() {
     pathsHit[gid].pad2 = 0.0;
 
     if (guidePixel >= 0 && globalS == 0) {
-        // the albedo this frame's samples carry: the guide's colour at the pixel they aim at
+        // the albedo this frame's samples carry: the guide's color at the pixel they aim at
         uint gi = pixelIndex * uint(GBUF_STRIDE);
         uint go = uint(guidePixel) * uint(GUIDE_STRIDE);
         if (gi + uint(GBUF_STRIDE) <= uint(gbuf.length()) && go + 2u < uint(guide.length())) {

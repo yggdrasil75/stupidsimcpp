@@ -1681,6 +1681,14 @@ static PFN_vkDestroyAccelerationStructureKHR pfn_vkDestroyAccelerationStructureK
 static PFN_vkGetAccelerationStructureDeviceAddressKHR pfn_vkGetAccelerationStructureDeviceAddressKHR = nullptr;
 static constexpr uint32_t VCT_RES = 128;
 static constexpr uint32_t FAR_VIEW_RES = 32;
+static constexpr uint32_t GROUND_SIZE = 64;
+static constexpr int GROUND_LEVELS = 7;
+static constexpr double GROUND_CELL = 160.0;
+static constexpr uint32_t GROUND_RAYS = 256;
+static constexpr uint32_t GROUND_CELLS = (4 * GROUND_SIZE * GROUND_SIZE - 1) / 3;
+static constexpr uint32_t EXPOSURE_SPOTS = 64 * 32;
+static constexpr int SKY_GRID_W = 256;
+static constexpr int SKY_GRID_H = 128;
 static constexpr int FAR_VIEW_FIRST = 16;
 static constexpr uint32_t GUIDE_STRIDE = 9;
 static constexpr uint32_t WF_PATH_STRIDE = 6 * 4 * sizeof(float);
@@ -2102,6 +2110,8 @@ struct GpuContext {
     ComputeLayout detailAccumLayout;
     ComputeLayout outputTemporalLayout;
     ComputeLayout surfaceLightLayout;
+    ComputeLayout bloomLayout;
+    ComputeLayout exposureLayout;
     ComputeLayout wcResolveLayout;
     VkPipeline wcResolvePipeline = VK_NULL_HANDLE;
     ComputeLayout brickDetailLayout;
@@ -2141,6 +2151,8 @@ struct GpuContext {
     VkPipeline detailAccumPipeline = VK_NULL_HANDLE;
     VkPipeline outputTemporalPipeline = VK_NULL_HANDLE;
     VkPipeline surfaceLightPipeline = VK_NULL_HANDLE;
+    VkPipeline bloomPipeline = VK_NULL_HANDLE;
+    VkPipeline exposurePipeline = VK_NULL_HANDLE;
     ///@property Whether any steady object spreads light under its surface
     bool surfaceEffects = false;
     ///@property Where light flickers enough to see
@@ -2244,9 +2256,26 @@ struct GpuContext {
     GpuBuffer flashBuffer;
     bool lightning = false;
     uint64_t uploadedSkyId = 0;
-    uint64_t uploadedAirId = 0;
+    ComputeLayout skyMapLayout;
+    VkPipeline skyMapPipeline = VK_NULL_HANDLE;
+    GpuBuffer airTableBuffer;
+    uint64_t uploadedTables = 0;
+    GpuBuffer airImportanceBuffer;
+    bool airFresh = true;
+    bool hasAir = false;
+    uint32_t airFrame = 0;
+    uint32_t airPart = 0;
     float exposure = 0.0f;
+    float mostExposure = 0.0f;
+    float saturation = 1.3f;
+    float contrast = 1.35f;
+    bool exposureFresh = true;
+    float frameSeconds = 1.0f / 60.0f;
+    GpuBuffer exposureBuffer;
+    float bloom = 0.02f;
+    GpuBuffer bloomBuffer;
     float brightest() const { return exposure > 0.0f ? 8.0f : 1.0f; }
+    bool adaptsExposure() const { return exposure > 0.0f && mostExposure > exposure; }
     GpuBuffer lightClusterBuffer;
     GpuBuffer lightGridBuffer;
     GpuBuffer lightClusterOfBuffer;
@@ -2265,6 +2294,9 @@ struct GpuContext {
     GpuBuffer ddgiDepthBuffer;
     GpuBuffer farViewBuffer;
     int farViewFrames = 0;
+    VkPipeline groundColorPipe = VK_NULL_HANDLE;
+    bool groundFresh = true;
+    uint32_t groundNext = 0;
     VkPipeline farViewFrom = VK_NULL_HANDLE;
     GpuBuffer gbufferBuffer;
     GpuBuffer reservoirBuffer;
@@ -2767,7 +2799,7 @@ struct GpuContext {
         ++displayGeneration;
     }
 
-    ///@brief Records the frame's present into displayImage: linear float colour (stride floats per
+    ///@brief Records the frame's present into displayImage: linear float color (stride floats per
     ///       pixel) to 8-bit sRGB. The window draws it later on the same queue; the barriers order
     ///       this write after the window's last read and before its next one
     void recordPresentDisplay(VkCommandBuffer cmd, VkBuffer src, uint32_t stride, uint32_t width, uint32_t height) {
@@ -2784,10 +2816,16 @@ struct GpuContext {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                              0, nullptr, 0, nullptr, 1, &b);
         VkDescriptorImageInfo img{VK_NULL_HANDLE, displayView, VK_IMAGE_LAYOUT_GENERAL};
-        writeSet(displayLayout, frameSet(displayLayout), {{0, src}, {1, img}});
+        writeSet(displayLayout, frameSet(displayLayout), {{0, src}, {1, img}, {2, exposureBuffer}});
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, displayPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, displayLayout.layout, 0, 1, &frameSet(displayLayout), 0, nullptr);
-        const struct { uint32_t width, height, stride; float exposure; } pc = {width, height, stride, exposure};
+        const struct { 
+            uint32_t width, height, stride; 
+            float exposure; 
+            uint32_t adaptive; 
+            float saturation; 
+            float contrast; 
+        } pc = {width, height, stride, exposure, adaptsExposure(), saturation, contrast};
         vkCmdPushConstants(cmd, displayLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
         b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2816,17 +2854,23 @@ struct GpuContext {
         packHeight[slot] = height;
     }
 
-    ///@brief Records the packed present: linear float colour to 8-bit sRGB in presentDevice[slot]
+    ///@brief Records the packed present: linear float color to 8-bit sRGB in presentDevice[slot]
     ///       (in device memory: fast), then the packing passes into packedDevice[slot], with the
     ///       stream's length in packTotal[slot]. readPackedFrame brings it to the host
     void recordPresentPacked(VkCommandBuffer cmd, VkBuffer src, uint32_t stride, uint32_t slot) {
         const uint32_t width = packWidth[slot], height = packHeight[slot];
         const uint32_t pixels = width * height;
-        writeSet(presentLayout, frameSet(presentLayout), {{0, src}, {1, presentDevice[slot]}});
+        writeSet(presentLayout, frameSet(presentLayout), {{0, src}, {1, presentDevice[slot]}, {2, exposureBuffer}});
         passBarrier(cmd);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentLayout.layout, 0, 1, &frameSet(presentLayout), 0, nullptr);
-        const struct { uint32_t pixels, stride; float exposure; } ppc = {pixels, stride, exposure};
+        const struct { 
+            uint32_t pixels, stride; 
+            float exposure; 
+            uint32_t adaptive; 
+            float saturation; 
+            float contrast; 
+        } ppc = {pixels, stride, exposure, adaptsExposure(), saturation, contrast};
         vkCmdPushConstants(cmd, presentLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), &ppc);
         vkCmdDispatch(cmd, ((pixels + 3u) / 4u + 63u) / 64u, 1, 1);
 
@@ -2913,7 +2957,7 @@ struct GpuContext {
         }
         const GpuBuffer& packed = copyQueue ? packedHost[slot] : packedDevice[slot];
         if (!copyQueue) invalidateBuffer(packedDevice[slot]);
-        rgb.resize(size_t(packWidth[slot]) * packHeight[slot] * 3);
+        rgb = frame::spareData(size_t(packWidth[slot]) * packHeight[slot] * 3);
         return unpackPresentTiles(static_cast<const uint32_t*>(packed.mapped), words,
                                   packWidth[slot], packHeight[slot], rgb.data());
     }
@@ -2922,17 +2966,23 @@ struct GpuContext {
         ensureBuffer(dst, presentBytes(pixels), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, GpuMemory::HostCached);
     }
 
-    ///@brief Records the present pass: linear float colour (rgb first, stride floats per pixel)
+    ///@brief Records the present pass: linear float color (rgb first, stride floats per pixel)
     ///       to 8-bit sRGB RGB bytes in dst, then makes dst visible to the host. dst must already
     ///       be sized with ensurePresentTarget
     void recordPresent(VkCommandBuffer cmd, VkBuffer src, uint32_t stride, uint32_t pixels, GpuBuffer& dst) {
         // Written straight into host memory. A device-local copy plus vkCmdCopyBuffer measured
         // slower on RADV (9.7 vs 7.0 ms at 4K): on this queue the copy is another shader pass
-        writeSet(presentLayout, frameSet(presentLayout), {{0, src}, {1, dst}});
+        writeSet(presentLayout, frameSet(presentLayout), {{0, src}, {1, dst}, {2, exposureBuffer}});
         passBarrier(cmd);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, presentLayout.layout, 0, 1, &frameSet(presentLayout), 0, nullptr);
-        const struct { uint32_t pixels, stride; float exposure; } pc = {pixels, stride, exposure};
+        const struct { 
+            uint32_t pixels, stride; 
+            float exposure; 
+            uint32_t adaptive; 
+            float saturation; 
+            float contrast; 
+        } pc = {pixels, stride, exposure, adaptsExposure(), saturation, contrast};
         vkCmdPushConstants(cmd, presentLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, ((pixels + 3u) / 4u + 63u) / 64u, 1, 1);
 
@@ -3195,7 +3245,8 @@ struct GpuContext {
                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         executeSingleTimeCommands([&](VkCommandBuffer cmd) { vkCmdFillBuffer(cmd, placeholderBuffer, 0, 256, 0u); });
 
-        ensureZeroedBuffer(farViewBuffer, FAR_VIEW_RES * FAR_VIEW_RES * 4 * sizeof(float));
+        ensureZeroedBuffer(exposureBuffer, (1 + EXPOSURE_SPOTS) * sizeof(float));
+        ensureZeroedBuffer(farViewBuffer, (FAR_VIEW_RES * FAR_VIEW_RES + GROUND_CELLS) * 4 * sizeof(float));
 
         const VkDescriptorType UBO = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         const VkDescriptorType SSBO = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -3207,11 +3258,14 @@ struct GpuContext {
         blendLayout = makeComputeLayout(7, SSBO, {}, sizeof(int) * 7 + sizeof(float) * 2);
         outputTemporalLayout = makeComputeLayout(9, SSBO, {}, sizeof(float) * 32);
         surfaceLightLayout = makeComputeLayout(9, SSBO, {}, sizeof(float) * 28);
+        bloomLayout = makeComputeLayout(2, SSBO, {}, sizeof(BloomPush));
+        skyMapLayout = makeComputeLayout(4, SSBO, {}, sizeof(SkyMapPush));
+        exposureLayout = makeComputeLayout(2, SSBO, {}, sizeof(ExposurePush));
         wcResolveLayout = makeComputeLayout(3, SSBO, {}, 0);
         brickDetailLayout = makeComputeLayout(0, SSBO, {}, sizeof(BrickDetailPush));
-        presentLayout = makeComputeLayout(2, SSBO, {}, sizeof(uint32_t) * 3);
+        presentLayout = makeComputeLayout(3, SSBO, {}, sizeof(uint32_t) * 6);
         packLayout = makeComputeLayout(3, SSBO, {}, sizeof(uint32_t) * 2);
-        displayLayout = makeComputeLayout(2, SSBO, {{1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}, sizeof(uint32_t) * 4);
+        displayLayout = makeComputeLayout(3, SSBO, {{1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}, sizeof(uint32_t) * 7);
         // guided-filter coefficients: guide (full), PT (low), coeff out
         guidedCoeffLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 5);
         samplePlanLayout = makeComputeLayout(4, SSBO, {}, sizeof(int) * 8);
@@ -3235,6 +3289,9 @@ struct GpuContext {
             {&detailAccumPipeline, &detailAccumLayout, "./bin/detail_accum.spv"},
             {&outputTemporalPipeline, &outputTemporalLayout, "./bin/output_temporal.spv"},
             {&surfaceLightPipeline, &surfaceLightLayout, "./bin/surface_light.spv"},
+            {&bloomPipeline, &bloomLayout, "./bin/bloom.spv"},
+            {&exposurePipeline, &exposureLayout, "./bin/exposure.spv"},
+            {&skyMapPipeline, &skyMapLayout, "./bin/sky_map.spv"},
             {&wcResolvePipeline, &wcResolveLayout, "./bin/wc_resolve.spv"},
             {&brickNormalsPipe, &brickDetailLayout, "./bin/brick_normals.spv"},
             {&brickColorsPipe, &brickDetailLayout, "./bin/brick_colors.spv"},
@@ -3402,6 +3459,7 @@ struct GpuContext {
         const uint32_t pixels = uint32_t(width) * uint32_t(height);
         if (displayDirect) ensureDisplayImage(uint32_t(width), uint32_t(height));
         else ensurePresentTarget(frameStaging[slot], pixels);
+        ensureBloom(width, height);
         writeFastDescriptors();
         vctPreparePending(slot);
 
@@ -3418,6 +3476,8 @@ struct GpuContext {
                                 0, 1, &frameSet(fastLayout), 0, nullptr);
         vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
         gpuTimerEnd(cmd, fastTimer, "fast frame");
+        recordExposure(cmd, outBuffer, 5, width, height);
+        recordBloom(cmd, outBuffer, 5, width, height);
 
         const int presentTimer = gpuTimerBegin(cmd);
         if (displayDirect) recordPresentDisplay(cmd, outBuffer, 5, uint32_t(width), uint32_t(height));
@@ -3471,18 +3531,72 @@ struct GpuContext {
     void updateSkyboxBuffer(const std::vector<Eigen::Vector4f>& skyData, uint64_t id) {
         if (id == uploadedSkyId && skyboxBuffer) return;
         uploadedSkyId = id;
-        uploadedAirId = 0;
+        airFresh = true;
         const VkDeviceSize bytes = skyData.size() * sizeof(Eigen::Vector4f);
         uploadDeviceLocal(skyboxBuffer, skyData.data(), bytes, bytes + Atmosphere::WIDTH * Atmosphere::HEIGHT * sizeof(Eigen::Vector4f),
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
     }
 
-    ///@brief Puts the air's map after the sky texture
-    void updateAirMap(const std::vector<Eigen::Vector4f>& map, size_t skyPixels, uint64_t id) {
-        if (id == uploadedAirId) return;
-        uploadedAirId = id;
-        const VkDeviceSize at = skyPixels * sizeof(Eigen::Vector4f), bytes = map.size() * sizeof(Eigen::Vector4f);
-        uploadDeviceLocal(skyboxBuffer, map.data(), bytes, at + bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, at);
+    struct SkyMapPush {
+        int stage;
+        int skyWidth;
+        int skyHeight;
+        int stride;
+        int offset[2];
+        int bodies;
+        int level;
+        float anchor[2];
+        float pad[2];
+        float toBody[MAX_SKY_LIGHTS][4];
+        float light[MAX_SKY_LIGHTS][4];
+        float rotation[4];
+    };
+
+    void setAir(bool on) {
+        if (std::exchange(hasAir, on) != on) wfDescStale = true;
+    }
+
+    void recordSkyMap(SkyMapPush push, const Atmosphere& air, bool moving) {
+        enum Stage { BLUR, MAP, ROWS, TOTAL };
+        constexpr int PARTS = 4;
+        constexpr uint32_t REST = 4;
+        constexpr uint32_t ORDER[PARTS * PARTS] = {0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12};
+        constexpr VkDeviceSize IMPORTANCE = (4 + (SKY_GRID_H + 1) + SKY_GRID_H * (SKY_GRID_W + 1)) * sizeof(float);
+        if (std::exchange(uploadedTables, air.tablesId) != air.tablesId) {
+            uploadVector(airTableBuffer, air.tables);
+            airFresh = true;
+        }
+        wfDescStale |= ensureZeroedBuffer(airImportanceBuffer, IMPORTANCE);
+        const bool all = airFresh || airFrame++ % REST == 0;
+        if (!all && !moving) return;
+        writeSet(skyMapLayout, frameSet(skyMapLayout), {{0, skyboxBuffer}, {1, airTableBuffer}, {2, farViewBuffer}, {3, airImportanceBuffer}});
+        const bool whole = std::exchange(airFresh, false);
+        const uint32_t part = ORDER[airPart++ % (PARTS * PARTS)];
+        push.stride = whole ? 1 : PARTS;
+        push.offset[0] = whole ? 0 : int(part % PARTS);
+        push.offset[1] = whole ? 0 : int(part / PARTS);
+        VkCommandBuffer cmd = rec();
+        const int timer = gpuTimerBegin(cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, skyMapPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, skyMapLayout.layout, 0, 1, &frameSet(skyMapLayout), 0, nullptr);
+        for (int level = 1; all && level < GROUND_LEVELS; ++level) {
+            push.level = level;
+            recordSkyStage(cmd, push, BLUR, ((GROUND_SIZE >> level) + 7) / 8, ((GROUND_SIZE >> level) + 7) / 8);
+        }
+        recordSkyStage(cmd, push, MAP, Atmosphere::WIDTH / push.stride / 8, Atmosphere::HEIGHT / push.stride / 8);
+        if (all) {
+            recordSkyStage(cmd, push, ROWS, SKY_GRID_H / 8, 1);
+            recordSkyStage(cmd, push, TOTAL, 1, 1);
+        }
+        passBarrier(cmd);
+        gpuTimerEnd(cmd, timer, "sky map");
+    }
+
+    void recordSkyStage(VkCommandBuffer cmd, SkyMapPush& push, int stage, uint32_t groupsX, uint32_t groupsY) {
+        push.stage = stage;
+        passBarrier(cmd);
+        vkCmdPushConstants(cmd, skyMapLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdDispatch(cmd, groupsX, groupsY, 1);
     }
 
     ///@brief Uploads the sky's sampling distribution (buildSkyImportance); unchanged ones are skipped
@@ -3737,6 +3851,7 @@ struct GpuContext {
             gpuTimerEnd(cmd, timer, "denoise filter");
 
             if (finalPass && !intermediate) {
+                recordExposure(cmd, finalTarget, 3, width, height);
                 if (displayDirect) recordPresentDisplay(cmd, finalTarget, 3, uint32_t(width), uint32_t(height));
                 else recordPresentPacked(cmd, finalTarget, 3, postSlot);
                 if (deferFinalWait) submitFrame();
@@ -3794,7 +3909,7 @@ struct GpuContext {
 
     ///@brief Temporal half of SVGF: reprojection and moment accumulation.
     ///
-    /// Leaves filtered colour in outBuffer and variance in svgfVarBuffer[0],
+    /// Leaves filtered color in outBuffer and variance in svgfVarBuffer[0],
     /// then hands off to dispatchSmoothPasses for the a-trous iterations.
     ///@return false if the SVGF pipelines are unavailable and nothing was done.
     bool submitSVGF(int width, int height, int samples, const GPUCameraData& camData, bool presented = true) {
@@ -3838,7 +3953,7 @@ struct GpuContext {
         runSVGFPass(svgfReprojectPipe, svgfReprojectLayout.layout, frameSet(svgfReprojectLayout),
                     &rp, sizeof(rp), width, height);
 
-        // Moments moves colour back into outBuffer so the a-trous chain starts
+        // Moments moves color back into outBuffer so the a-trous chain starts
         // where dispatchSmoothPasses always starts.
         writeSet(svgfMomentsLayout, frameSet(svgfMomentsLayout), {
             {0, smoothScratchBuffer}, {1, outBuffer}, {2, histOut}, {3, gbuf}, {4, svgfVarBuffer[1]}, {5, svgfVarBuffer[0]}});
@@ -3908,6 +4023,101 @@ struct GpuContext {
             && above < std::max(ahead, 0.0f) * cam.tanfovy + radius * std::hypot(1.0f, cam.tanfovy);
     }
 
+    struct ExposurePush {
+        int width;
+        int height;
+        int stride;
+        int fresh;
+        int stage;
+        float least;
+        float most;
+        float seconds;
+    };
+
+    void recordExposure(VkCommandBuffer cmd, VkBuffer image, int stride, int width, int height) {
+        if (!adaptsExposure()) return;
+        ExposurePush push{width, height, stride, std::exchange(exposureFresh, false), 0, exposure, mostExposure, frameSeconds};
+        const int timer = gpuTimerBegin(cmd);
+        writeSet(exposureLayout, frameSet(exposureLayout), {{0, image}, {1, exposureBuffer}});
+        passBarrier(cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, exposurePipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, exposureLayout.layout, 0, 1, &frameSet(exposureLayout), 0, nullptr);
+        vkCmdPushConstants(cmd, exposureLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdDispatch(cmd, EXPOSURE_SPOTS / 64, 1, 1);
+        passBarrier(cmd);
+        push.stage = 1;
+        vkCmdPushConstants(cmd, exposureLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdDispatch(cmd, 1, 1, 1);
+        gpuTimerEnd(cmd, timer, "exposure");
+    }
+
+    struct BloomPush {
+        int stage;
+        int width;
+        int height;
+        int fromWidth;
+        int fromHeight;
+        int from;
+        int to;
+        int stride;
+        float amount;
+    };
+
+    struct BloomLevel {
+        int width;
+        int height;
+        int at;
+    };
+
+    static std::vector<BloomLevel> bloomLevels(int width, int height) {
+        constexpr int SMALLEST = 8;
+        std::vector<BloomLevel> levels;
+        int at = 0;
+        for (int smaller = 4; std::min(width, height) > SMALLEST; smaller = 2) {
+            width = (width + smaller - 1) / smaller;
+            height = (height + smaller - 1) / smaller;
+            levels.push_back({width, height, at});
+            at += width * height;
+        }
+        return levels;
+    }
+
+    bool blooms() const { return exposure > 0.0f && bloom > 0.0f; }
+
+    ///@brief Makes room for recordBloom. Call before recording commands
+    void ensureBloom(int width, int height) {
+        const std::vector<BloomLevel> levels = bloomLevels(width, height);
+        if (!blooms() || levels.empty()) return;
+        const VkDeviceSize pixels = VkDeviceSize(levels.back().at) + levels.back().width * levels.back().height;
+        ensureBuffer(bloomBuffer, pixels * 4 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    }
+
+    void recordBloomPass(VkCommandBuffer cmd, const BloomPush& push) {
+        passBarrier(cmd);
+        vkCmdPushConstants(cmd, bloomLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdDispatch(cmd, (push.width + 7) / 8, (push.height + 7) / 8, 1);
+    }
+
+    ///@brief Spreads a little of the finished picture's light around where it is
+    ///@param stride Floats per pixel, color first
+    void recordBloom(VkCommandBuffer cmd, VkBuffer image, int stride, int width, int height) {
+        enum Stage { FIRST, SMALLER, LARGER, ADD };
+        const std::vector<BloomLevel> levels = bloomLevels(width, height);
+        if (!blooms() || levels.empty()) return;
+        const int timer = gpuTimerBegin(cmd);
+        writeSet(bloomLayout, frameSet(bloomLayout), {{0, image}, {1, bloomBuffer}});
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bloomPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bloomLayout.layout, 0, 1, &frameSet(bloomLayout), 0, nullptr);
+        recordBloomPass(cmd, {FIRST, levels[0].width, levels[0].height, width, height, 0, 0, stride, bloom});
+        for (size_t i = 1; i < levels.size(); ++i)
+            recordBloomPass(cmd, {SMALLER, levels[i].width, levels[i].height, levels[i - 1].width, levels[i - 1].height, levels[i - 1].at, levels[i].at, stride, bloom});
+        for (size_t i = levels.size() - 1; i > 0; --i)
+            recordBloomPass(cmd, {LARGER, levels[i - 1].width, levels[i - 1].height, levels[i].width, levels[i].height, levels[i].at, levels[i - 1].at, stride, bloom});
+        recordBloomPass(cmd, {ADD, width, height, levels[0].width, levels[0].height, 0, int(levels.size()), stride, bloom});
+        passBarrier(cmd);
+        gpuTimerEnd(cmd, timer, "bloom");
+    }
+
     void recordLightning(VkCommandBuffer cmd, int width, int height) {
         const int timer = gpuTimerBegin(cmd);
         for (int stage = 0; stage < 2; ++stage) {
@@ -3928,6 +4138,7 @@ struct GpuContext {
         ensureFinalOutSlot(postSlot, finalSize);
         if (displayDirect) ensureDisplayImage(uint32_t(width), uint32_t(height));
         else ensurePackTargets(postSlot, uint32_t(width), uint32_t(height));
+        ensureBloom(width, height);
 
         ensureBuffer(guidedCoeffBuffer, VkDeviceSize(lowW) * lowH * 24 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         const VkDeviceSize pixels = VkDeviceSize(width) * height;
@@ -3949,7 +4160,7 @@ struct GpuContext {
             {5, wcCache}, {6, wcTouchedBuffer}, {7, wcParamsBuffer[postSlot]}, {8, farViewBuffer}});
         writeSet(wcResolveLayout, frameSet(wcResolveLayout), {{0, wcCache}, {1, wcTouchedBuffer}, {2, wcParamsBuffer[postSlot]}});
 
-        // the path tracer's albedo per low-resolution pixel: the guide's colour at the pixel its paths aimed at
+        // the path tracer's albedo per low-resolution pixel: the guide's color at the pixel its paths aimed at
         VkBuffer pathAlbedo = gbufferBuffer ? gbufferBuffer.buffer : adaptiveBuffer.buffer;
         writeSet(guidedCoeffLayout, frameSet(guidedCoeffLayout), {{0, guideBuffer}, {1, lowResOutBuffer}, {2, guidedCoeffBuffer}, {3, pathAlbedo}});
         writeSet(blendLayout, frameSet(blendLayout), {
@@ -4043,10 +4254,12 @@ struct GpuContext {
             vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &toResolve, 0, nullptr, 0, nullptr);
         }
+        recordExposure(cmd, finalOutBuffer[postSlot], 3, width, height);
         if (lightning) recordLightning(cmd, width, height);
         outputHistValid = storeDualBasis(camData, outputPrevCam);
         outputHistSlot = histOut;
         gpuTimerEnd(cmd, blendTimer, "blend");
+        recordBloom(cmd, finalOutBuffer[postSlot], 3, width, height);
         const int presentTimer = gpuTimerBegin(cmd);
         if (displayDirect) recordPresentDisplay(cmd, finalOutBuffer[postSlot], 3, uint32_t(width), uint32_t(height));
         else recordPresentPacked(cmd, finalOutBuffer[postSlot], 3, postSlot);
@@ -4087,7 +4300,7 @@ void initWavefront() {
 ///@brief Creates the pipelines that read bricks, for the number of banks in use
 void makeBrickPipelines() {
     for (VkPipeline p : {fastPipeline, guidePipeline, lightningPipeline, wfInitPipe, wfArgsPipe, wfExtendPipe, wfShadePipe, wfShadowPipe,
-                         wfFinalizePipe, ddgiUpdatePipe, farViewPipe, farViewFastPipe, fogLightPipe, vctBrickVoxPipe}) vkDestroyPipeline(device, p, nullptr);
+                         wfFinalizePipe, ddgiUpdatePipe, farViewPipe, farViewFastPipe, groundColorPipe, fogLightPipe, vctBrickVoxPipe}) vkDestroyPipeline(device, p, nullptr);
     makeComputePipelines({
         {&fastPipeline, &fastLayout, "./bin/fast_raytrace_hw.spv"},
         {&guidePipeline, &fastLayout, "./bin/guide_gbuffer.spv"},
@@ -4101,6 +4314,7 @@ void makeBrickPipelines() {
         {&wfFinalizePipe, &wfLayout, "./bin/wf_finalize.spv"},
         {&ddgiUpdatePipe, &wfLayout, "./bin/ddgi_update.spv"},
         {&farViewPipe, &wfLayout, "./bin/far_view.spv"},
+        {&groundColorPipe, &wfLayout, "./bin/ground_color.spv"},
         {&farViewFastPipe, &fastLayout, "./bin/far_view_fast.spv"},
         {&fogLightPipe, &wfLayout, "./bin/fog_light.spv"}
     });
@@ -4109,7 +4323,7 @@ void makeBrickPipelines() {
 ///@brief Makes sure a buffer exists and, when it was just created, fills it with zeros
 ///@return True when the buffer was created
 bool ensureZeroedBuffer(GpuBuffer& b, VkDeviceSize bytes) {
-    if (!ensureBuffer(b, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return false;
+    if (!ensureBuffer(b, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) return false;
     executeSingleTimeCommands([&](VkCommandBuffer cmd) {
         vkCmdFillBuffer(cmd, b, 0, bytes, 0u);
     });
@@ -4215,6 +4429,26 @@ void recordFarView(VkPipeline pipe, ComputeLayout& layout, uint32_t cameraOffset
     gpuTimerEnd(cmd, timer, "far view");
 }
 
+void recordGround(const Eigen::Vector2f& anchor) {
+    const bool whole = std::exchange(groundFresh, false);
+    airFresh |= whole;
+    WFPushConstants push{};
+    push.parity = whole ? -1 : int(groundNext);
+    push.stage = std::bit_cast<int>(anchor.x());
+    push.sampleIndex = std::bit_cast<int>(anchor.y());
+    groundNext = (groundNext + GROUND_RAYS) % (GROUND_SIZE * GROUND_SIZE);
+    VkCommandBuffer cmd = rec();
+    const int timer = gpuTimerBegin(cmd);
+    const uint32_t cameraOffset = 0;
+    passBarrier(cmd);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, groundColorPipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wfLayout.layout, 0, 1, &frameSet(wfLayout), 1, &cameraOffset);
+    vkCmdPushConstants(cmd, wfLayout.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(cmd, (whole ? GROUND_SIZE * GROUND_SIZE : GROUND_RAYS) / 64, 1, 1);
+    passBarrier(cmd);
+    gpuTimerEnd(cmd, timer, "ground color");
+}
+
 ///@brief Sizes the fog light grid for the volumes' cells (two copies); starts it over when the
 ///       volumes or their cells changed
 ///@param cells     Cells over all volumes
@@ -4288,7 +4522,7 @@ void writeWavefrontDescriptors() {
         {18, orMaterials(ddgiIrradianceBuffer)}, {19, orMaterials(ddgiDepthBuffer)},
         {20, orMaterials(reservoirBuffer)}, {21, orMaterials(gbufferBuffer)},
         {25, brickPalette}, {26, brickParamBuffer},
-        {27, orMaterials(detailListBuffer)}, {28, orMaterials(skyImportanceBuffer)}, {29, wfShadowLightBuf}, {30, orMaterials(guideBuffer)},
+        {27, orMaterials(detailListBuffer)}, {28, orMaterials(hasAir ? airImportanceBuffer : skyImportanceBuffer)}, {29, wfShadowLightBuf}, {30, orMaterials(guideBuffer)},
         {31, orMaterials(fogLightBuffer)}, {32, orMaterials(lightClusterBuffer)}, {33, orMaterials(lightGridBuffer)},
         {34, orMaterials(lightClusterOfBuffer)}, {36, brickFrameBuffer}});
     if (detailListBuffer) writeDetailWavefrontSet();
@@ -4310,7 +4544,7 @@ void writeDetailWavefrontSet() {
         {18, orMaterials(ddgiIrradianceBuffer)}, {19, orMaterials(ddgiDepthBuffer)},
         {20, orMaterials(reservoirBuffer)}, {21, detailGBuffer},
         {25, brickPalette}, {26, brickParamBuffer},
-        {27, detailListBuffer}, {28, orMaterials(skyImportanceBuffer)}, {29, wfShadowLightBuf}, {30, orMaterials(guideBuffer)},
+        {27, detailListBuffer}, {28, orMaterials(hasAir ? airImportanceBuffer : skyImportanceBuffer)}, {29, wfShadowLightBuf}, {30, orMaterials(guideBuffer)},
         {31, orMaterials(fogLightBuffer)}, {32, orMaterials(lightClusterBuffer)}, {33, orMaterials(lightGridBuffer)},
         {34, orMaterials(lightClusterOfBuffer)}, {36, brickFrameBuffer}});
 }

@@ -151,7 +151,7 @@ void main() {
                                   clamp(wSpec, 0.0, 1.0));
                 demod = max(demod, vec3(0.02));
                 if (isEmissive) demod = vec3(1.0);
-                if (!guidedPaths()) {   // guided paths keep the guide's colour from wf_init
+                if (!guidedPaths()) {   // guided paths keep the guide's color from wf_init
                     gbuf[gi + 0u] = demod.r;
                     gbuf[gi + 1u] = demod.g;
                     gbuf[gi + 2u] = demod.b;

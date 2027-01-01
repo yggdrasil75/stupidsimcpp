@@ -10,6 +10,7 @@ struct AtmosphereSettings {
     float ozone = 1.0f;
     float groundAlbedo = 0.15f;
     float altitude = 1000.0f;
+    float brightness = 3.0f;
     float adaptation = 0.5f;
 };
 
@@ -24,14 +25,15 @@ class Atmosphere {
 public:
     using Spectrum = Eigen::Array<float, 8, 1>;
     static constexpr int WIDTH = 256;
-    static constexpr int HEIGHT = 128;
+    static constexpr int HEIGHT = 256;
 
     bool enabled = false;
     AtmosphereSettings settings;
     Vec3 up = Vec3::UnitZ(), east = Vec3::UnitX(), north = Vec3::UnitY();
     float horizon = 0.0f;
-    std::vector<Eigen::Vector4f> map;
     Vec3 skyIrradiance = Vec3::Zero();
+    std::vector<Eigen::Vector4f> tables;
+    uint64_t tablesId = 0;
 
     void setup(const AtmosphereSettings& s) {
         enabled = true;
@@ -45,59 +47,24 @@ public:
         setupSpectra();
         buildTransmittance();
         buildScattered();
-        overhead_ = brightness(bodySky(1.0f));
+        buildOverall();
+        buildTables();
     }
 
-    ///@brief Rebuilds the sky map for these bodies
-    void build(const std::vector<AtmosphereLight>& lights) {
-        map.assign(size_t(WIDTH) * HEIGHT, Eigen::Vector4f::Zero());
+    void place(const std::vector<AtmosphereLight>& lights) {
         gains_.assign(lights.size(), 1.0f);
-        for (int y = 0; y < HEIGHT; ++y) {
-            const float clear = luminance(toRgb(viewTransmittance(rowElevation(y))));
-            for (int x = 0; x < WIDTH; ++x) map[size_t(y) * WIDTH + x].w() = clear;
-        }
-        for (size_t i = 0; i < lights.size(); ++i) {
-            const BodySky sky = bodySky(lights[i].direction.dot(up));
-            gains_[i] = std::pow(std::max(brightness(sky) / overhead_, 1e-7f), -settings.adaptation);
-            const Vec3 light = lights[i].light * gains_[i];
-            const float azimuth = std::atan2(lights[i].direction.dot(north), lights[i].direction.dot(east));
-            for (int x = 0; x < WIDTH; ++x) {
-                float a = std::abs(std::remainder((x + 0.5f) / WIDTH * TAU - azimuth, TAU)) / PI_F * HALF_WIDTH - 0.5f;
-                a = std::clamp(a, 0.0f, HALF_WIDTH - 1.0f);
-                const int a0 = std::min(int(a), HALF_WIDTH - 2);
-                for (int y = 0; y < HEIGHT; ++y) {
-                    const Vec3* row = &sky.radiance[size_t(y) * HALF_WIDTH + a0];
-                    map[size_t(y) * WIDTH + x].head<3>() += (row[0] + (row[1] - row[0]) * (a - a0)).cwiseProduct(light);
-                }
-            }
-        }
         skyIrradiance.setZero();
-        for (int y = 0; y < HEIGHT; ++y) {
-            const float weight = std::max(0.0f, std::sin(rowElevation(y))) * rowSolidAngle(y);
-            for (int x = 0; x < WIDTH; ++x) skyIrradiance += map[size_t(y) * WIDTH + x].head<3>() * weight;
+        for (size_t i = 0; i < lights.size(); ++i) {
+            const Overall sky = overallAt(std::asin(std::clamp(lights[i].direction.dot(up), -1.0f, 1.0f)));
+            gains_[i] = std::pow(std::max(sky.brightness / overall_.back().brightness, 1e-7f), -settings.adaptation);
+            skyIrradiance += sky.irradiance.cwiseProduct(lights[i].light) * (gains_[i] * settings.brightness);
         }
     }
 
-    ///@brief Share of a body's light that comes through the air, averaged over its disc, and the eyes' adjustment
-    ///@param i Index in the lights last given to build
+    float gain(size_t i) const { return gains_[i]; }
+
     Vec3 directLight(size_t i, const Vec3& direction, float angularRadius) const {
         return bodyTransmittance(std::asin(std::clamp(direction.dot(up), -1.0f, 1.0f)), angularRadius) * gains_[i];
-    }
-
-    ///@brief Sky map at a direction, as sky.glsl reads it
-    Eigen::Vector4f sample(const Vec3& d) const {
-        const float elevation = std::asin(std::clamp(d.dot(up), -1.0f, 1.0f));
-        const bool sky = elevation >= horizon;
-        const float part = sky ? (elevation - horizon) / (PI_F * 0.5f - horizon) : (horizon - elevation) / (PI_F * 0.5f + horizon);
-        const float fy = std::clamp(std::sqrt(part) * (HEIGHT / 2) - 0.5f, 0.0f, HEIGHT / 2 - 1.0f);
-        const float turns = std::atan2(d.dot(north), d.dot(east)) / TAU;
-        const float fx = (turns - std::floor(turns)) * WIDTH - 0.5f + WIDTH;
-        const int x0 = int(fx) % WIDTH, x1 = (x0 + 1) % WIDTH;
-        const int y0 = int(fy), y1 = std::min(y0 + 1, HEIGHT / 2 - 1), first = sky ? 0 : HEIGHT / 2;
-        const float tx = fx - std::floor(fx), ty = fy - y0;
-        const Eigen::Vector4f a = map[size_t(first + y0) * WIDTH + x0] * (1.0f - tx) + map[size_t(first + y0) * WIDTH + x1] * tx;
-        const Eigen::Vector4f b = map[size_t(first + y1) * WIDTH + x0] * (1.0f - tx) + map[size_t(first + y1) * WIDTH + x1] * tx;
-        return a * (1.0f - ty) + b * ty;
     }
 
 private:
@@ -107,38 +74,38 @@ private:
     static constexpr float TOP = 6460.0f;
     static constexpr float MIE_G = 0.8f;
     static constexpr float DISC = 0.005f;
-    static constexpr int HALF_WIDTH = 96;
     static constexpr int TRANS_W = 256, TRANS_H = 64;
     static constexpr int SCATTER_SIZE = 32;
-    static constexpr int VIEW_STEPS = 40;
+    static constexpr int VIEW_STEPS = 20;
+    static constexpr int OVERALL_SIZE = 96;
+    static constexpr float LOWEST = -0.3f;
 
     struct Medium {
         Spectrum rayleigh, mie, extinction;
     };
-    struct BodySky {
-        std::vector<Vec3> radiance;
-        Vec3 direct;
+    struct Overall {
+        float brightness;
         Vec3 irradiance;
     };
 
+    static inline uint64_t tablesMade_ = 0;
     float viewRadius_ = GROUND + 1.0f;
-    float overhead_ = 1.0f;
     Spectrum rayleigh_, mie_, ozone_;
     Eigen::Matrix<float, 3, 8> toRgb_;
-    std::vector<Spectrum> transmittance_, scattered_;
+    std::vector<Spectrum> transmittance_;
+    std::vector<Spectrum> scattered_;
+    std::vector<Spectrum> bounced_;
+    std::vector<Overall> overall_;
     std::vector<float> gains_;
 
     static float luminance(const Vec3& c) { return c.dot(Vec3(0.2126f, 0.7152f, 0.0722f)); }
     Vec3 toRgb(const Spectrum& s) const { return (toRgb_ * s.matrix()).cwiseMax(0.0f); }
 
-    ///@brief Two-sided gaussian of the CIE color matching fits (Wyman, Sloan and Shirley 2013)
     static float lobe(float x, float mean, float below, float above) {
         const float t = (x - mean) * (x < mean ? below : above);
         return std::exp(-0.5f * t * t);
     }
 
-    ///@brief Coefficients per km at sea level, and wavelengths to linear sRGB with sunlight as white.
-    ///       Sun and ozone tables are 10 nm steps from 360 nm (Bruneton 2017)
     void setupSpectra() {
         static constexpr float SUN[48] = {
             1.11776f, 1.14259f, 1.01249f, 1.14716f, 1.72765f, 1.73054f, 1.6887f, 1.61253f, 1.91198f, 2.03474f, 2.02042f, 2.02212f,
@@ -244,12 +211,13 @@ private:
     Spectrum scatteredAt(float r, float mu) const {
         const float x = std::clamp(mu * 0.5f + 0.5f, 0.0f, 1.0f) * (SCATTER_SIZE - 1);
         const float y = std::sqrt(std::clamp((r - GROUND) / (TOP - GROUND), 0.0f, 1.0f)) * (SCATTER_SIZE - 1);
-        return bilinear(scattered_, SCATTER_SIZE, SCATTER_SIZE, x, y);
+        return bilinear(scattered_, SCATTER_SIZE, SCATTER_SIZE, x, y) + bilinear(bounced_, SCATTER_SIZE, SCATTER_SIZE, x, y) * settings.groundAlbedo;
     }
 
     ///@brief Light scattered more than once, taken as even from all sides (Hillaire 2020)
     void buildScattered() {
         scattered_.assign(size_t(SCATTER_SIZE) * SCATTER_SIZE, Spectrum::Zero());
+        bounced_ = scattered_;
         constexpr int DIRECTIONS = 64, STEPS = 20;
         #pragma omp parallel for schedule(dynamic)
         for (int cell = 0; cell < SCATTER_SIZE * SCATTER_SIZE; ++cell) {
@@ -257,7 +225,9 @@ private:
             const float level = float(cell / SCATTER_SIZE) / (SCATTER_SIZE - 1);
             const float r = std::clamp(GROUND + level * level * (TOP - GROUND), GROUND + 0.001f, TOP - 0.001f);
             const Vec3 light(std::sqrt(std::max(0.0f, 1.0f - mu * mu)), 0.0f, mu);
-            Spectrum twice = Spectrum::Zero(), again = Spectrum::Zero();
+            Spectrum twice = Spectrum::Zero();
+            Spectrum again = Spectrum::Zero();
+            Spectrum bounced = Spectrum::Zero();
             for (int i = 0; i < DIRECTIONS; ++i) {
                 const float z = 1.0f - 2.0f * (i + 0.5f) / DIRECTIONS, a = 2.39996f * i, s = std::sqrt(1.0f - z * z);
                 const Vec3 view(s * std::cos(a), s * std::sin(a), z);
@@ -274,24 +244,13 @@ private:
                 }
                 if (ground >= 0.0f) {
                     const Vec3 n = (Vec3(0.0f, 0.0f, r) + view * end).normalized();
-                    twice += through * lightAt(GROUND, n.dot(light)) * (std::max(0.0f, n.dot(light)) * settings.groundAlbedo / PI_F);
+                    bounced += through * lightAt(GROUND, n.dot(light)) * (std::max(0.0f, n.dot(light)) / PI_F);
                 }
             }
-            scattered_[cell] = (twice / DIRECTIONS) / (1.0f - again / DIRECTIONS).max(0.05f);
+            const Spectrum onward = (1.0f - again / DIRECTIONS).max(0.05f);
+            scattered_[cell] = (twice / DIRECTIONS) / onward;
+            bounced_[cell] = (bounced / DIRECTIONS) / onward;
         }
-    }
-
-    float rowElevation(int y) const {
-        const int half = HEIGHT / 2;
-        const float x = ((y % half) + 0.5f) / half;
-        return y < half ? horizon + (PI_F * 0.5f - horizon) * x * x : horizon - (PI_F * 0.5f + horizon) * x * x;
-    }
-
-    float rowSolidAngle(int y) const {
-        const int half = HEIGHT / 2;
-        const float span = y < half ? PI_F * 0.5f - horizon : PI_F * 0.5f + horizon;
-        const float a = float(y % half) / half, b = float(y % half + 1) / half;
-        return span * (b * b - a * a) * std::cos(rowElevation(y)) * TAU / WIDTH;
     }
 
     Spectrum viewTransmittance(float elevation) const {
@@ -305,50 +264,83 @@ private:
         return sum / PARTS;
     }
 
-    ///@brief The sky a body of white light and irradiance 1 makes, by row and by angle from the body's azimuth
-    BodySky bodySky(float mu) const {
-        BodySky sky;
-        sky.radiance.assign(size_t(HEIGHT) * HALF_WIDTH, Vec3::Zero());
-        const Vec3 light(std::sqrt(std::max(0.0f, 1.0f - mu * mu)), 0.0f, mu);
-        #pragma omp parallel for schedule(dynamic)
-        for (int y = 0; y < HEIGHT; ++y) {
-            const float e = rowElevation(y), z = std::sin(e), s = std::cos(e);
-            const float ground = y < HEIGHT / 2 ? -1.0f : toGround(viewRadius_, z);
-            const float end = ground >= 0.0f ? ground : toTop(viewRadius_, z);
-            for (int x = 0; x < HALF_WIDTH; ++x) {
-                const float a = (x + 0.5f) / HALF_WIDTH * PI_F;
-                const Vec3 view(s * std::cos(a), s * std::sin(a), z);
-                const float nu = view.dot(light), g2 = MIE_G * MIE_G;
-                const float rayleighPhase = 3.0f / (16.0f * PI_F) * (1.0f + nu * nu);
-                const float miePhase = 3.0f / (8.0f * PI_F) * (1.0f - g2) * (1.0f + nu * nu) / ((2.0f + g2) * std::pow(1.0f + g2 - 2.0f * MIE_G * nu, 1.5f));
-                Spectrum through = Spectrum::Ones(), sum = Spectrum::Zero();
-                for (int k = 0; k < VIEW_STEPS; ++k) {
-                    const float t0 = float(k) / VIEW_STEPS, t1 = float(k + 1) / VIEW_STEPS;
-                    const float dt = end * (t1 * t1 - t0 * t0);
-                    const Vec3 p = Vec3(0.0f, 0.0f, viewRadius_) + view * (end * 0.5f * (t0 * t0 + t1 * t1));
-                    const float r = p.norm(), lightMu = p.dot(light) / r;
-                    const Medium m = mediumAt(r);
-                    const Spectrum step = (-m.extinction * dt).exp();
-                    const Spectrum source = lightAt(r, lightMu) * (m.rayleigh * rayleighPhase + m.mie * miePhase) + scatteredAt(r, lightMu) * (m.rayleigh + m.mie);
-                    sum += through * source * (1.0f - step) / m.extinction.max(1e-9f);
-                    through *= step;
-                }
-                if (ground >= 0.0f) {
-                    const float n = (Vec3(0.0f, 0.0f, viewRadius_) + view * end).normalized().dot(light);
-                    sum += through * (lightAt(GROUND, n) * std::max(0.0f, n) + scatteredAt(GROUND, n) * PI_F) * (settings.groundAlbedo / PI_F);
-                }
-                sky.radiance[size_t(y) * HALF_WIDTH + x] = toRgb(sum);
-            }
+    Vec3 skyAlong(const Vec3& view, const Vec3& light) const {
+        const float end = toTop(viewRadius_, view.z());
+        const float nu = view.dot(light);
+        const float g2 = MIE_G * MIE_G;
+        const float rayleighPhase = 3.0f / (16.0f * PI_F) * (1.0f + nu * nu);
+        const float miePhase = 3.0f / (8.0f * PI_F) * (1.0f - g2) * (1.0f + nu * nu) / ((2.0f + g2) * std::pow(1.0f + g2 - 2.0f * MIE_G * nu, 1.5f));
+        Spectrum through = Spectrum::Ones();
+        Spectrum sum = Spectrum::Zero();
+        for (int k = 0; k < VIEW_STEPS; ++k) {
+            const float t0 = float(k) / VIEW_STEPS;
+            const float t1 = float(k + 1) / VIEW_STEPS;
+            const float dt = end * (t1 * t1 - t0 * t0);
+            const Vec3 p = Vec3(0.0f, 0.0f, viewRadius_) + view * (end * 0.5f * (t0 * t0 + t1 * t1));
+            const float r = p.norm();
+            const float mu = p.dot(light) / r;
+            const Medium m = mediumAt(r);
+            const Spectrum step = (-m.extinction * dt).exp();
+            const Spectrum source = lightAt(r, mu) * (m.rayleigh * rayleighPhase + m.mie * miePhase) + scatteredAt(r, mu) * (m.rayleigh + m.mie);
+            sum += through * source * (1.0f - step) / m.extinction.max(1e-9f);
+            through *= step;
         }
-        sky.direct = bodyTransmittance(std::asin(std::clamp(mu, -1.0f, 1.0f)), DISC);
-        sky.irradiance.setZero();
-        for (int y = 0; y < HEIGHT / 2; ++y)
-            for (int x = 0; x < HALF_WIDTH; ++x)
-                sky.irradiance += sky.radiance[size_t(y) * HALF_WIDTH + x] * (std::max(0.0f, std::sin(rowElevation(y))) * rowSolidAngle(y) * WIDTH / HALF_WIDTH);
-        return sky;
+        return toRgb(sum);
     }
 
-    static float brightness(const BodySky& sky) { return 0.3f * luminance(sky.direct) + luminance(sky.irradiance); }
+    void buildOverall() {
+        constexpr int RINGS = 24;
+        constexpr int SIDES = 24;
+        overall_.assign(OVERALL_SIZE, Overall{});
+        #pragma omp parallel for schedule(dynamic)
+        for (int i = 0; i < OVERALL_SIZE; ++i) {
+            const float elevation = LOWEST + (0.5f * PI_F - LOWEST) * i / (OVERALL_SIZE - 1);
+            const Vec3 light(std::cos(elevation), 0.0f, std::sin(elevation));
+            Vec3 sum = Vec3::Zero();
+            for (int ring = 0; ring < RINGS; ++ring) {
+                const float z = std::sqrt((ring + 0.5f) / RINGS);
+                const float s = std::sqrt(1.0f - z * z);
+                for (int side = 0; side < SIDES; ++side) {
+                    const float a = (side + 0.5f) / SIDES * PI_F;
+                    sum += skyAlong(Vec3(s * std::cos(a), s * std::sin(a), z), light);
+                }
+            }
+            overall_[i].irradiance = sum * (PI_F / (RINGS * SIDES));
+            overall_[i].brightness = 0.3f * luminance(bodyTransmittance(elevation, DISC)) + luminance(overall_[i].irradiance);
+        }
+    }
+
+    Overall overallAt(float elevation) const {
+        constexpr float DARKEST = 1e-12f;
+        const float x = std::clamp((elevation - LOWEST) / (0.5f * PI_F - LOWEST), 0.0f, 1.0f) * (OVERALL_SIZE - 1);
+        const int low = std::min(int(x), OVERALL_SIZE - 2);
+        const float t = x - low;
+        const Overall& a = overall_[low];
+        const Overall& b = overall_[low + 1];
+        Overall between;
+        between.brightness = std::pow(std::max(a.brightness, DARKEST), 1.0f - t) * std::pow(std::max(b.brightness, DARKEST), t);
+        between.irradiance = a.irradiance.array().max(DARKEST).pow(1.0f - t) * b.irradiance.array().max(DARKEST).pow(t);
+        return between;
+    }
+
+    void addTable(const Spectrum& s) {
+        tables.push_back(s.head<4>().matrix());
+        tables.push_back(s.tail<4>().matrix());
+    }
+
+    void buildTables() {
+        tablesId = ++tablesMade_;
+        tables.clear();
+        tables.emplace_back(up.x(), up.y(), up.z(), horizon);
+        tables.emplace_back(east.x(), east.y(), east.z(), viewRadius_);
+        tables.push_back(Eigen::Vector4f::Constant(settings.groundAlbedo));
+        addTable(rayleigh_);
+        addTable(mie_);
+        addTable(ozone_);
+        for (int k = 0; k < 8; ++k) tables.emplace_back(toRgb_(0, k), toRgb_(1, k), toRgb_(2, k), 0.0f);
+        for (const std::vector<Spectrum>* table : {&transmittance_, &scattered_, &bounced_})
+            for (const Spectrum& s : *table) addTable(s);
+    }
 };
 
 }

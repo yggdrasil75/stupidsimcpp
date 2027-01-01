@@ -221,7 +221,6 @@ static void runDetailTiles(int width, int height, const GPUCameraData& camTempla
     }
 }
 
-static constexpr int SKY_GRID_W = 256, SKY_GRID_H = 128;
 static constexpr float SKY_LUM_CAP = 5.0f;
 
 ///@brief Turns the light of each sky cell into the path tracer's sampling distribution
@@ -296,26 +295,6 @@ static void buildSkyImportance(const std::vector<Eigen::Vector4f>& sky, size_t s
     skyDistribution(cell, out);
 }
 
-///@brief The same for a sky seen through air, in world space. Below the horizon counts for less: the ground hides it
-static void buildAirImportance(const Skybox& skybox, const std::vector<Eigen::Vector4f>& sky, size_t skyW, size_t skyH, std::vector<float>& out) {
-    std::vector<double> cell(size_t(SKY_GRID_W) * SKY_GRID_H, 0.0);
-    #pragma omp parallel for schedule(static)
-    for (int y = 0; y < SKY_GRID_H; ++y) {
-        const float v = (y + 0.5f) / SKY_GRID_H;
-        const double area = std::cos((0.5 - v) * M_PI) * (2.0 * M_PI / SKY_GRID_W) * (M_PI / SKY_GRID_H);
-        for (int x = 0; x < SKY_GRID_W; ++x) {
-            const Vec3 d = skybox.uvToDir((x + 0.5f) / SKY_GRID_W, v);
-            const Eigen::Vector4f air = skybox.air.sample(d);
-            float su, sv;
-            skybox.dirToUV(skybox.skyRotation * d, su, sv);
-            const size_t sx = std::min(size_t(su * skyW), skyW - 1), sy = std::min(size_t(sv * skyH), skyH - 1);
-            const Vec3 light = sky[sy * skyW + sx].head<3>() * air.w() + air.head<3>();
-            cell[size_t(y) * SKY_GRID_W + x] = std::min(light.dot(LUMA), SKY_LUM_CAP) * area * (d.dot(skybox.air.up) < 0.0f ? 0.1 : 1.0);
-        }
-    }
-    skyDistribution(cell, out);
-}
-
 template<typename T>
 const std::vector<float>& Octree<T>::getSkyImportance() {
     const uint64_t ver = skyboxVersion_.load(std::memory_order_relaxed);
@@ -329,30 +308,48 @@ const std::vector<float>& Octree<T>::getSkyImportance() {
 }
 
 template<typename T>
-void Octree<T>::updateSky(size_t& skyW, size_t& skyH) {
+Eigen::Vector2f Octree<T>::groundAnchor(const Camera& cam) const {
+    const Eigen::Vector3d at = viewCell_.template cast<double>() * WORLD_CELL + cam.origin.exact();
+    const Eigen::Vector2d cells = Eigen::Vector2d(at.dot(skybox_.air.east.template cast<double>()), at.dot(skybox_.air.north.template cast<double>())) / GROUND_CELL;
+    return (cells.array() - (cells.array() / GROUND_SIZE).floor() * GROUND_SIZE).matrix().template cast<float>();
+}
+
+template<typename T>
+void Octree<T>::updateSky(const Camera& cam, size_t& skyW, size_t& skyH) {
     const std::vector<Eigen::Vector4f>& sky = getCachedSkyData(skyW, skyH);
     vkCtx.updateSkyboxBuffer(sky, skyDataId_);
-    if (!skybox_.air.enabled) return;
-    constexpr float SAME_ANGLE = 0.0004f;
+    Atmosphere& air = skybox_.air;
+    vkCtx.setAir(air.enabled);
+    if (!air.enabled) return;
+    constexpr float JUMP = 0.01f;
     std::vector<AtmosphereLight> lights;
     for (std::map<int, CelestialBody>::const_iterator it = skybox_.bodies.begin(); it != skybox_.bodies.end(); ++it)
         if (it->second.irradiance > 0.0f) lights.push_back({skybox_.bodyDirection(it->second), it->second.light()});
-    bool same = airBuilt_ && lights.size() == airLights_.size() && airSkyVersion_ == skyDataId_;
-    for (size_t i = 0; same && i < lights.size(); ++i)
-        same = lights[i].light == airLights_[i].light && (lights[i].direction - airLights_[i].direction).norm() < SAME_ANGLE;
-    if (!same) {
-        TIME_FUNCTION;
-        skybox_.air.build(lights);
-        buildAirImportance(skybox_, sky, skyW, skyH, skyImportance_);
-        airLights_ = lights;
-        airSkyVersion_ = skyDataId_;
-        airBuilt_ = true;
-        airId_ = ++skyDataIds_;
+    air.place(lights);
+
+    GpuContext::SkyMapPush push{};
+    push.skyWidth = int(skyW);
+    push.skyHeight = int(skyH);
+    push.bodies = int(std::min<size_t>(lights.size(), MAX_SKY_LIGHTS));
+    Eigen::Map<Eigen::Vector2f>(push.anchor) = groundAnchor(cam);
+    Eigen::Map<Eigen::Vector4f>(push.rotation) = skybox_.skyRotation.coeffs();
+    bool same = lights.size() == airLights_.size();
+    bool moving = false;
+    for (size_t i = 0; same && i < lights.size(); ++i) {
+        const float moved = (lights[i].direction - airLights_[i].direction).norm();
+        same = lights[i].light == airLights_[i].light && moved < JUMP;
+        moving |= moved > 0.0f;
     }
-    vkCtx.updateAirMap(skybox_.air.map, sky.size(), airId_);
+    for (int i = 0; i < push.bodies; ++i) {
+        const Vec3& d = lights[i].direction;
+        Eigen::Map<Eigen::Vector4f>(push.toBody[i]) << d.dot(air.east), d.dot(air.north), d.dot(air.up), 0.0f;
+        Eigen::Map<Eigen::Vector4f>(push.light[i]) << lights[i].light * (air.gain(i) * air.settings.brightness), 0.0f;
+    }
+    if (!same) vkCtx.airFresh = true;
+    airLights_ = lights;
+    vkCtx.recordSkyMap(push, air, moving);
 }
 
-///@brief Puts the sky's rotation, air and lit bodies (irradiance > 0) into the camera data
 static void fillSkyLights(const Skybox& sky, GPUCameraData& camData) {
     camData.skyLightCount = 0;
     size_t lit = 0;
@@ -369,10 +366,12 @@ static void fillSkyLights(const Skybox& sky, GPUCameraData& camData) {
             if (light.maxCoeff() < 1e-6f) continue;
             disc = disc.cwiseProduct(through) / through.maxCoeff();
         }
+        const bool shines = body.emittance == 255;
+        if (shines) disc = light / (float(M_PI) * std::pow(std::sin(body.angularRadius), 2.0f));
         const int i = camData.skyLightCount++;
         Eigen::Map<Eigen::Vector4f>(camData.skyLightDir[i]) << dir, body.cosAngularRadius;
         Eigen::Map<Vec3>(camData.skyLightE[i]) = light;
-        Eigen::Map<Eigen::Vector4f>(camData.skyLightDisc[i]) << disc, body.face;
+        Eigen::Map<Eigen::Vector4f>(camData.skyLightDisc[i]) << disc, shines ? -1.0f : body.face;
     }
     Eigen::Map<Eigen::Vector4f>(camData.skyRotation) = sky.skyRotation.coeffs();
     camData.skyEast[3] = vkCtx.brightest();
@@ -433,9 +432,9 @@ static frame collectFinalOut(InFlightFrame& pending) {
     vkCtx.awaitSlot(pending.postSlot);
     std::vector<uint8_t> rgb;
     if (!vkCtx.readPackedFrame(pending.postSlot, rgb)) return frame();
+    if (pending.colorformat == frame::colormap::RGB) return frame(pending.width, pending.height, pending.colorformat, std::move(rgb));
     frame outFrame(pending.width, pending.height, pending.colorformat);
-    if (pending.colorformat == frame::colormap::RGB) outFrame.setData(std::move(rgb));
-    else outFrame.setData(rgb, frame::colormap::RGB);
+    outFrame.setData(rgb, frame::colormap::RGB);
     return outFrame;
 }
 
@@ -474,7 +473,7 @@ InFlightFrame Octree<T>::beginFastRenderFrameVulkan(const Camera& camera, int he
     updateBrickRadianceVolume(cam, scene.min(), scene.max());
 
     size_t skyW, skyH;
-    updateSky(skyW, skyH);
+    updateSky(cam, skyW, skyH);
     float aspect = static_cast<float>(width) / height;
     float tanHalfFov = tan(cam.fovRad() * 0.5f);
     float invFogRange = 1.0f / std::max(0.001f, fogEnd() - fogStart());
@@ -654,8 +653,8 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& camera
     float invFogRange = 1.0f / std::max(0.001f, fogEnd() - fogStart());
 
     size_t skyW, skyH;
-    updateSky(skyW, skyH);
-    vkCtx.updateSkyImportance(getSkyImportance());
+    updateSky(cam, skyW, skyH);
+    if (!skybox_.air.enabled) vkCtx.updateSkyImportance(getSkyImportance());
     if (std::exchange(litSkyVersion_, skyboxVersion_.load()) != skyboxVersion_ || lightsFrame_ > frameCounter_) vkCtx.lightingFrame = frameCounter_ + 1;
 
     int lowW = std::max(1, static_cast<int>(width * ptScale));
@@ -756,7 +755,12 @@ InFlightFrame Octree<T>::beginSuperBlendedRenderFrameVulkan(const Camera& camera
     if (globalIllumination) vkCtx.dispatchDDGIUpdate(uint32_t((pbrCamData.ddgiFineEnabled != 0.0f ? DDGI_PROBE_GRIDS : 1) * DDGI_PROBES_X * DDGI_PROBES_Y * DDGI_PROBES_Z));
     vkCtx.dispatchFogLight(uint32_t(pbrCamData.fogGridCells));
     if (historyCut || !fog) vkCtx.farViewFrames = 0;
+    if (historyCut) vkCtx.exposureFresh = true;
     if (fog) vkCtx.recordFarView(vkCtx.farViewPipe, vkCtx.wfLayout, 1);
+    if (skybox_.air.enabled) {
+        vkCtx.groundFresh |= historyCut;
+        vkCtx.recordGround(groundAnchor(cam));
+    }
 
     vkCtx.detailActive = false;
     const int reach = std::max(1, int(std::ceil(float(width) / float(lowW))));
@@ -1094,14 +1098,14 @@ static bool canEmit(const BrickObject& obj, const std::vector<RenderMaterial>& m
     return false;
 }
 
-///@brief A light proxy's emitted radiance times its largest face area, per colour channel
+///@brief A light proxy's emitted radiance times its largest face area, per color channel
 static Vec3 lightProxyIntensity(const GPURenderData& p) {
     const Vec3 ext = unpackExtent(p.extent);
     const float faceCells = std::max(ext.x() * ext.y(), std::max(ext.y() * ext.z(), ext.x() * ext.z()));
     const Vec3 emit = unpackRGB9E5(p.chromaticity);
-    const Vec3 colour(float(p.color & 0xFFu) / 255.0f, float((p.color >> 8) & 0xFFu) / 255.0f,
+    const Vec3 color(float(p.color & 0xFFu) / 255.0f, float((p.color >> 8) & 0xFFu) / 255.0f,
                       float((p.color >> 16) & 0xFFu) / 255.0f);
-    return emit.cwiseProduct(colour) * (p.size * p.size * faceCells);
+    return emit.cwiseProduct(color) * (p.size * p.size * faceCells);
 }
 
 static const ViewFrame& lightFrame(const BrickGPUData& g, const GPURenderData& p) {
@@ -1395,7 +1399,10 @@ void Octree<T>::selectRegions(const Camera& cam) {
     TreeUse use(gate_);
     const Eigen::Vector3d at = viewCell_.template cast<double>() * WORLD_CELL + cam.origin.exact();
     const Vec3 moved = (at - selectedFrom_).template cast<float>();
-    if (moved.norm() > cutDistance_) vkCtx.farViewFrames = 0;
+    if (moved.norm() > cutDistance_) {
+        vkCtx.farViewFrames = 0;
+        vkCtx.exposureFresh = true;
+    }
     cameraMotion_ = moved.norm() > cutDistance_ ? Vec3(Vec3::Zero()) : Vec3(cameraMotion_ + SMOOTHING * (moved - cameraMotion_));
     selectedFrom_ = at;
     const Vec3 ahead = cam.origin + LOOK_AHEAD * cameraMotion_;

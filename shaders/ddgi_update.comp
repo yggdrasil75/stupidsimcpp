@@ -99,7 +99,7 @@ void main() {
 
         if (hitResult == 1) dist = t;
         if (hitResult != 1) {
-            radiance = sampleSkybox(dir);
+            radiance = skyBehindBodies(dir);
         } else if (murk != vec3(0.0)) {
             VoxelLook look;
             GPURenderData hp = brickPoint(hitId, look);

@@ -38,7 +38,7 @@ vec3 pixelRay(vec2 pixel) {
     float py = (1.0 - 2.0 * pixel.y / float(cam.height)) * cam.tanfovy;
     return normalize(cam.dir + cam.right * px + cam.up * py);
 }
-vec3 guideColour(vec3 rayDir, out bool hit, out HitData first) {
+vec3 guideColor(vec3 rayDir, out bool hit, out HitData first) {
     Ray ray = makeRay(cam.origin, rayDir);
     vec3 accum = vec3(0.0);
     vec3 trans = vec3(1.0);
@@ -55,15 +55,15 @@ vec3 guideColour(vec3 rayDir, out bool hit, out HitData first) {
         GPUMaterial mat = w.hit.look.mat;
         if (!hit) first = w.hit;
         hit = true;
-        vec3 colour = albedo.rgb;
+        vec3 color = albedo.rgb;
         float coverage = 1.0;
         if (mat.chromaticity != 0u) {
             vec3 e = unpackRGB9E5(mat.chromaticity);
-            colour = max(e, albedo.rgb * e);
+            color = max(e, albedo.rgb * e);
         } else {
             coverage = layerCoverage(w, albedo.a, ray.dir);
         }
-        accum += trans * colour * coverage;
+        accum += trans * color * coverage;
         trans *= 1.0 - coverage;
     }
     return clamp(accum + trans * (hit ? sampleSkybox(rayDir) : skyBehindBodies(rayDir)), 0.0, cam.skyEast.w);
@@ -81,14 +81,14 @@ void main() {
     for (int k = 0; k < rays; ++k) {
         bool h;
         HitData f;
-        accum += guideColour(k == 0 ? rayDir : pixelRay(vec2(coord) + 0.5 + SS_OFFSETS[k - 1]), h, f);
+        accum += guideColor(k == 0 ? rayDir : pixelRay(vec2(coord) + 0.5 + SS_OFFSETS[k - 1]), h, f);
         if (k > 0) continue;
         hitSomething = h;
         first = f;
         if (h && f.pt.size < gpush.ssVoxelPixels * f.t * 2.0 * cam.tanfovy / float(cam.height)) rays += SS_EXTRA;
     }
     accum /= float(rays);
-    vec3 points = hitSomething ? vec3(0.0) : bodyDiscs(rayDir) + starlight(rayDir, pixelAngle());
+    vec3 points = hitSomething ? vec3(0.0) : bodyDiscs(rayDir, pixelAngle()) + starlight(rayDir, pixelAngle());
     if (cam.fogVolumeCount > 0) {
         vec3 invD = vec3(abs(rayDir.x) > 1e-8 ? 1.0 / rayDir.x : 1e8, abs(rayDir.y) > 1e-8 ? 1.0 / rayDir.y : 1e8,
                          abs(rayDir.z) > 1e-8 ? 1.0 / rayDir.z : 1e8);

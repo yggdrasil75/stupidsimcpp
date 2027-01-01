@@ -2,7 +2,7 @@
 #define FFV1_HPP
 
 // FFV1 version 3 encoder (RFC 9043): lossless, intra-only, RGB through the JPEG 2000 reversible
-// colour transform, range coded with the default state transition table, sliced so slices encode
+// color transform, range coded with the default state transition table, sliced so slices encode
 // in parallel, and every slice carries a CRC. Written from the RFC; the RFC defines the decoder,
 // so the range encoder here is the exact inverse of its get_rac.
 

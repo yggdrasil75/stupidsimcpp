@@ -196,7 +196,8 @@ void main() {
         float wD = detailWeight(x, y, fastObj, detailIrr);
         result = wD > 0.0 ? mix(base, detailIrr * albedoFloor(guideC), wD) : base;
     }
-    outData[outIdx]     = clamp(result.r + points.r, 0.0, pc.brightest);
-    outData[outIdx + 1] = clamp(result.g + points.g, 0.0, pc.brightest);
-    outData[outIdx + 2] = clamp(result.b + points.b, 0.0, pc.brightest);
+    result = clamp(result, 0.0, pc.brightest) + points;
+    outData[outIdx] = result.r;
+    outData[outIdx + 1] = result.g;
+    outData[outIdx + 2] = result.b;
 }

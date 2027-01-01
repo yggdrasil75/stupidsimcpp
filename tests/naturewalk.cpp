@@ -77,6 +77,7 @@ public:
         } else {
             freeKeyboard(dt);
         }
+        octree.setFrameTime(dt);
         drawPanel();
         if (boltSeconds >= 0.0f) {
             const float bright = flashAt(boltSeconds);
@@ -92,7 +93,11 @@ private:
     const std::vector<Sight> places = sights();
     float skyTurn = 0.0f;
     Grid::AtmosphereSettings air;
-    float exposure = 2.0f;
+    float exposure = 1.0f;
+    bool adaptiveExposure = true;
+    float bloom = octree.getBloom();
+    float saturation = octree.getSaturation();
+    float contrast = octree.getContrast();
     float fogStart = 200.0f;
     float fogEnd = 4500.0f;
     int passIndex = 0;
@@ -280,19 +285,29 @@ private:
         ++boltSeed;
     }
 
+    void applyExposure() {
+        if (adaptiveExposure) octree.setAdaptiveExposure(exposure);
+        else octree.setExposure(exposure);
+    }
+
     void drawLightingTab() {
         for (int i = 0; i < (int)passes.size(); ++i) {
             if (ImGui::RadioButton(passes[i].name.c_str(), passIndex == i) && passIndex != i) {
                 passIndex = i;
                 applyLighting(octree, passes[passIndex], air);
-                octree.setExposure(exposure);
+                applyExposure();
             }
         }
+        if (ImGui::SliderFloat("Sky brightness", &air.brightness, 0.5f, 6.0f)) octree.setAtmosphere(air);
         if (ImGui::SliderFloat("Haze", &air.haze, 0.0f, 10.0f)) octree.setAtmosphere(air);
         if (ImGui::SliderFloat("Eye adaptation", &air.adaptation, 0.0f, 1.0f)) octree.setAtmosphere(air);
         if (ImGui::Button("Strike lightning")) strikeLightning();
         ImGui::SliderFloat("Lightning brightness", &boltBrightness, 1.0f, 200.0f);
-        if (ImGui::SliderFloat("Exposure", &exposure, 0.0f, 8.0f)) octree.setExposure(exposure);
+        if (ImGui::Checkbox("Adaptive exposure", &adaptiveExposure)) applyExposure();
+        if (ImGui::SliderFloat(adaptiveExposure ? "Least exposure###exposure" : "Exposure###exposure", &exposure, 0.0f, 8.0f)) applyExposure();
+        if (ImGui::SliderFloat("Saturation", &saturation, 0.0f, 2.0f)) octree.setSaturation(saturation);
+        if (ImGui::SliderFloat("Contrast", &contrast, 0.5f, 2.0f)) octree.setContrast(contrast);
+        if (ImGui::SliderFloat("Bloom", &bloom, 0.0f, 0.2f)) octree.setBloom(bloom);
         bool fog = ImGui::SliderFloat("Fog starts at", &fogStart, 0.0f, 5000.0f, "%.0f m");
         fog |= ImGui::SliderFloat("Fog is thickest at", &fogEnd, 10.0f, 15000.0f, "%.0f m");
         if (fog) octree.setDistanceFog(fogStart, fogEnd);

@@ -577,8 +577,6 @@ int main() {
         for (int i = 0; i < total; ++i) {
             const float t = float(i) / float(total - 1);
             octree.setSkyRotation(Eigen::Quaternionf(Eigen::AngleAxisf(cfg::dayNightTurn * t, axis)));
-            const float dusk = std::clamp((t - 0.5f) / 0.25f, 0.0f, 1.0f);
-            octree.setExposure(passes[0].exposure * std::pow(passes[2].exposure / passes[0].exposure, dusk));
             Grid::InFlightFrame next = octree.beginSuperBlendedRenderFrameVulkan(alongViews(route, t), videoH, videoW,
                 cfg::superScale, frame::colormap::RGB, cfg::superSamples, cfg::bounces, true, true);
             if (havePending) writer.enqueueVideo(octree.endSuperBlendedRenderFrameVulkan(inflight), video);

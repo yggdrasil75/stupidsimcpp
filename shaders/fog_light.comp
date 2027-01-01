@@ -48,7 +48,7 @@ void main() {
     float aEnd = cam.maxDist;
     vec3 La;
     if (voxelTraverse(x, ad, aInv, cam.maxDist, ai, at) != 1) {
-        La = sampleSkybox(ad);
+        La = skyBehindBodies(ad);
         float lum = dot(La, vec3(0.2126, 0.7152, 0.0722));
         if (lum > FOG_SKY_LUM_CLAMP) La *= FOG_SKY_LUM_CLAMP / lum;
     } else {

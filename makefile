@@ -72,6 +72,7 @@ SHADER_SRCS += $(SHADER_DIR)/pack.comp $(SHADER_DIR)/present_image.comp $(SHADER
 SHADER_SRCS += $(SHADER_DIR)/vct_voxelize_brick.comp $(SHADER_DIR)/vct_resolve_region.comp
 SHADER_SRCS += $(SHADER_DIR)/svgf_reproject.comp $(SHADER_DIR)/svgf_moments.comp
 SHADER_SRCS += $(SHADER_DIR)/surface_light.comp $(SHADER_DIR)/lightning.comp
+SHADER_SRCS += $(SHADER_DIR)/bloom.comp $(SHADER_DIR)/ground_color.comp $(SHADER_DIR)/exposure.comp $(SHADER_DIR)/sky_map.comp
 SHADER_SPVS := $(patsubst $(SHADER_DIR)/%.comp,$(BIN_DIR)/%.spv,$(SHADER_SRCS))
 
 $(shell mkdir -p $(OBJ_DIR))

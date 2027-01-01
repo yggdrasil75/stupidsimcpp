@@ -251,7 +251,7 @@ private:
         if (!stream) return;
         std::vector<uint8_t> coded;
         if (!stream->avi.encodeFrame(job.image, coded)) coded.clear();   // wrong size: an empty chunk fails the write
-        job.image.free();
+        job.image.recycle();
         lock.lock();
         stream->ready.emplace(job.sequence, std::move(coded));
         flushVideo(lock, *stream, false);

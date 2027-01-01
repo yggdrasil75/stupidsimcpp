@@ -2,6 +2,9 @@
 #include "atmosphere.inl"
 namespace Grid {
 
+static constexpr float SUN_RADIUS = 0.27f * float(M_PI) / 180.0f;
+static constexpr float MOON_RADIUS = 0.26f * float(M_PI) / 180.0f;
+
 struct CelestialBody {
     Vec3 direction;
     float angularRadius;
@@ -66,7 +69,7 @@ struct Skybox {
     ///@param dir Direction in the sky's own space
     std::vector<uint8_t> sample(const Vec3& dir) {
         for (auto it = bodies.rbegin(); it != bodies.rend(); ++it) {
-            if (!it->second.baked) {
+            if (!it->second.baked && it->second.irradiance <= 0.0f) {
                 if (dir.dot(it->second.direction) >= it->second.cosAngularRadius) {
                     return {it->second.r, it->second.g, it->second.b, it->second.emittance};
                 }
@@ -167,7 +170,7 @@ struct Skybox {
 
     void bakeBody(int id) {
         auto it = bodies.find(id);
-        if (it == bodies.end() || it->second.baked) return;
+        if (it == bodies.end() || it->second.baked || it->second.irradiance > 0.0f) return;
 
         size_t w = skybox.getWidth();
         size_t h = skybox.getHeight();

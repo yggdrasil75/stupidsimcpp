@@ -1,0 +1,56 @@
+#version 460
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push {
+    int width;
+    int height;
+    int stride;
+    int fresh;
+    int stage;
+    float least;
+    float most;
+    float seconds;
+} pc;
+
+layout(std430, binding = 0) readonly buffer ImageBuffer { float image[]; };
+layout(std430, binding = 1) buffer ExposureBuffer {
+    float exposure;
+    float seen[];
+};
+
+const int STAGE_LOOK = 0;
+const ivec2 SPOTS = ivec2(64, 32);
+const float DARKEST = 1e-5;
+const float BRIGHTEST = 8.0;
+const float NOON = 0.15;
+const float ADAPTS = 0.4;
+const float TO_BRIGHT_SECONDS = 0.4;
+const float TO_DARK_SECONDS = 1.5;
+
+shared float sums[gl_WorkGroupSize.x];
+
+float lightAt(uint spot) {
+    ivec2 c = (ivec2(spot % SPOTS.x, spot / SPOTS.x) * 2 + 1) * ivec2(pc.width, pc.height) / (SPOTS * 2);
+    int i = (c.y * pc.width + c.x) * pc.stride;
+    float light = dot(vec3(image[i], image[i + 1], image[i + 2]), vec3(0.2126, 0.7152, 0.0722));
+    return log2(light > DARKEST ? min(light, BRIGHTEST) : DARKEST);
+}
+
+void main() {
+    if (pc.stage == STAGE_LOOK) {
+        seen[gl_GlobalInvocationID.x] = lightAt(gl_GlobalInvocationID.x);
+        return;
+    }
+    uint own = gl_LocalInvocationIndex;
+    float sum = 0.0;
+    for (int y = 0; y < SPOTS.y; ++y) sum += seen[y * SPOTS.x + own];
+    sums[own] = sum;
+    barrier();
+    if (own != 0u) return;
+    for (int i = 1; i < sums.length(); ++i) sum += sums[i];
+    float average = exp2(sum / float(SPOTS.x * SPOTS.y));
+    float wanted = clamp(pc.least * pow(NOON / average, ADAPTS), pc.least, pc.most);
+    float wait = wanted < exposure ? TO_BRIGHT_SECONDS : TO_DARK_SECONDS;
+    bool jump = pc.fresh != 0 || exposure <= 0.0;
+    exposure = jump ? wanted : clamp(exposure * pow(wanted / exposure, 1.0 - exp(-pc.seconds / wait)), pc.least, pc.most);
+}

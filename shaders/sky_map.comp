@@ -1,0 +1,266 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float PI = 3.14159265359;
+const int MAX_BODIES = 2;
+
+layout(push_constant) uniform Push {
+    int stage;
+    int skyWidth;
+    int skyHeight;
+    int stride;
+    ivec2 offset;
+    int bodies;
+    int level;
+    vec2 anchor;
+    vec2 pad;
+    vec4 toBody[MAX_BODIES];
+    vec4 light[MAX_BODIES];
+    vec4 rotation;
+} pc;
+
+layout(std430, binding = 0) buffer SkyboxBuffer { vec4 skyPixels[]; };
+layout(std430, binding = 1) readonly buffer TableBuffer { vec4 tables[]; };
+layout(std430, binding = 2) buffer GroundBuffer { vec4 ground[]; };
+layout(std430, binding = 3) buffer ImportanceBuffer { float skyImp[]; };
+
+#include "air_map.glsl"
+#include "ground_map.glsl"
+
+const int STAGE_BLUR = 0;
+const int STAGE_MAP = 1;
+const int STAGE_ROWS = 2;
+const int STAGE_TOTAL = 3;
+
+const float GROUND = 6360.0;
+const float TOP = 6460.0;
+const float MIE_G = 0.8;
+const float MIE_ALBEDO = 0.93;
+const float DISC = 0.005;
+const int STEPS = 40;
+const int TRANS_W = 256;
+const int TRANS_H = 64;
+const int SCATTER_SIZE = 32;
+const int AT_RAYLEIGH = 3;
+const int AT_MIE = 5;
+const int AT_OZONE = 7;
+const int AT_RGB = 9;
+const int AT_TRANS = 17;
+const int AT_SCATTERED = AT_TRANS + TRANS_W * TRANS_H * 2;
+const int AT_BOUNCED = AT_SCATTERED + SCATTER_SIZE * SCATTER_SIZE * 2;
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+const int IMP_W = 256;
+const int IMP_H = 128;
+const int IMP_ROWS = 4;
+const int IMP_COLUMNS = IMP_ROWS + IMP_H + 1;
+const float IMP_MOST = 5.0;
+const float IMP_BELOW = 0.1;
+
+vec4[2] tableAt(int first, int w, int h, float x, float y) {
+    int x0 = min(int(x), w - 2);
+    int y0 = min(int(y), h - 2);
+    float tx = x - float(x0);
+    float ty = y - float(y0);
+    vec4 found[2];
+    for (int i = 0; i < 2; ++i) {
+        int at = first + (y0 * w + x0) * 2 + i;
+        found[i] = mix(mix(tables[at], tables[at + 2], tx), mix(tables[at + w * 2], tables[at + w * 2 + 2], tx), ty);
+    }
+    return found;
+}
+
+vec3 toRgb(vec4 low, vec4 high) {
+    vec3 c = vec3(0.0);
+    for (int i = 0; i < 4; ++i) c += tables[AT_RGB + i].rgb * low[i] + tables[AT_RGB + 4 + i].rgb * high[i];
+    return max(c, vec3(0.0));
+}
+
+float toTop(float r, float mu) { return max(0.0, -r * mu + sqrt(max(0.0, r * r * (mu * mu - 1.0) + TOP * TOP))); }
+
+float toGround(float r, float mu) {
+    float d = r * r * (mu * mu - 1.0) + GROUND * GROUND;
+    return mu < 0.0 && d >= 0.0 ? max(0.0, -r * mu - sqrt(d)) : -1.0;
+}
+
+vec4[2] transmittance(float r, float mu) {
+    float toRim = sqrt(TOP * TOP - GROUND * GROUND);
+    float rho = sqrt(max(0.0, r * r - GROUND * GROUND));
+    float shortest = TOP - r;
+    float x = clamp((toTop(r, mu) - shortest) / (rho + toRim - shortest), 0.0, 1.0) * float(TRANS_W - 1);
+    return tableAt(AT_TRANS, TRANS_W, TRANS_H, x, clamp(rho / toRim, 0.0, 1.0) * float(TRANS_H - 1));
+}
+
+vec4[2] lightAt(float r, float mu) {
+    float horizonMu = -sqrt(max(0.0, 1.0 - (GROUND / r) * (GROUND / r)));
+    float up = clamp((mu - horizonMu) / (2.0 * DISC) + 0.5, 0.0, 1.0);
+    if (up <= 0.0) return vec4[2](vec4(0.0), vec4(0.0));
+    vec4 light[2] = transmittance(r, max(mu, horizonMu));
+    for (int i = 0; i < 2; ++i) light[i] *= up * up * (3.0 - 2.0 * up);
+    return light;
+}
+
+vec4[2] scatteredAt(float r, float mu, vec4 albedo[2]) {
+    float x = clamp(mu * 0.5 + 0.5, 0.0, 1.0) * float(SCATTER_SIZE - 1);
+    float y = sqrt(clamp((r - GROUND) / (TOP - GROUND), 0.0, 1.0)) * float(SCATTER_SIZE - 1);
+    vec4 light[2] = tableAt(AT_SCATTERED, SCATTER_SIZE, SCATTER_SIZE, x, y);
+    vec4 bounced[2] = tableAt(AT_BOUNCED, SCATTER_SIZE, SCATTER_SIZE, x, y);
+    for (int i = 0; i < 2; ++i) light[i] += bounced[i] * albedo[i];
+    return light;
+}
+
+vec4 groundSeen(vec2 at, int level) {
+    vec2 p = at / float(1 << level) - 0.5;
+    ivec2 c = ivec2(floor(p));
+    vec2 f = p - vec2(c);
+    return mix(mix(ground[groundCell(c, level)], ground[groundCell(c + ivec2(1, 0), level)], f.x),
+               mix(ground[groundCell(c + ivec2(0, 1), level)], ground[groundCell(c + ivec2(1, 1), level)], f.x), f.y);
+}
+
+vec4[2] groundBelow(vec2 away, float height) {
+    const float LITTLE = 0.05;
+    away *= 1000.0 / GROUND_CELL;
+    float level = clamp(log2(max(height * 1000.0 / GROUND_CELL, 1.0)), 0.0, float(GROUND_LEVELS - 1));
+    int low = min(int(level), GROUND_LEVELS - 2);
+    vec2 at = pc.anchor + away;
+    float halfWidth = float(GROUND_SIZE / 2);
+    float inside = 1.0 - smoothstep(0.75 * halfWidth, halfWidth, max(abs(away.x), abs(away.y)));
+    vec4 all = ground[groundLevel(GROUND_LEVELS - 1)];
+    vec3 color = (all.rgb + tables[2].rgb * 1e-4) / (all.w + 1e-4);
+    if (inside > 0.0) {
+        vec4 seen = mix(groundSeen(at, low), groundSeen(at, low + 1), level - float(low)) * inside;
+        color = (seen.rgb + color * LITTLE) / (seen.w + LITTLE);
+    }
+    return vec4[2](vec4(color.b, color.b, 0.5 * (color.b + color.g), color.g), vec4(0.6 * color.g + 0.4 * color.r, color.rrr));
+}
+
+vec3 skyAlong(vec3 view) {
+    float eye = tables[1].w;
+    float hit = toGround(eye, view.z);
+    float end = hit >= 0.0 ? hit : toTop(eye, view.z);
+    vec4 through[2] = vec4[2](vec4(1.0), vec4(1.0));
+    vec4 sums[MAX_BODIES * 2];
+    float rayleighPhase[MAX_BODIES];
+    float miePhase[MAX_BODIES];
+    const float g2 = MIE_G * MIE_G;
+    for (int b = 0; b < pc.bodies; ++b) {
+        float nu = dot(view, pc.toBody[b].xyz);
+        rayleighPhase[b] = 3.0 / (16.0 * PI) * (1.0 + nu * nu);
+        miePhase[b] = 3.0 / (8.0 * PI) * (1.0 - g2) * (1.0 + nu * nu) / ((2.0 + g2) * pow(1.0 + g2 - 2.0 * MIE_G * nu, 1.5));
+        sums[b * 2] = vec4(0.0);
+        sums[b * 2 + 1] = vec4(0.0);
+    }
+    for (int k = 0; k < STEPS; ++k) {
+        float t0 = float(k) / float(STEPS);
+        float t1 = float(k + 1) / float(STEPS);
+        float dt = end * (t1 * t1 - t0 * t0);
+        float away = end * 0.5 * (t0 * t0 + t1 * t1);
+        vec3 p = vec3(0.0, 0.0, eye) + view * away;
+        float r = length(p);
+        float h = max(0.0, r - GROUND);
+        float ozone = max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+        vec4 albedo[2] = groundBelow(view.xy * away, h);
+        vec4 rayleigh[2];
+        vec4 mie[2];
+        vec4 share[2];
+        for (int i = 0; i < 2; ++i) {
+            rayleigh[i] = tables[AT_RAYLEIGH + i] * exp(-h / 8.0);
+            vec4 haze = tables[AT_MIE + i] * exp(-h / 1.2);
+            mie[i] = haze * MIE_ALBEDO;
+            vec4 extinction = rayleigh[i] + haze + tables[AT_OZONE + i] * ozone;
+            vec4 left = exp(-extinction * dt);
+            share[i] = through[i] * (1.0 - left) / max(extinction, vec4(1e-9));
+            through[i] *= left;
+        }
+        for (int b = 0; b < pc.bodies; ++b) {
+            float mu = dot(p, pc.toBody[b].xyz) / r;
+            vec4 direct[2] = lightAt(r, mu);
+            vec4 scattered[2] = scatteredAt(r, mu, albedo);
+            for (int i = 0; i < 2; ++i)
+                sums[b * 2 + i] += share[i] * (direct[i] * (rayleigh[i] * rayleighPhase[b] + mie[i] * miePhase[b]) + scattered[i] * (rayleigh[i] + mie[i]));
+        }
+    }
+    vec4 albedo[2] = groundBelow(view.xy * end, 0.0);
+    vec3 up = normalize(vec3(0.0, 0.0, eye) + view * end);
+    vec3 light = vec3(0.0);
+    for (int b = 0; b < pc.bodies; ++b) {
+        if (hit >= 0.0) {
+            float mu = dot(up, pc.toBody[b].xyz);
+            vec4 direct[2] = lightAt(GROUND, mu);
+            vec4 scattered[2] = scatteredAt(GROUND, mu, albedo);
+            for (int i = 0; i < 2; ++i) sums[b * 2 + i] += through[i] * (direct[i] * max(0.0, mu) + scattered[i] * PI) * albedo[i] / PI;
+        }
+        light += toRgb(sums[b * 2], sums[b * 2 + 1]) * pc.light[b].rgb;
+    }
+    return light;
+}
+
+void blur() {
+    int size = GROUND_SIZE >> pc.level;
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (c.x >= size || c.y >= size) return;
+    vec4 sum = vec4(0.0);
+    for (int k = 0; k < 4; ++k) sum += ground[groundCell(c * 2 + ivec2(k & 1, k >> 1), pc.level - 1)];
+    ground[groundCell(c, pc.level)] = sum * 0.25;
+}
+
+void map() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy) * pc.stride + pc.offset;
+    if (c.x >= AIR_WIDTH || c.y >= AIR_HEIGHT) return;
+    float elevation = airElevation(c.y, tables[0].w);
+    float a = (float(c.x) + 0.5) / float(AIR_WIDTH) * 2.0 * PI;
+    vec3 view = vec3(cos(elevation) * vec2(cos(a), sin(a)), sin(elevation));
+    float clear = 0.0;
+    if (c.y < AIR_ROWS) {
+        vec4 left[2] = transmittance(tables[1].w, view.z);
+        clear = dot(toRgb(left[0], left[1]), LUMA);
+    }
+    skyPixels[pc.skyWidth * pc.skyHeight + c.y * AIR_WIDTH + c.x] = vec4(skyAlong(view), clear);
+}
+
+void rows() {
+    int y = int(gl_GlobalInvocationID.x);
+    if (y >= IMP_H || gl_GlobalInvocationID.y != 0u) return;
+    float phi = (0.5 - (float(y) + 0.5) / float(IMP_H)) * PI;
+    float area = cos(phi) * (2.0 * PI / float(IMP_W)) * (PI / float(IMP_H));
+    int first = IMP_COLUMNS + y * (IMP_W + 1);
+    float sum = 0.0;
+    for (int x = 0; x < IMP_W; ++x) {
+        float theta = ((float(x) + 0.5) / float(IMP_W) - 0.5) * 2.0 * PI;
+        vec3 d = vec3(cos(theta) * cos(phi), sin(phi), sin(theta) * cos(phi));
+        vec4 air = airFrom(d, tables[0], tables[1].xyz, pc.skyWidth * pc.skyHeight);
+        vec3 s = d + 2.0 * cross(pc.rotation.xyz, cross(pc.rotation.xyz, d) + pc.rotation.w * d);
+        int u = clamp(int((0.5 + atan(s.z, s.x) / (2.0 * PI)) * float(pc.skyWidth)), 0, pc.skyWidth - 1);
+        int v = clamp(int((0.5 - asin(clamp(s.y, -1.0, 1.0)) / PI) * float(pc.skyHeight)), 0, pc.skyHeight - 1);
+        vec3 light = skyPixels[v * pc.skyWidth + u].rgb * air.a + air.rgb;
+        skyImp[first + x] = sum;
+        sum += min(dot(light, LUMA), IMP_MOST) * area * (dot(d, tables[0].xyz) < 0.0 ? IMP_BELOW : 1.0);
+    }
+    for (int x = 0; x < IMP_W; ++x) skyImp[first + x] = sum > 0.0 ? skyImp[first + x] / sum : float(x) / float(IMP_W);
+    skyImp[first + IMP_W] = 1.0;
+    skyImp[IMP_ROWS + y] = sum;
+}
+
+void total() {
+    if (gl_GlobalInvocationID != uvec3(0u)) return;
+    float sum = 0.0;
+    for (int y = 0; y < IMP_H; ++y) {
+        float row = skyImp[IMP_ROWS + y];
+        skyImp[IMP_ROWS + y] = sum;
+        sum += row;
+    }
+    for (int y = 0; y < IMP_H; ++y) skyImp[IMP_ROWS + y] /= max(sum, 1e-30);
+    skyImp[IMP_ROWS + IMP_H] = 1.0;
+    skyImp[0] = sum > 0.0 ? 1.0 : 0.0;
+    skyImp[1] = float(IMP_W);
+    skyImp[2] = float(IMP_H);
+    skyImp[3] = sum * 0.25;
+}
+
+void main() {
+    if (pc.stage == STAGE_BLUR) blur();
+    else if (pc.stage == STAGE_MAP) map();
+    else if (pc.stage == STAGE_ROWS) rows();
+    else total();
+}

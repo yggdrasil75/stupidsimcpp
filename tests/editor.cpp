@@ -160,7 +160,7 @@ private:
         grid.setBackgroundColor(Vec3(light.sky[0], light.sky[1], light.sky[2]));
         const Vec3 toSun(light.sunDirection[0], light.sunDirection[1], light.sunDirection[2]);
         if (!light.sun || toSun.norm() < 1e-4f) return;
-        grid.addSkyBody(SKY_SUN, toSun.normalized(), 0.05f, uint8_t(255.0f * light.sunColor[0]), uint8_t(255.0f * light.sunColor[1]),
+        grid.addSkyBody(SKY_SUN, toSun.normalized(), Grid::SUN_RADIUS, uint8_t(255.0f * light.sunColor[0]), uint8_t(255.0f * light.sunColor[1]),
                         uint8_t(255.0f * light.sunColor[2]), 255, light.sunStrength);
         grid.bakeSkyBody(SKY_SUN);
     }

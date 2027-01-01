@@ -34,6 +34,9 @@ private:
     // from a const frame may decompress it in place (see ensureRaw)
     mutable std::vector<uint8_t> _data;
     mutable std::vector<uint8_t> _compressedData;
+    static constexpr size_t MOST_SPARES = 4;
+    static inline std::mutex spareMutex_;
+    static inline std::vector<std::vector<uint8_t>> spares_;
     mutable std::unordered_map<uint16_t, std::vector<uint8_t>> overheadmap;
     size_t ratio = 1;
     mutable size_t sourceSize = 0;
@@ -111,12 +114,40 @@ public:
         _data.resize(width * height * getChannels(format));
     }
 
+    frame(size_t w, size_t h, colormap format, std::vector<uint8_t>&& data)
+        : _data(std::move(data)), width(w), height(h), colorFormat(format), cformat(compresstype::RAW) {
+        resetState(_data.size());
+    }
+
+    static std::vector<uint8_t> spareData(size_t bytes) {
+        {
+            std::lock_guard<std::mutex> lock(spareMutex_);
+            for (std::vector<uint8_t>& spare : spares_) {
+                if (spare.size() != bytes) continue;
+                std::vector<uint8_t> found = std::move(spare);
+                spare = std::move(spares_.back());
+                spares_.pop_back();
+                return found;
+            }
+        }
+        return std::vector<uint8_t>(bytes);
+    }
+
+    void recycle() {
+        {
+            std::lock_guard<std::mutex> lock(spareMutex_);
+            if (spares_.size() >= MOST_SPARES) spares_.erase(spares_.begin());
+            if (!_data.empty()) spares_.push_back(std::move(_data));
+        }
+        free();
+    }
+
     void setData(const std::vector<uint8_t>& data) {
         _data = data;
         resetState(data.size());
     }
 
-    ///@brief Takes ownership of data already in the frame's own colour format, without copying
+    ///@brief Takes ownership of data already in the frame's own color format, without copying
     void setData(std::vector<uint8_t>&& data) {
         _data = std::move(data);
         resetState(_data.size());

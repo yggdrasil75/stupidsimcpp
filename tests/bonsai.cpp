@@ -29,7 +29,7 @@ public:
         octree.setSkyHorizon(Vec3::UnitZ());
         octree.setBackgroundColor(Vec3(0.012f, 0.016f, 0.04f));
         octree.setAtmosphere(Grid::AtmosphereSettings());
-        octree.setExposure(exposure);
+        octree.setAdaptiveExposure(exposure);
         placeSun();
         cam.up = Vec3(0, 0, 1);
         cam.fov = 35.0f;
@@ -39,6 +39,7 @@ public:
     VulkanWindow* window = nullptr;
 
     void renderUI() {
+        octree.setFrameTime(ImGui::GetIO().DeltaTime);
         drawPanel();
         drawViewport();
     }
@@ -58,7 +59,7 @@ private:
 
     float sunHeight = 50.0f;
     float sunTurn = -40.0f;
-    float exposure = 2.0f;
+    float exposure = 1.0f;
 
     int width = 960;
     int height = 540;
@@ -77,7 +78,7 @@ private:
         const float up = sunHeight * float(M_PI) / 180.0f, around = sunTurn * float(M_PI) / 180.0f;
         const Vec3 dir(std::cos(up) * std::cos(around), std::cos(up) * std::sin(around), std::sin(up));
         octree.removeSkyBody(SKY_SUN);
-        octree.addSkyBody(SKY_SUN, dir, 1.5f * float(M_PI) / 180.0f, 255, 255, 255, 255, 4.0f);
+        octree.addSkyBody(SKY_SUN, dir, Grid::SUN_RADIUS, 255, 255, 255, 255, 4.0f);
         octree.bakeSkyBody(SKY_SUN);
     }
 
@@ -94,7 +95,7 @@ private:
         bool sun = ImGui::SliderFloat("Sun height", &sunHeight, -5.0f, 90.0f, "%.0f deg");
         sun = ImGui::SliderFloat("Sun direction", &sunTurn, -180.0f, 180.0f, "%.0f deg") || sun;
         if (sun) placeSun();
-        if (ImGui::SliderFloat("Exposure", &exposure, 0.0f, 8.0f)) octree.setExposure(exposure);
+        if (ImGui::SliderFloat("Exposure", &exposure, 0.0f, 8.0f)) octree.setAdaptiveExposure(exposure);
         ImGui::Separator();
         ImGui::InputInt("Width", &width, 8);
         ImGui::InputInt("Height", &height, 8);

@@ -1021,9 +1021,6 @@ private:
     mutable uint64_t skyDataId_ = 0;
     static inline std::atomic<uint64_t> skyDataIds_{0};
     std::vector<AtmosphereLight> airLights_;
-    bool airBuilt_ = false;
-    uint64_t airId_ = 0;
-    uint64_t airSkyVersion_ = 0;
     ///@property A sky turning further than this at once (2 degrees) drops the temporal history
     static constexpr float SKY_JUMP_ANGLE = 0.035f;
     std::vector<float> skyImportance_;
@@ -1433,7 +1430,7 @@ public:
                         float u = (static_cast<float>(x) + 0.5f) / skyW;
                         Vec3 skyDir = skybox_.uvToDir(u, v);
                         Vec3 color = skybox_.sampleVector(skyDir);
-                        Vec3 linear = srgbToLinear(color);   // the sky is authored in display colours
+                        Vec3 linear = srgbToLinear(color);   // the sky is authored in display colors
                         skyDataCache_[y * skyW + x] = Eigen::Vector4f(linear.x(), linear.y(), linear.z(), skybox_.stars.empty() ? 0.0f : skybox_.stars[y * skyW + x]);
                     }
                 }
@@ -1451,8 +1448,9 @@ public:
     ///@brief The sky's sampling distribution for the path tracer, rebuilt when the sky changes
     const std::vector<float>& getSkyImportance();
 
-    ///@brief Rebuilds the air's sky map when a lit body has moved or changed, and uploads the sky
-    void updateSky(size_t& skyW, size_t& skyH);
+    Eigen::Vector2f groundAnchor(const Camera& cam) const;
+
+    void updateSky(const Camera& cam, size_t& skyW, size_t& skyH);
 
     ///@brief Registers a celestial body (like a sun) into the skybox map
     ///@param id A unique internal tracker ID
@@ -1526,7 +1524,6 @@ public:
     void setAtmosphere(const AtmosphereSettings& settings) {
         skybox_.air.setup(settings);
         airLights_.clear();
-        airBuilt_ = false;
         lightingCutVersion_++;
     }
     void clearAtmosphere() {
@@ -1952,7 +1949,7 @@ private:
         }
     }
 
-    ///@brief After a voxel's look changed in place (colour, material, visibility): drops the LOD
+    ///@brief After a voxel's look changed in place (color, material, visibility): drops the LOD
     ///       proxies over it and re-rasterizes it into the brick world, so the next frame shows it
     void brickRefreshVoxel(const std::shared_ptr<NodeData>& pointData) {
         invalidateLODForPoint(pointData);
@@ -3397,8 +3394,26 @@ public:
         makeBolt();
     }
 
-    ///@brief Brightens the finished picture and rolls off its highlights instead of clipping them. 0 turns both off
-    void setExposure(float exposure) { vkCtx.exposure = std::max(0.0f, exposure); }
+    void setExposure(float exposure) {
+        vkCtx.exposure = std::max(0.0f, exposure);
+        vkCtx.mostExposure = 0.0f;
+    }
+
+    void setAdaptiveExposure(float least = 1.0f, float most = 16.0f) {
+        vkCtx.exposure = std::max(0.01f, least);
+        vkCtx.mostExposure = most;
+    }
+
+    void setFrameTime(float seconds) { vkCtx.frameSeconds = std::max(0.0f, seconds); }
+
+    void setSaturation(float saturation) { vkCtx.saturation = std::max(0.0f, saturation); }
+    float getSaturation() const { return vkCtx.saturation; }
+
+    void setContrast(float contrast) { vkCtx.contrast = std::max(0.1f, contrast); }
+    float getContrast() const { return vkCtx.contrast; }
+
+    void setBloom(float amount) { vkCtx.bloom = std::clamp(amount, 0.0f, 1.0f); }
+    float getBloom() const { return vkCtx.bloom; }
 
     ///@brief Applies raw directional lighting data for simplistic fallback illumination mappings
     ///@param skylight Light intensity and hue mapping block
@@ -5665,9 +5680,9 @@ public:
         lightingInterval_ = std::max(1, interval);
     }
 
-    ///@brief Supersamples the guide's colour where voxels are small on screen: pixels whose voxel
-    ///       covers fewer than voxelPixels pixels take 4 more colour samples. Steadies far thin
-    ///       geometry (on a far-heavy view: 21% less colour shimmer beyond 40 m, about 3x the guide's
+    ///@brief Supersamples the guide's color where voxels are small on screen: pixels whose voxel
+    ///       covers fewer than voxelPixels pixels take 4 more color samples. Steadies far thin
+    ///       geometry (on a far-heavy view: 21% less color shimmer beyond 40 m, about 3x the guide's
     ///       cost). 0 turns it off
     void setGuideSupersample(float voxelPixels) { vkCtx.guideSupersample = std::max(0.0f, voxelPixels); }
 

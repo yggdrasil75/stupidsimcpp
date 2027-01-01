@@ -103,22 +103,29 @@ vec3 boltAlong(vec3 from, vec3 dir, float far, float pixel) {
     return boltColor.rgb * (core + HALO * halo);
 }
 
+bool seesBolt(ivec2 c) { return ((c.x + c.y) & 1) == 0; }
+
 vec3 lightOn(Surface s, ivec2 c) {
     int spot = (c.y % PATTERN) * PATTERN + c.x % PATTERN;
     vec3 from = above(s);
     vec3 light = vec3(0.0);
-
-    float along = (float(bitfieldReverse(uint(spot)) >> 28u) + 0.5) / float(SPOTS) * boltColor.w;
-    BoltPart part = boltParts[int(along)];
-    vec3 to = mix(part.from.xyz, part.to.xyz, fract(along)) - from;
-    float d2 = dot(to, to), far = sqrt(d2), facing = dot(s.normal, to) / far;
-    if (facing > 0.0) light += boltLight.rgb * (facing / max(d2, NEAREST2)) * passes(from, to / far, far);
+    if (seesBolt(c)) {
+        float along = (float(bitfieldReverse(uint(spot / 2)) >> 29u) + 0.5) / float(SPOTS / 2) * boltColor.w;
+        BoltPart part = boltParts[int(along)];
+        vec3 to = mix(part.from.xyz, part.to.xyz, fract(along)) - from;
+        float d2 = dot(to, to);
+        float far = sqrt(d2);
+        float facing = dot(s.normal, to) / far;
+        if (facing > 0.0) light = boltLight.rgb * (facing / max(d2, NEAREST2)) * passes(from, to / far, far);
+        return light;
+    }
 
     vec3 side = normalize(cross(abs(s.normal.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0), s.normal));
     vec3 ahead = cross(s.normal, side);
     for (int k = 0; k < SKY_RAYS; ++k) {
-        uint i = uint(spot * SKY_RAYS + k);
-        float r2 = (float(i) + 0.5) / float(SPOTS * SKY_RAYS), a = 2.0 * PI * float(bitfieldReverse(i)) / 4294967296.0;
+        uint i = uint((spot / 2) * SKY_RAYS + k);
+        float r2 = (float(i) + 0.5) / float(SPOTS / 2 * SKY_RAYS);
+        float a = 2.0 * PI * float(bitfieldReverse(i)) / 4294967296.0;
         vec3 dir = s.normal * sqrt(1.0 - r2) + (side * cos(a) + ahead * sin(a)) * sqrt(r2);
         BrickHit h;
         if (!brickTrace(from, dir, cam.maxDist, -1, h)) light += skyFlash(dir) / float(SKY_RAYS);
@@ -127,8 +134,11 @@ vec3 lightOn(Surface s, ivec2 c) {
 }
 
 vec3 smoothLight(Surface s, ivec2 c) {
-    float room = 0.5 * s.voxel + SAME_PLANE * distance(s.at, cam.origin), total = 0.0;
-    vec3 sum = vec3(0.0);
+    float room = 0.5 * s.voxel + SAME_PLANE * distance(s.at, cam.origin);
+    vec3 bolt = vec3(0.0);
+    vec3 sky = vec3(0.0);
+    float bolts = 0.0;
+    float skies = 0.0;
     for (int k = 0; k < SPOTS; ++k) {
         ivec2 o = c + ivec2(k % PATTERN, k / PATTERN) - PATTERN / 2;
         if (any(lessThan(o, ivec2(0))) || o.x >= cam.width || o.y >= cam.height) continue;
@@ -136,10 +146,15 @@ vec3 smoothLight(Surface s, ivec2 c) {
         if (guide[i * GUIDE_STRIDE + 4] < 0.0) continue;
         Surface other = surfaceAt(o);
         if (dot(other.normal, s.normal) < SAME_FACING || abs(dot(other.at - s.at, s.normal)) > room) continue;
-        sum += flashLight[i].rgb;
-        total += 1.0;
+        if (seesBolt(o)) {
+            bolt += flashLight[i].rgb;
+            bolts += 1.0;
+        } else {
+            sky += flashLight[i].rgb;
+            skies += 1.0;
+        }
     }
-    return total > 0.0 ? sum / total : flashLight[c.y * cam.width + c.x].rgb;
+    return bolt / max(bolts, 1.0) + sky / max(skies, 1.0);
 }
 
 void main() {
@@ -167,7 +182,7 @@ void main() {
         add = mix(add, skyFlash(dir), fogAmount(depth, vec3(cam.lodMinDist, cam.invFogRange, 1.0 - cam.minVisibility)));
     }
     add += boltAlong(cam.origin, dir, depth, pixelAngle());
-    vec3 color = min(vec3(finalOut[i * 3], finalOut[i * 3 + 1], finalOut[i * 3 + 2]) + add, vec3(cam.skyEast.w));
+    vec3 color = vec3(finalOut[i * 3], finalOut[i * 3 + 1], finalOut[i * 3 + 2]) + min(add, vec3(cam.skyEast.w));
     finalOut[i * 3] = color.r;
     finalOut[i * 3 + 1] = color.g;
     finalOut[i * 3 + 2] = color.b;

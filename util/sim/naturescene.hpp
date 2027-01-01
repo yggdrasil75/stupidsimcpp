@@ -835,7 +835,7 @@ namespace caverns {
 
 ///@brief The ground and its water: columns of cfg::step voxels whose centres lie within half of the
 ///       origin on both axes. Each ground material is its own object (an object's palette holds
-///       256 colours)
+///       256 colors)
 ///@return Voxels added
 ///@brief Logs how far the terrain is, and what the world and the whole program take in RAM
 static void sayProgress(const Octree& octree, int percent) {
@@ -1056,7 +1056,7 @@ static VoxelMat leafMat(const Vec3& albedo) {
 }
 
 static void leafCluster(Grid::VoxelBatch& batch, const Vec3& center, float radius, float s = cfg::leafStep, int oid = cfg::OID_LEAF) {
-    // one of four shades per cluster, not a colour per leaf
+    // one of four shades per cluster, not a color per leaf
     const Vec3 a(0.13f, 0.40f, 0.08f), b(0.33f, 0.58f, 0.12f);
     const VoxelMat leaf = leafMat(a + (b - a) * (float(int(frand(0.0f, 4.0f))) / 3.0f));
     int n = int(radius * radius * radius * 4.19f * 0.2f / (s * s * s));
@@ -1533,7 +1533,6 @@ struct LightingPass {
     float moonIrradiance;
     float pondMist;
     float stars;
-    float exposure = 2.0f;
 };
 
 static void applyLighting(Octree& octree, const LightingPass& p, const Grid::AtmosphereSettings& air = {}) {
@@ -1543,9 +1542,9 @@ static void applyLighting(Octree& octree, const LightingPass& p, const Grid::Atm
     octree.removeSkyBody(cfg::SKY_MOON);
     octree.setBackgroundColor(Vec3(0.012f, 0.016f, 0.04f));
     octree.setAtmosphere(air);
-    octree.setExposure(p.exposure);
-    octree.addSkyBody(cfg::SKY_SUN, p.sunDir, 1.5f * float(M_PI) / 180.0f, 255, 255, 255, 255, p.sunIrradiance);
-    octree.addSkyBody(cfg::SKY_MOON, p.moonDir, 1.0f * float(M_PI) / 180.0f, 225, 228, 240, 105, p.moonIrradiance);
+    octree.setAdaptiveExposure();
+    octree.addSkyBody(cfg::SKY_SUN, p.sunDir, Grid::SUN_RADIUS, 255, 255, 255, 255, p.sunIrradiance);
+    octree.addSkyBody(cfg::SKY_MOON, p.moonDir, Grid::MOON_RADIUS, 225, 228, 240, 105, p.moonIrradiance);
     octree.setSkyBodyFace(cfg::SKY_MOON, 0.55f);
     octree.setStars(p.stars);
     octree.bakeSkyBody(cfg::SKY_SUN);
@@ -1591,7 +1590,7 @@ static std::vector<LightingPass> lightingPasses() {
 return {
     {"day",    Vec3(0.40f, -0.35f, 0.85f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.0f, 0.0f},
     {"sunset", Vec3(0.574f, -0.819f, 0.045f).normalized(), 4.0f, -Vec3::UnitZ(), 0.0f, 0.35f, 0.0f},
-    {"night",  -Vec3::UnitZ(), 0.0f, Vec3(-0.80f, -0.40f, 0.50f).normalized(), 0.05f, 0.15f, 0.15f, 4.0f},
+    {"night",  -Vec3::UnitZ(), 0.0f, Vec3(-0.80f, -0.40f, 0.50f).normalized(), 0.05f, 0.15f, 0.15f},
 };
 }
 
