@@ -13,6 +13,7 @@ note: you can set the number (-j 8) to your thread count (4 core/8 threads is wh
 
 ffmpeg -framerate 30 -i debug_material_%d.bmp -c:v libx264 -pix_fmt yuv420p materialtest.mp4
 ffmpeg -framerate 30 -i debug_fluid_%d.bmp -c:v libx264 -pix_fmt yuv420p fluidtest.mp4
+ffmpeg -i day.avi -c:v libx265 -crf 24 -preset medium -c:a aac -b:a 192k day.mkv
 
 this project:
 Create a planet using 3d coordinates in space (voxels) which will simulate a world at a very large scale.

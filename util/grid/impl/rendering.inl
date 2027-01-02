@@ -3265,7 +3265,7 @@ struct GpuContext {
         surfaceLightLayout = makeComputeLayout(9, SSBO, {}, sizeof(float) * 28);
         bloomLayout = makeComputeLayout(2, SSBO, {}, sizeof(BloomPush));
         skyMapLayout = makeComputeLayout(4, SSBO, {}, sizeof(SkyMapPush));
-        exposureLayout = makeComputeLayout(2, SSBO, {}, sizeof(ExposurePush));
+        exposureLayout = makeComputeLayout(3, SSBO, {}, sizeof(ExposurePush));
         wcResolveLayout = makeComputeLayout(3, SSBO, {}, 0);
         brickDetailLayout = makeComputeLayout(0, SSBO, {}, sizeof(BrickDetailPush));
         presentLayout = makeComputeLayout(3, SSBO, {}, sizeof(uint32_t) * 6);
@@ -4047,13 +4047,14 @@ struct GpuContext {
         float least;
         float most;
         float seconds;
+        int guided;
     };
 
-    void recordExposure(VkCommandBuffer cmd, VkBuffer image, int stride, int width, int height) {
+    void recordExposure(VkCommandBuffer cmd, VkBuffer image, int stride, int width, int height, VkBuffer guide = VK_NULL_HANDLE) {
         if (!adaptsExposure()) return;
-        ExposurePush push{width, height, stride, std::exchange(exposureFresh, false), 0, exposure, mostExposure, frameSeconds};
+        ExposurePush push{width, height, stride, std::exchange(exposureFresh, false), 0, exposure, mostExposure, frameSeconds, guide != VK_NULL_HANDLE};
         const int timer = gpuTimerBegin(cmd);
-        writeSet(exposureLayout, frameSet(exposureLayout), {{0, image}, {1, exposureBuffer}});
+        writeSet(exposureLayout, frameSet(exposureLayout), {{0, image}, {1, exposureBuffer}, {2, guide}});
         passBarrier(cmd);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, exposurePipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, exposureLayout.layout, 0, 1, &frameSet(exposureLayout), 0, nullptr);
@@ -4269,7 +4270,7 @@ struct GpuContext {
             vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &toResolve, 0, nullptr, 0, nullptr);
         }
-        recordExposure(cmd, finalOutBuffer[postSlot], 3, width, height);
+        recordExposure(cmd, finalOutBuffer[postSlot], 3, width, height, guideBuffer);
         if (lightning) recordLightning(cmd, width, height);
         outputHistValid = storeDualBasis(camData, outputPrevCam);
         outputHistSlot = histOut;
